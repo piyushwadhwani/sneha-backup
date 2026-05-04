@@ -1,0 +1,68 @@
+give me a prompt which i can provide to codex to create a common login function inside QADDownloader
+do_login
+first it checks if this button is present or not
+<button type="button" id="logInBtnHSIO_Prod_SAML" class="btn btn-primary samlButton">Sign In with HSIO_Prod_SAML</button>
+if this button is present then click the button and wait for to appear
+<input type="email" name="loginfmt" id="i0116" maxlength="113" class="form-control ltr_override input ext-input text-box ext-text-box" aria-required="true" data-report-event="Signin_Email_Phone_Skype" data-report-trigger="click" data-report-value="Email_Phone_Skype_Entry" data-bind="
+                    attr: { lang: svr.fApplyAsciiRegexOnInput ? null : 'en',
+                    autocomplete: svr.fEnablePasskeyAutofillUI ? 'username webauthn' : 'username' },
+                    externalCss: {
+                        'input': true,
+                        'text-box': true,
+                        'has-error': usernameTextbox.error },
+                    ariaLabel: tenantBranding.unsafe_userIdLabel || str['CT_PWD_STR_Username_AriaLabel'],
+                    ariaDescribedBy:
+                     svr.fWin10HostAccessibilityFix ?
+                        'winBodyHeader winBodySubHeader loginHeader' + (pageDescription &amp;&amp; !svr.fHideLoginDesc ? ' loginDescription usernameError' : ' usernameError') :
+                        'loginHeader' + (pageDescription &amp;&amp; !svr.fHideLoginDesc ? ' loginDescription usernameError' : ' usernameError'),
+                    textInput: usernameTextbox.value,
+                    hasFocusEx: usernameTextbox.focused,
+                    placeholder: $placeholderText" autocomplete="username webauthn" aria-label="Enter your email, phone, or Skype." aria-describedby="loginHeader usernameError" placeholder="Email, phone, or Skype" data-report-attached="1">
+and then if this shows up then fill enter the username
+and then clicks <input type="submit" id="idSIButton9" class="win-button button_primary high-contrast-overrides button ext-button primary ext-primary" data-report-event="Signin_Submit" data-report-trigger="click" data-report-value="Submit" data-bind="
+                attr: primaryButtonAttributes,
+                css: { 'high-contrast-overrides': true },
+                externalCss: {
+                    'button': true,
+                    'primary': true },
+                value: primaryButtonText() || str['CT_PWD_STR_SignIn_Button_Next'],
+                hasFocus: focusOnPrimaryButton,
+                click: svr.fEnableLivePreview ?  function() { } : primaryButton_onClick,
+                clickBubble: !svr.fEnableLivePreview,
+                enable: isPrimaryButtonEnabled,
+                visible: isPrimaryButtonVisible,
+                preventTabbing: primaryButtonPreventTabbing" value="Next" data-report-attached="1">
+if the username input is not present after signin it might be asking for password
+<input name="passwd" type="password" id="i0118" class="form-control input ext-input text-box ext-text-box show-reveal-password ext-show-reveal-password" aria-required="true" data-bind="
+                attr: { autocomplete: svr.fIsUpdatedAutocompleteEnabled ? 'current-password' : 'off'},
+                textInput: passwordTextbox.value,
+                ariaDescribedBy: [
+                    'loginHeader passwordError',
+                    showCredViewBrandingDesc ? 'credViewBrandingDesc' : '',
+                    unsafe_pageDescription ? 'passwordDesc' : ''].join(' '),
+                hasFocusEx: passwordTextbox.focused() &amp;&amp; !showPassword(),
+                placeholder: $placeholderText,
+                ariaLabel: unsafe_passwordAriaLabel,
+                moveOffScreen: showPassword,
+                externalCss: {
+                    'input': true,
+                    'text-box': true,
+                    'has-error': passwordTextbox.error,
+                    'show-reveal-password': svr.fFixShowRevealPassword }" autocomplete="current-password" aria-describedby="loginHeader passwordError  " placeholder="Password" aria-label="Enter the password for snehac@amphenol-hsio.com" tabindex="0">
+then give password and click sign in
+<input type="submit" id="idSIButton9" class="win-button button_primary high-contrast-overrides button ext-button primary ext-primary" data-report-event="Signin_Submit" data-report-trigger="click" data-report-value="Submit" data-bind="
+                attr: primaryButtonAttributes,
+                css: { 'high-contrast-overrides': true },
+                externalCss: {
+                    'button': true,
+                    'primary': true },
+                value: primaryButtonText() || str['CT_PWD_STR_SignIn_Button_Next'],
+                hasFocus: focusOnPrimaryButton,
+                click: svr.fEnableLivePreview ?  function() { } : primaryButton_onClick,
+                clickBubble: !svr.fEnableLivePreview,
+                enable: isPrimaryButtonEnabled,
+                visible: isPrimaryButtonVisible,
+                preventTabbing: primaryButtonPreventTabbing" value="Sign in" data-report-attached="1">
+if everything is successful then
+this element shows up
+<li class="k-item k-menu-item k-state-default k-first k-last" role="menuitem" aria-haspopup="true" data-uid="d3636dfb-76bd-4c7c-a8ce-613278fe7974" style="z-index: auto;" id="kMenuUserInfo_mn_active"><span class="k-link k-menu-link"><span data-id="" class="fa fa-user"></span><span class="k-menu-expand-arrow k-icon k-i-arrow-60-down"></span></span><div class="k-animation-container" style="width: 259.672px; height: 360px; overflow: hidden; z-index: 10002; top: 45.75px; left: 0px; box-sizing: content-box; display: none; position: absolute;" aria-hidden="true"><ul class="k-group k-menu-group k-popup k-reset" style="max-height: 1300px; overflow: auto; position: absolute; font-size: 14px; font-family: system-ui, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, Oxygen, Ubuntu, Cantarell, &quot;Fira Sans&quot;, &quot;Droid Sans&quot;, &quot;Helvetica Neue&quot;, sans-serif; font-stretch: 100%; font-style: normal; font-weight: 400; line-height: normal; display: none; transform: translateY(-360px);" role="menu" data-role="popup" aria-hidden="true"><li class="k-item k-menu-item k-state-default k-first" role="menuitem" data-uid="ebc9d69d-69c8-42d9-81a5-c387fde55c20"><span class="k-link k-menu-link"><a class="menuLink bottomMenuSeparator" href="#/view/qraview/maint?viewMetaUri=urn:view:meta:com.qad.qracore.users&amp;qraViewId=Maint&amp;viewAction=UPDATE&amp;userId=snehac" data-id="userMenuItem" tabindex="-1">Profile: Sneha Chhabra</a></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="15cfb3f8-08d9-4260-86d4-0436092f2fed"><span class="k-link k-menu-link"><span class="menuLink displayDensity">Display Density</span></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="65417496-0c96-40a6-8663-c44c95a12123"><span class="k-link k-menu-link"><span class="menuLink activeDensity" data-id="comfortableDensityItem"><span class="fa fa-check"></span>Comfortable</span></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="2e3a3325-53f6-4884-9c40-d7d1eb93029e"><span class="k-link k-menu-link"><span class="menuLink inactiveDensity bottomMenuSeparator" data-id="compactDensityItem"><span></span>Compact</span></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="fc9fa7d5-e4d5-45c7-ba43-69ee9c5f44a1"><span class="k-link k-menu-link"><a class="menuLink" href="#/view/qraview/hybridbrowse?viewMetaUri=urn:view:meta:com.qad.background.submittedBackgroundProcessing" data-id="submittedBackgroundProcessingMenuItem" tabindex="-1">Submitted Background Processing</a></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="e11f73e2-7824-4ef0-9e11-22e9b7eb3bdc"><span class="k-link k-menu-link"><a class="menuLink" href="#/view/qraview/hybridbrowse?viewMetaUri=urn:view:meta:com.qad.approvals.submittedApprovals" data-id="submittedApprovalsMenuItem" tabindex="-1">Submitted Approvals</a></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="75795bcc-3f97-400d-a095-16b04014d671"><span class="k-link k-menu-link"><a class="menuLink" href="#/view/qraview/hybridbrowse?viewMetaUri=urn:view:meta:com.qad.approvals.futureApprovals" data-id="futureApprovalsMenuItem" tabindex="-1">Future Approvals</a></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="c2ed35a8-09b8-4a7d-af3d-5c05f7c11a7e"><span class="k-link k-menu-link"><a href="#/view/qraview/maint?viewMetaUri=urn:view:meta:com.qad.approvals.delegationConfigurations&amp;qraViewId=Maint&amp;delegatorId=snehac" class="bottomMenuSeparator menuLink" data-id="approvalDelegationMenuItem" tabindex="-1">Approval Delegation</a></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="de60ff8c-87d2-4668-9341-8227608d50c9"><span class="k-link k-menu-link"><a class="menuLink" href="#/view/qraview/favorites" data-id="favoritesMenuItem" tabindex="-1">Favorites Setup</a></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="644397a4-13f7-4c1d-bc97-5f86d9caf216"><span class="k-link k-menu-link"><span class="menuLink" data-id="setAsHomepageMenuItem" tabindex="-1">Set Current as Home</span></span></li><li class="k-item k-menu-item k-state-default" role="menuitem" data-uid="c57703dc-bed1-49f3-bd9c-8d57bc716a9e"><span class="k-link k-menu-link"><span class="menuLink" data-id="resetDefaultHomepageMenuItem">Reset Home to Default</span></span></li><li class="k-item k-menu-item k-state-default k-last" role="menuitem" data-uid="b3f897c6-46c4-41e9-aa18-4d2d0c2daa6a"><span class="k-link k-menu-link"><span class="menuLink" data-id="logoutMenuItem">Sign Out</span></span></li></ul></div></li>
