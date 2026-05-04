@@ -68,6 +68,7 @@ templates/
 
 - QAD browser automation lives in `src/downloaders/qad/downloader.py`.
 - Source type remains `qad_playwright` in `config/settings.xlsx` under the `Download Sources` sheet.
+- Enabled QAD rows are batched into one Playwright session: one browser launch, one login, multiple file downloads.
 - The downloader uses Playwright with a dedicated persistent browser profile and should normally run headed on first use because MFA/manual login may be required.
 - Runtime browser artifacts are written under `runtime/` or `.runtime/` and should never be committed.
 - Required environment variables (recommended names):
@@ -94,6 +95,7 @@ You can add extra rows using `options.<name>` in the `Setting` column for a file
 - `options.export_button_selector`
 - `options.download_button_selector`
 - `options.post_login_url_contains`
+- `options.download_timeout_seconds`
 
 ### QAD global settings sheet (qad_settings)
 
@@ -149,4 +151,3 @@ python scripts/qad_chrome_profile.py reset
 # Print all resolved paths and settings (no passwords)
 python scripts/qad_chrome_profile.py paths
 ```
-- `options.download_timeout_seconds`

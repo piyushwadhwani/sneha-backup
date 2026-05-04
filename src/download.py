@@ -570,11 +570,17 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
 
     target_files = files if files else list(file_map.keys())
 
-    results: list[DownloadResult] = []
+    ordered_keys: list[str] = []
+    results_by_key: dict[str, DownloadResult] = {}
+    non_qad_configs: list[DownloadConfig] = []
+    qad_configs: list[DownloadConfig] = []
+
     for file_key in target_files:
         if file_key not in file_map:
             logger.warning("Unknown file key '%s'. Skipping.", file_key)
             continue
+
+        ordered_keys.append(file_key)
 
         src_cfg = config.get("download_sources", {}).get(file_key, {})
 
@@ -601,22 +607,28 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
                 file_key,
                 dl_config.source_type,
             )
-            results.append(
-                DownloadResult(
-                    file_key=file_key,
-                    dest_filename=file_map[file_key],
-                    status="skipped_disabled",
-                    source_type=dl_config.source_type,
-                    dest_path=os.path.join(dest_dir, file_map[file_key]),
-                    size_bytes=None,
-                    sha256=None,
-                    duration_seconds=0,
-                    note="Set enabled=true in Download Sources sheet to activate.",
-                )
+            skipped = DownloadResult(
+                file_key=file_key,
+                dest_filename=file_map[file_key],
+                status="skipped_disabled",
+                source_type=dl_config.source_type,
+                dest_path=os.path.join(dest_dir, file_map[file_key]),
+                size_bytes=None,
+                sha256=None,
+                duration_seconds=0,
+                note="Set enabled=true in Download Sources sheet to activate.",
             )
+            results_by_key[file_key] = skipped
+            _log_result(logger, skipped)
             continue
 
-        logger.info("[%s] Downloading via %s...", file_key, dl_config.source_type)
+        if dl_config.source_type == "qad_playwright":
+            qad_configs.append(dl_config)
+        else:
+            non_qad_configs.append(dl_config)
+
+    for dl_config in non_qad_configs:
+        logger.info("[%s] Downloading via %s...", dl_config.file_key, dl_config.source_type)
         downloader = get_downloader(dl_config)
 
         try:
@@ -624,19 +636,30 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
         except NotImplementedError as e:
             # Stub not yet implemented - treat as manual, do not crash.
             result = DownloadResult(
-                file_key=file_key,
-                dest_filename=file_map[file_key],
+                file_key=dl_config.file_key,
+                dest_filename=dl_config.dest_filename,
                 status="skipped_manual",
                 source_type=dl_config.source_type,
-                dest_path=os.path.join(dest_dir, file_map[file_key]),
+                dest_path=os.path.join(dest_dir, dl_config.dest_filename),
                 size_bytes=None,
                 sha256=None,
                 duration_seconds=0,
                 note=str(e),
             )
 
-        results.append(result)
+        results_by_key[dl_config.file_key] = result
         _log_result(logger, result)
+
+    if qad_configs:
+        logger.info("[QAD] Processing %s files in one shared browser session.", len(qad_configs))
+        qad_results = QADDownloader.download_many(qad_configs, month=month)
+        for result in qad_results:
+            results_by_key[result.file_key] = result
+            _log_result(logger, result)
+
+    results: list[DownloadResult] = [
+        results_by_key[key] for key in ordered_keys if key in results_by_key
+    ]
 
     statuses = {r.status for r in results}
     if "failed" in statuses:
