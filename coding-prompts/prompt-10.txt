@@ -1,0 +1,449 @@
+Prompt 10 — Implement QAD browser download automation
+
+You are working in an existing Python project called reporting-automation.
+
+Before editing, inspect the existing project structure, especially:
+
+  src/download.py
+  src/download_contracts.py
+  src/downloaders/qad/downloader.py
+  src/downloaders/qad/__init__.py
+  src/config_loader.py
+  src/run.py
+  requirements.txt
+  config/settings.xlsx
+  coding-prompts/
+
+PROJECT CONTEXT
+This project automates a monthly reporting workflow.
+
+The monthly flow is:
+
+  1. Download QAD source files into:
+       data/raw_temp/YYYY/MM/
+
+  2. Promote files into:
+       data/raw/YYYY/MM/
+
+  3. Validate mappings and source files.
+
+  4. Transform data using DuckDB.
+
+  5. Export curated files.
+
+  6. Generate Excel reports.
+
+  7. Finalize monthly snapshot.
+
+The download system uses a downloader registry. The QAD source type is:
+
+  qad_playwright
+
+The QAD-specific implementation should live in:
+
+  src/downloaders/qad/downloader.py
+
+Do not move QAD code back into src/download.py.
+
+HIGH-LEVEL GOAL
+Implement browser-based file download automation for QAD using Playwright.
+
+The implementation should:
+
+  - Use a dedicated Chrome/Chromium profile directory.
+  - Support headed mode for first-time login and MFA.
+  - Reuse the browser profile for future runs.
+  - Download the requested QAD export file.
+  - Save the final file into the destination path provided by the existing download framework.
+  - Return a proper DownloadResult.
+  - Never store or log credentials.
+  - Fail clearly when QAD selectors or navigation details are missing.
+
+IMPORTANT CONSTRAINTS
+Do not change the settings workbook schema unless absolutely necessary.
+
+Do not hardcode passwords.
+
+Do not commit or create credentials.
+
+Do not log passwords, cookies, local storage, authorization headers, or session tokens.
+
+Do not use the user’s normal Chrome profile.
+
+Do not require source_type changes. Existing settings must continue using:
+
+  source_type=qad_playwright
+
+Do not break existing source types:
+
+  manual
+  sftp
+  http
+  sharepoint
+  network_folder
+  email
+
+Do not silently report success unless a real file exists at the final destination path and has size > 0.
+
+CONFIG EXPECTATIONS
+The existing DownloadConfig may already expose fields such as:
+
+  name
+  source_type
+  url
+  username_env
+  password_env
+  filename
+  enabled
+  options
+
+Inspect the actual implementation before changing anything.
+
+Prefer using existing fields.
+
+If QAD needs additional configuration, read it from config.options where possible instead of changing the workbook schema.
+
+Support the following optional QAD options if options exist:
+
+  profile_dir_env
+  download_dir_env
+  headless_env
+  login_url
+  export_url
+  username_selector
+  password_selector
+  submit_selector
+  export_button_selector
+  download_button_selector
+  post_login_url_contains
+  download_timeout_seconds
+
+Use sensible defaults only where safe.
+
+Example environment variables:
+
+  QAD_USERNAME
+  QAD_PASSWORD
+  QAD_CHROME_PROFILE_DIR
+  QAD_DOWNLOAD_DIR
+  QAD_HEADLESS
+
+Expected settings.xlsx style:
+
+  source_type: qad_playwright
+  url: QAD login or export page
+  username_env: QAD_USERNAME
+  password_env: QAD_PASSWORD
+  filename: expected downloaded filename
+  options.profile_dir_env: QAD_CHROME_PROFILE_DIR
+  options.download_dir_env: QAD_DOWNLOAD_DIR
+  options.headless_env: QAD_HEADLESS
+
+If options are not implemented in the config system, add only the smallest safe support needed.
+
+IMPLEMENTATION REQUIREMENTS
+
+1. Update dependencies
+
+Check requirements.txt.
+
+If Playwright is missing, add:
+
+  playwright
+
+Do not install browsers in code. Instead, provide a clear error message if Playwright/browser dependencies are missing, for example:
+
+  Playwright is installed but browsers may not be. Run:
+    python -m playwright install chromium
+
+2. Implement QADDownloader.download()
+
+In:
+
+  src/downloaders/qad/downloader.py
+
+Implement:
+
+  class QADDownloader(BaseDownloader):
+      source_type = "qad_playwright"
+
+      def download(self) -> DownloadResult:
+          ...
+
+The method should:
+
+  - Start a timer.
+  - Resolve destination path using the existing BaseDownloader helper, likely self._dest_path().
+  - Ensure destination parent directory exists.
+  - Read username from username_env if configured.
+  - Read password only through password_env using the existing helper if available.
+  - Resolve profile directory.
+  - Resolve browser temporary download directory.
+  - Launch Playwright persistent context.
+  - Navigate to QAD login/export URL.
+  - Log in only when needed.
+  - Trigger the export/download.
+  - Wait for the download event.
+  - Save the download to a temporary file.
+  - Move or copy the downloaded file to the final destination path.
+  - Validate final file exists and file size > 0.
+  - Calculate sha256 using the existing sha256_file helper.
+  - Return DownloadResult(status="downloaded", ...).
+
+3. Browser profile handling
+
+Use Playwright persistent context:
+
+  playwright.chromium.launch_persistent_context(
+      user_data_dir=str(profile_dir),
+      headless=headless,
+      accept_downloads=True,
+      downloads_path=str(download_dir),
+  )
+
+Profile directory rules:
+
+  - Use options.profile_dir if provided.
+  - Else use env var from options.profile_dir_env if provided.
+  - Else use:
+      .runtime/browser-profiles/qad/chrome-profile
+    or:
+      runtime/browser-profiles/qad/chrome-profile
+    depending on existing project conventions.
+
+Download directory rules:
+
+  - Use options.download_dir if provided.
+  - Else use env var from options.download_dir_env if provided.
+  - Else use:
+      runtime/browser-profiles/qad/downloads
+
+Create these directories if they do not exist.
+
+Add .gitignore entries if needed:
+
+  runtime/
+  .runtime/
+  **/chrome-profile/
+
+4. Headless handling
+
+Default should be:
+
+  headless = False
+
+Allow override from env var configured by options.headless_env.
+
+Treat the following as true:
+
+  true
+  1
+  yes
+  y
+
+Treat the following as false:
+
+  false
+  0
+  no
+  n
+
+If no value is provided, use false.
+
+5. Login behavior
+
+Because QAD deployments differ, implement login using configurable selectors.
+
+Support these optional selectors:
+
+  username_selector
+  password_selector
+  submit_selector
+
+Login flow:
+
+  - Open login/export URL.
+  - If username_selector and password_selector are provided and visible:
+      - Fill username.
+      - Fill password.
+      - Click submit_selector if provided.
+      - Else press Enter.
+  - If selectors are missing:
+      - Do not guess random selectors.
+      - In headed mode, allow the user to complete login manually.
+      - Wait for either:
+          - post_login_url_contains if configured
+          - export page URL if configured
+          - network idle / page load as a fallback
+  - In headless mode, missing selectors should fail clearly with a helpful error.
+
+Do not log the username or password values.
+
+6. Export/download behavior
+
+Support these optional options:
+
+  export_url
+  export_button_selector
+  download_button_selector
+
+Flow:
+
+  - If export_url is configured, navigate to it after login.
+  - Else use config.url as the page to interact with.
+  - If export_button_selector is configured, click it.
+  - Then wait for download while clicking download_button_selector.
+  - If only download_button_selector is configured, wait for download while clicking it.
+  - If neither selector is configured, fail clearly with a helpful message telling the user to configure QAD selectors in settings/options.
+
+Use Playwright pattern:
+
+  with page.expect_download(timeout=download_timeout_ms) as download_info:
+      page.locator(download_button_selector).click()
+  download = download_info.value
+
+Then:
+
+  download.save_as(str(temp_download_path))
+
+Use the suggested filename from the browser when helpful, but final destination should come from self._dest_path().
+
+7. Timeout handling
+
+Support:
+
+  download_timeout_seconds
+
+Default:
+
+  120
+
+Convert to milliseconds for Playwright.
+
+Fail with a helpful message if timeout occurs.
+
+8. Error handling
+
+Return DownloadResult(status="failed", ...) for normal automation failures.
+
+Return DownloadResult(status="downloaded", ...) only after validation succeeds.
+
+Handle ImportError for Playwright:
+
+  - Return failed DownloadResult
+  - Include message telling the user to install Playwright and Chromium:
+      pip install playwright
+      python -m playwright install chromium
+
+Handle missing password env var using existing helper behavior if available.
+
+Handle missing profile env var clearly.
+
+Handle missing selectors clearly.
+
+Use try/finally to close browser context.
+
+9. Logging
+
+Use existing project logging style if present.
+
+Log safe messages only:
+
+  - Starting QAD download
+  - Using configured Chrome profile directory
+  - Opening QAD page
+  - Waiting for download
+  - Download saved to destination
+  - File size and hash calculated
+
+Do not log:
+
+  - password
+  - cookies
+  - local storage
+  - auth headers
+  - secret URLs with tokens
+
+10. Small helper functions
+
+Inside src/downloaders/qad/downloader.py, add small private helpers if useful:
+
+  _option(name, default=None)
+  _env_option(name, default=None)
+  _bool_from_env(env_name, default=False)
+  _resolve_profile_dir()
+  _resolve_download_dir()
+  _get_username()
+  _get_qad_timeout_ms()
+  _wait_for_manual_login(page)
+
+Keep helpers simple and well typed.
+
+11. Optional profile lock
+
+Add a simple lock file to prevent two QAD downloads using the same profile at once.
+
+Example:
+
+  runtime/browser-profiles/qad/.lock
+
+If lock exists, fail with a clear message:
+
+  QAD Chrome profile appears to be in use. Close other automation/browser sessions or remove the stale lock file.
+
+Make sure the lock is removed in finally.
+
+If this adds too much complexity, skip it for now.
+
+12. Tests / validation
+
+Run:
+
+  python -m py_compile src/download.py src/downloaders/qad/downloader.py
+
+Run:
+
+  python src/run.py download
+
+If there is a CLI for a specific month, also run:
+
+  python src/download.py --month 2025-01
+
+Expected behavior without selectors:
+
+  - In headed mode, the browser may open and allow manual login.
+  - If download selectors are not configured, the QAD source should fail clearly.
+  - The pipeline should not falsely mark QAD as downloaded.
+
+Expected behavior with selectors:
+
+  - Browser opens or runs headless depending on config.
+  - QAD page loads.
+  - Login is performed or existing profile session is reused.
+  - Export/download is triggered.
+  - File is saved to data/raw_temp/YYYY/MM/<filename>.
+  - DownloadResult includes size_bytes, sha256, duration_seconds.
+
+13. Documentation
+
+Update or create a short QAD downloader note, either in README.md or docs if they exist.
+
+Include:
+
+  - QAD automation lives in src/downloaders/qad/downloader.py.
+  - It uses Playwright and a dedicated browser profile.
+  - First run should usually be headed because MFA may require manual login.
+  - Chrome profile and runtime downloads must not be committed.
+  - Required env vars:
+      QAD_USERNAME
+      QAD_PASSWORD
+      QAD_CHROME_PROFILE_DIR
+      QAD_DOWNLOAD_DIR
+  - Playwright browser install command:
+      python -m playwright install chromium
+
+14. Do not over-engineer
+
+This should be a practical implementation, not a large framework.
+
+Keep the code readable, defensive, and easy to customize once actual QAD selectors are known.
