@@ -515,6 +515,31 @@ def get_downloader(config: DownloadConfig) -> BaseDownloader:
     return cls(config)
 
 
+def patch_download_month_paths(config: dict, month: str) -> None:
+    """Update month-scoped path values used by the download stage."""
+    config["month"] = month
+    year, month_num = month.split("-")
+
+    paths = config.get("paths", {})
+    raw_temp_root = Path(paths.get("raw_temp_root", "data/raw_temp"))
+    raw_root = Path(paths.get("raw_root", "data/raw"))
+    finalized_root = Path(paths.get("finalized_root", "data/finalized"))
+
+    paths.update(
+        {
+            "raw_temp_month_dir": str(raw_temp_root / year / month_num),
+            "raw_month_dir": str(raw_root / year / month_num),
+            "finalized_month_dir": str(finalized_root / year / month_num),
+            "snapshot_dir": str(Path("mappings") / "snapshots" / year / month_num),
+            "log_path": str(Path("logs") / year / month_num / f"v{config.get('run_version', 1)}_run.log"),
+            "raw_revenue_path": str(raw_root / year / month_num / paths["revenue_filename"]),
+            "raw_backlog_path": str(raw_root / year / month_num / paths["backlog_filename"]),
+            "raw_gl_path": str(raw_root / year / month_num / paths["gl_filename"]),
+        }
+    )
+    config["paths"] = paths
+
+
 def run_download(month: str, config: dict, files: list[str] | None = None) -> DownloadSummary:
     """
     Download QAD raw files into data/raw_temp/YYYY/MM/.

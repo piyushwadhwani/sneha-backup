@@ -569,12 +569,12 @@ def _cmd_menu() -> None:
 )
 def _cmd_download(month: str | None, files: tuple[str, ...]) -> None:
     """Download QAD raw files from configured sources into raw_temp."""
-    from src.download import run_download
+    from src.download import patch_download_month_paths, run_download
 
     try:
         config = load_settings()
         if month:
-            config["month"] = month
+            patch_download_month_paths(config, month)
         summary = run_download(
             config["month"],
             config,

@@ -9,7 +9,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config_loader import ConfigError, load_settings
-from src.download import run_download
+from src.download import patch_download_month_paths, run_download
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     month = args.month or config["month"]
-    config["month"] = month
+    patch_download_month_paths(config, month)
     selected_files = args.file if args.file else None
 
     print(f"Running download test for month {month}...")
