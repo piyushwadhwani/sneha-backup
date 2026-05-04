@@ -21,11 +21,20 @@ LOGGER = logging.getLogger(__name__)
 
 class QADDownloader(BaseDownloader):
     source_type = "qad_playwright"
+    QAD_SAML_BUTTON_SELECTOR = "button#logInBtnHSIO_Prod_SAML"
+    MICROSOFT_USERNAME_SELECTOR = "input#i0116, input[name='loginfmt']"
+    MICROSOFT_PASSWORD_SELECTOR = "input#i0118, input[name='passwd']"
+    MICROSOFT_SUBMIT_SELECTOR = "input#idSIButton9"
+    QAD_LOGGED_IN_SELECTOR = (
+        "li#kMenuUserInfo_mn_active, [data-id='userMenuItem'], [data-id='logoutMenuItem']"
+    )
 
     def __init__(self, config: DownloadConfig):
         super().__init__(config)
         self._logged_in = False
         self._session_defaults: dict[str, str | int | bool | Path | None] = {}
+        self._login_config: DownloadConfig = config
+        self._qad_settings: dict[str, str] = {}
 
     def _option(self, name: str, default: str | None = None) -> str | None:
         """Read a setting from the source-row options dict."""
@@ -88,178 +97,170 @@ class QADDownloader(BaseDownloader):
             timeout_seconds = fallback_seconds
         return int(timeout_seconds * 1000)
 
-    def _qad_get_password(self, config: DownloadConfig, qad_settings: dict[str, str]) -> str:
-        """Read QAD password from the configured env var with global fallback."""
-        from src.downloaders.qad.settings import resolve_password_env
-        env_var = resolve_password_env(
-            config_password_env=config.password_env,
-            qad_settings=qad_settings,
-        )
-        if not env_var:
-            raise ValueError(
-                f"No password_env configured for '{config.file_key}'. "
-                "Set password_env in Download Sources or qad_settings.password_env in settings.xlsx."
-            )
-        password = os.environ.get(env_var)
-        if not password:
-            raise EnvironmentError(
-                f"Environment variable '{env_var}' is not set or is empty.\n"
-                f"  Windows:  set {env_var}=yourpassword\n"
-                f"  Mac/Linux: export {env_var}=yourpassword"
-            )
-        return password
-
-    def _wait_for_manual_login(
-        self,
-        page,
-        timeout_ms: int,
-        post_login_url_contains: str | None,
-        export_url: str | None,
-        initial_url: str,
-    ) -> None:
-        start = time.time()
-        deadline = start + (timeout_ms / 1000.0)
-        allow_fallback_after = start + 5.0
-
-        while time.time() < deadline:
-            current_url = page.url or ""
-            if post_login_url_contains and post_login_url_contains in current_url:
-                return
-            if export_url and export_url in current_url:
-                return
-            if current_url and current_url != initial_url:
-                return
-
-            try:
-                page.wait_for_load_state("networkidle", timeout=1000)
-                if not post_login_url_contains and not export_url and time.time() >= allow_fallback_after:
-                    # Fallback for unknown QAD flows: if no explicit URL hints are configured,
-                    # allow headed sessions to continue after user interaction settles.
-                    return
-            except Exception:
-                page.wait_for_timeout(500)
-
-        raise TimeoutError(
-            "Timed out while waiting for manual QAD login to complete. "
-            "Set options.post_login_url_contains or options.export_url to make login detection reliable."
-        )
-
-    def _is_logged_in(self, page) -> bool:
-        post_login_url_contains = self._session_defaults.get("post_login_url_contains")
-        user_menu_selector = self._session_defaults.get("user_menu_selector")
-
+    def _is_visible(self, page, selector: str, timeout_ms: int = 1000) -> bool:
         try:
-            current_url = page.url or ""
+            page.locator(selector).first.wait_for(state="visible", timeout=timeout_ms)
+            return True
         except Exception:
             return False
 
-        if user_menu_selector:
-            try:
-                if page.locator(str(user_menu_selector)).count() > 0:
-                    return True
-            except Exception:
-                pass
+    def _click_if_visible(self, page, selector: str, timeout_ms: int = 1000) -> bool:
+        if not self._is_visible(page, selector, timeout_ms=timeout_ms):
+            return False
+        page.locator(selector).first.click(timeout=timeout_ms)
+        return True
 
-        if post_login_url_contains and str(post_login_url_contains) in current_url:
+    def _is_logged_in(self, page) -> bool:
+        if self._is_visible(page, self.QAD_LOGGED_IN_SELECTOR, timeout_ms=1000):
             return True
 
-        return False
+        if self._is_visible(page, self.QAD_SAML_BUTTON_SELECTOR, timeout_ms=1000):
+            self._logged_in = False
+            return False
 
-    def do_login(self, page, config: DownloadConfig, qad_settings: dict[str, str]) -> None:
-        """Idempotent login helper for shared-session mode."""
+        if not self._logged_in:
+            return False
+
+        try:
+            current_url = (page.url or "").lower()
+        except Exception:
+            self._logged_in = False
+            return False
+
+        if "microsoft" in current_url:
+            self._logged_in = False
+            return False
+
+        return True
+
+    def _wait_for_logged_in(self, page, timeout_ms: int) -> bool:
+        return self._is_visible(page, self.QAD_LOGGED_IN_SELECTOR, timeout_ms=timeout_ms)
+
+    def _get_username(self) -> str:
         from src.downloaders.qad.settings import resolve_username_env
 
-        if self._logged_in and self._is_logged_in(page):
-            return
+        env_var = resolve_username_env(
+            source_options=dict(self._login_config.options or {}),
+            qad_settings=self._qad_settings,
+        )
+        username = os.environ.get(env_var, "").strip()
+        if not username:
+            raise QADLoginError(f"Environment variable '{env_var}' is not set or is empty.")
+        return username
 
-        timeout_ms = int(self._session_defaults["login_timeout_ms"])
-        headless = bool(self._session_defaults["headless"])
-        login_url = str(self._session_defaults["login_url"])
-        export_url = self._session_defaults.get("export_url")
-        post_login_url_contains = self._session_defaults.get("post_login_url_contains")
-        username_selector = self._session_defaults.get("username_selector")
-        password_selector = self._session_defaults.get("password_selector")
-        submit_selector = self._session_defaults.get("submit_selector")
+    def _get_password(self) -> str:
+        from src.downloaders.qad.settings import resolve_password_env
+
+        env_var = resolve_password_env(
+            config_password_env=self._login_config.password_env,
+            qad_settings=self._qad_settings,
+        )
+        password = os.environ.get(env_var, "")
+        if not password:
+            raise QADLoginError(f"Environment variable '{env_var}' is not set or is empty.")
+        return password
+
+    def _get_login_timeout_ms(self) -> int:
+        return int(self._session_defaults.get("login_timeout_ms") or 180000)
+
+    def _is_headless(self) -> bool:
+        return bool(self._session_defaults.get("headless"))
+
+    def do_login(self, page) -> bool:
+        """Idempotent QAD login helper for shared-session mode."""
+        timeout_ms = self._get_login_timeout_ms()
+        login_url = self._session_defaults.get("login_url")
+        if not login_url:
+            raise QADLoginError("QAD login URL is not configured for this session.")
+
+        if self._logged_in and self._is_logged_in(page):
+            LOGGER.info("QAD login already active.")
+            return True
 
         if self._is_logged_in(page):
             self._logged_in = True
-            return
+            LOGGER.info("QAD login already active.")
+            return True
 
         try:
-            page.goto(login_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            page.goto(str(login_url), wait_until="domcontentloaded", timeout=timeout_ms)
         except Exception as exc:
             raise QADLoginError(f"Could not open QAD login URL: {exc}") from exc
 
-        initial_url = page.url or login_url
+        if self._is_logged_in(page):
+            self._logged_in = True
+            LOGGER.info("QAD login confirmed.")
+            return True
 
-        if username_selector or password_selector:
-            if not (username_selector and password_selector):
-                raise QADLoginError(
-                    "Both username_selector and password_selector are required for automated login."
-                )
+        if self._click_if_visible(page, self.QAD_SAML_BUTTON_SELECTOR, timeout_ms=2000):
+            LOGGER.info("Clicking QAD SAML sign-in button.")
+            page.wait_for_timeout(500)
 
-            try:
-                user_exists = page.locator(str(username_selector)).count() > 0
-                pass_exists = page.locator(str(password_selector)).count() > 0
-            except Exception as exc:
-                raise QADLoginError(f"Could not locate QAD login fields: {exc}") from exc
+        if self._is_visible(
+            page,
+            self.MICROSOFT_USERNAME_SELECTOR,
+            timeout_ms=3000,
+        ):
+            LOGGER.info("Microsoft username step detected.")
+            page.locator(self.MICROSOFT_USERNAME_SELECTOR).first.fill(self._get_username())
+            if not self._click_if_visible(page, self.MICROSOFT_SUBMIT_SELECTOR, timeout_ms=2000):
+                raise QADLoginError("Microsoft username step did not expose the submit button.")
+            page.wait_for_timeout(500)
 
-            if not (user_exists and pass_exists):
-                if headless:
-                    raise QADLoginError(
-                        "Configured QAD login selectors were not found in headless mode."
-                    )
-                self._wait_for_manual_login(
-                    page,
-                    timeout_ms=timeout_ms,
-                    post_login_url_contains=str(post_login_url_contains) if post_login_url_contains else None,
-                    export_url=str(export_url) if export_url else None,
-                    initial_url=initial_url,
-                )
-            else:
-                username_env_name = resolve_username_env(dict(config.options or {}), qad_settings)
-                username = os.environ.get(username_env_name, "").strip() or (config.username or "").strip()
-                if not username:
-                    raise QADLoginError(
-                        "QAD username is missing. Set username, options.username_env, "
-                        "or qad_settings.username_env."
-                    )
+        if self._is_logged_in(page):
+            self._logged_in = True
+            LOGGER.info("QAD login confirmed.")
+            return True
 
-                password = self._qad_get_password(config, qad_settings)
-                page.locator(str(username_selector)).first.fill(username)
-                page.locator(str(password_selector)).first.fill(password)
-                if submit_selector:
-                    page.locator(str(submit_selector)).first.click()
-                else:
-                    page.locator(str(password_selector)).first.press("Enter")
+        if self._is_visible(
+            page,
+            self.MICROSOFT_PASSWORD_SELECTOR,
+            timeout_ms=3000,
+        ):
+            LOGGER.info("Microsoft password step detected.")
+            page.locator(self.MICROSOFT_PASSWORD_SELECTOR).first.fill(self._get_password())
+            if not self._click_if_visible(page, self.MICROSOFT_SUBMIT_SELECTOR, timeout_ms=2000):
+                raise QADLoginError("Microsoft password step did not expose the submit button.")
+            page.wait_for_timeout(500)
 
-                self._wait_for_manual_login(
-                    page,
-                    timeout_ms=timeout_ms,
-                    post_login_url_contains=str(post_login_url_contains) if post_login_url_contains else None,
-                    export_url=str(export_url) if export_url else None,
-                    initial_url=initial_url,
-                )
-        else:
-            if headless:
-                raise QADLoginError(
-                    "Headless QAD login requires selectors for username/password."
-                )
-            self._wait_for_manual_login(
-                page,
-                timeout_ms=timeout_ms,
-                post_login_url_contains=str(post_login_url_contains) if post_login_url_contains else None,
-                export_url=str(export_url) if export_url else None,
-                initial_url=initial_url,
-            )
+        if self._is_logged_in(page):
+            self._logged_in = True
+            LOGGER.info("QAD login confirmed.")
+            return True
 
-        if not self._is_logged_in(page):
+        current_url = ""
+        try:
+            current_url = page.url or ""
+        except Exception:
+            current_url = ""
+
+        if (
+            "microsoft" in current_url.lower()
+            and not self._is_visible(page, self.MICROSOFT_USERNAME_SELECTOR, timeout_ms=1000)
+            and not self._is_visible(page, self.MICROSOFT_PASSWORD_SELECTOR, timeout_ms=1000)
+            and self._click_if_visible(page, self.MICROSOFT_SUBMIT_SELECTOR, timeout_ms=2000)
+        ):
+            page.wait_for_timeout(500)
+
+        if self._is_logged_in(page):
+            self._logged_in = True
+            LOGGER.info("QAD login confirmed.")
+            return True
+
+        if self._is_headless():
             raise QADLoginError(
-                "Shared QAD login did not reach an authenticated page. "
-                "Set post_login_url_contains or user_menu_selector to improve detection."
+                "QAD login requires MFA/manual interaction but browser is running headless."
             )
+
+        LOGGER.info("Waiting for manual MFA/login completion.")
+        print("Complete MFA/login in the browser. Waiting for QAD user menu...")
+        LOGGER.info("Waiting for QAD login confirmation.")
+        if not self._wait_for_logged_in(page, timeout_ms=timeout_ms):
+            raise QADLoginError("QAD login did not reach the authenticated user menu.")
 
         self._logged_in = True
+        LOGGER.info("QAD login confirmed.")
+        return True
 
     def _open_context(self, reference_config: DownloadConfig, qad_settings: dict[str, str], playwright):
         from src.downloaders.qad.settings import (
@@ -301,16 +302,13 @@ class QADDownloader(BaseDownloader):
             fallback_seconds=max(reference_config.timeout_seconds, 120),
         )
 
+        self._login_config = reference_config
+        self._qad_settings = dict(qad_settings)
+        self._logged_in = False
+
         self._session_defaults = {
             "login_url": login_url,
             "export_url": get_qad_setting("export_url", source_options, qad_settings),
-            "username_selector": get_qad_setting("username_selector", source_options, qad_settings),
-            "password_selector": get_qad_setting("password_selector", source_options, qad_settings),
-            "submit_selector": get_qad_setting("submit_selector", source_options, qad_settings),
-            "post_login_url_contains": get_qad_setting(
-                "post_login_url_contains", source_options, qad_settings
-            ),
-            "user_menu_selector": get_qad_setting("user_menu_selector", source_options, qad_settings),
             "headless": headless,
             "profile_dir": profile_dir,
             "download_dir": download_dir,
@@ -366,7 +364,7 @@ class QADDownloader(BaseDownloader):
 
         try:
             if not self._is_logged_in(page):
-                self.do_login(page, config, qad_settings)
+                self.do_login(page)
 
             file_url = resolve_qad_url(
                 source_host=config.host,
@@ -481,8 +479,8 @@ class QADDownloader(BaseDownloader):
                 context, page, lock_path = runner._open_context(reference, qad_settings, playwright)
 
                 try:
-                    runner.do_login(page, reference, qad_settings)
-                    LOGGER.info("QAD login confirmed.")
+                    if not runner.do_login(page):
+                        raise QADLoginError("QAD login did not complete successfully.")
                 except Exception as exc:
                     error_text = f"Shared QAD login failed: {exc}"
                     LOGGER.error(error_text)
