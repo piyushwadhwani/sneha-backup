@@ -4,8 +4,6 @@ import json
 import os
 import sys
 import time
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -14,82 +12,13 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.utils import ensure_dir, setup_logger, sha256_file
-
-
-@dataclass
-class DownloadConfig:
-    file_key: str
-    dest_filename: str
-    dest_dir: str
-    source_type: str
-    enabled: bool
-    host: str
-    port: int | None
-    username: str
-    password_env: str
-    remote_path: str
-    filename_pattern: str
-    timeout_seconds: int
-
-
-@dataclass
-class DownloadResult:
-    file_key: str
-    dest_filename: str
-    status: str
-    source_type: str
-    dest_path: str
-    size_bytes: int | None
-    sha256: str | None
-    duration_seconds: float
-    error: str | None = None
-    note: str | None = None
-
-
-@dataclass
-class DownloadSummary:
-    month: str
-    download_timestamp: str
-    results: list[DownloadResult]
-    overall_status: str
-    download_log_path: str
-
-
-class BaseDownloader(ABC):
-    def __init__(self, config: DownloadConfig):
-        self.config = config
-
-    def _get_password(self) -> str:
-        """
-        Read password from environment variable named in config.password_env.
-        Never accept a hardcoded password.
-        """
-        env_var = self.config.password_env
-        if not env_var:
-            raise ValueError(
-                f"No password_env configured for {self.config.file_key}. "
-                f"Set password_env to the name of an environment variable "
-                f"that holds the password."
-            )
-        password = os.environ.get(env_var)
-        if not password:
-            raise EnvironmentError(
-                f"Environment variable '{env_var}' is not set or is empty. "
-                f"Set it in your system environment before running the pipeline.\n"
-                f"Windows:  set {env_var}=yourpassword\n"
-                f"Mac/Linux: export {env_var}=yourpassword"
-            )
-        return password
-
-    def _ensure_dest_dir(self):
-        os.makedirs(self.config.dest_dir, exist_ok=True)
-
-    def _dest_path(self) -> str:
-        return os.path.join(self.config.dest_dir, self.config.dest_filename)
-
-    @abstractmethod
-    def download(self) -> DownloadResult:
-        """Download the file and return a DownloadResult."""
+from src.download_contracts import (
+    BaseDownloader,
+    DownloadConfig,
+    DownloadResult,
+    DownloadSummary,
+)
+from src.downloaders.qad import QADDownloader
 
 
 class ManualDownloader(BaseDownloader):
@@ -131,71 +60,6 @@ class ManualDownloader(BaseDownloader):
                 f"  {self.config.dest_dir}"
             ),
         )
-
-
-class QADPlaywrightDownloader(BaseDownloader):
-    """
-    Downloads a file from the QAD web UI using Playwright browser automation.
-
-    STUB - requires implementation
-    To implement:
-      1. Install playwright and browser binaries.
-      2. Add login + navigation flow for your QAD environment.
-      3. Trigger the export and save to self._dest_path().
-      4. Validate download completeness and hash.
-
-    Typical config in Download Sources:
-      source_type:      qad_playwright
-      host:             QAD web portal URL (e.g. https://qad.company.com)
-      username:         QAD username
-      password_env:     env var containing password
-      remote_path:      optional report route/path inside QAD UI
-      filename_pattern: optional UI export name pattern
-    """
-
-    def download(self) -> DownloadResult:
-        t0 = time.time()
-        self._ensure_dest_dir()
-        dest = self._dest_path()
-
-        try:
-            _password = self._get_password()
-
-            # TODO: Implement browser automation with Playwright.
-            # Suggested skeleton:
-            # from playwright.sync_api import sync_playwright
-            # with sync_playwright() as p:
-            #     browser = p.chromium.launch(headless=True)
-            #     page = browser.new_page()
-            #     page.goto(self.config.host, timeout=self.config.timeout_seconds * 1000)
-            #     # Fill username/password, navigate to export page, trigger download,
-            #     # and save file to `dest`.
-            #     browser.close()
-
-            raise NotImplementedError(
-                f"QADPlaywrightDownloader is a stub. To enable browser-based QAD "
-                f"download for '{self.config.file_key}':\n"
-                f"  1. Open src/download.py\n"
-                f"  2. Find QADPlaywrightDownloader.download()\n"
-                f"  3. Implement the Playwright login and export steps in the TODO block\n"
-                f"  4. Set source_type=qad_playwright and enabled=true in "
-                f"config/settings.xlsx Download Sources"
-            )
-
-        except NotImplementedError:
-            raise
-        except Exception as e:
-            return DownloadResult(
-                file_key=self.config.file_key,
-                dest_filename=self.config.dest_filename,
-                status="failed",
-                source_type="qad_playwright",
-                dest_path=dest,
-                size_bytes=None,
-                sha256=None,
-                duration_seconds=round(time.time() - t0, 3),
-                error=str(e),
-            )
 
 
 class SFTPDownloader(BaseDownloader):
@@ -630,7 +494,7 @@ class EmailDownloader(BaseDownloader):
 
 DOWNLOADER_REGISTRY = {
     "manual": ManualDownloader,
-    "qad_playwright": QADPlaywrightDownloader,
+    "qad_playwright": QADDownloader,
     "sftp": SFTPDownloader,
     "http": HTTPDownloader,
     "sharepoint": SharePointDownloader,

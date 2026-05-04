@@ -1,0 +1,93 @@
+Refactor the QAD Playwright downloader into its own package using clean Python module structure.
+
+Project context:
+This is a reporting automation project. The download stage currently lives in src/download.py and supports multiple source types through a downloader registry. The QAD browser-based downloader should not clutter src/download.py or the root src/ folder.
+
+Goal:
+Move the QAD-specific downloader into a separate package:
+
+  src/downloaders/qad/downloader.py
+
+Use this package structure:
+
+  src/downloaders/__init__.py
+  src/downloaders/qad/__init__.py
+  src/downloaders/qad/downloader.py
+
+Keep the existing source_type value:
+
+  qad_playwright
+
+Do not change the settings workbook schema.
+Do not change CLI behavior.
+Do not rename source_type.
+Do not implement full QAD browser automation yet unless selectors already exist.
+Keep the current stub behavior, but move it into the new package.
+
+Best-practice requirement:
+Avoid circular imports. If QADDownloader needs BaseDownloader or DownloadResult from src/download.py and that causes circular imports, create:
+
+  src/download_contracts.py
+
+Move only these shared definitions there:
+
+  DownloadConfig
+  DownloadResult
+  DownloadSummary
+  BaseDownloader
+
+Then update src/download.py and src/downloaders/qad/downloader.py to import from src.download_contracts.
+
+Implementation details:
+
+1. Create:
+
+  src/downloaders/__init__.py
+  src/downloaders/qad/__init__.py
+  src/downloaders/qad/downloader.py
+
+2. In src/downloaders/qad/downloader.py, define:
+
+  class QADDownloader(BaseDownloader)
+
+3. In src/downloaders/qad/__init__.py, expose:
+
+  from .downloader import QADDownloader
+
+  __all__ = ["QADDownloader"]
+
+4. Remove the old QADPlaywrightDownloader implementation from src/download.py.
+
+5. Update the registry in src/download.py:
+
+  from src.downloaders.qad import QADDownloader
+
+  DOWNLOADER_REGISTRY = {
+      "manual": ManualDownloader,
+      "qad_playwright": QADDownloader,
+      ...
+  }
+
+6. Keep behavior equivalent:
+If QAD automation is not implemented, QADDownloader should raise NotImplementedError with a clear message pointing to:
+
+  src/downloaders/qad/downloader.py
+
+The orchestration in run_download() should continue catching NotImplementedError and marking the source as skipped_manual or equivalent existing behavior.
+
+7. Do not create a large framework.
+Keep this as a small, clean refactor.
+
+8. Run validation:
+
+  python -m py_compile src/download.py src/downloaders/qad/downloader.py
+
+Also run the existing download command if available:
+
+  python src/run.py download
+
+Expected result:
+- No circular import error.
+- Existing downloaders still work.
+- source_type=qad_playwright still maps to QADDownloader.
+- QAD-specific logic is now isolated under src/downloaders/qad/.
