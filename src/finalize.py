@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import duckdb
+
+if __package__ in {None, ""}:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from src.utils import format_table, sha256_file
+else:
+    from .utils import format_table, sha256_file
+
+
+class FinalizeError(Exception):
+    pass
+
+
+@dataclass
+class FinalizeResult:
+    status: str          # 'finalized' | 'cancelled'
+    month: str
+    source_version: int
+    fin_dir: str
+    files: dict
+    meta_path: str
+
+
+# Monthly parquet filenames to copy (never cumulative_*)
+_MONTHLY_PARQUETS = [
+    "curated_revenue.parquet",
+    "curated_backlog.parquet",
+    "curated_gl.parquet",
+]
+
+# Alternate filenames that some pipeline versions may produce
+_PARQUET_ALTERNATES: dict[str, str] = {
+    "curated_backlog.parquet": "curated_order_backlog.parquet",
+}
+
+
+def run_finalize(month: str, config: dict, force: bool = False) -> FinalizeResult:
+    paths = config["paths"]
+    year, month_num = month.split("-")
+    curated_root = Path(paths["curated_root"])
+    fin_dir = Path(paths["finalized_month_dir"])
+    meta_path = fin_dir / "finalized_meta.json"
+
+    # STEP 1: Find latest curated version
+    month_curated_dir = curated_root / year / month_num
+    latest_version = 0
+    source_dir: "Path | None" = None
+
+    if month_curated_dir.exists():
+        for vdir in month_curated_dir.iterdir():
+            if not vdir.is_dir() or not vdir.name.startswith("v"):
+                continue
+            try:
+                n = int(vdir.name[1:])
+            except ValueError:
+                continue
+            if (vdir / "report_meta.json").exists() and n > latest_version:
+                latest_version = n
+                source_dir = vdir
+
+    if source_dir is None:
+        raise FinalizeError(
+            f"No curated pipeline output found for {month} in {month_curated_dir}.\n"
+            "Run the full pipeline first (menu option 2) before finalizing."
+        )
+
+    # STEP 2: Check if already finalized
+    finalization_history: list[dict] = []
+    if meta_path.exists():
+        try:
+            with meta_path.open("r", encoding="utf-8") as fh:
+                existing_meta = json.load(fh)
+            finalization_history = existing_meta.get("finalization_history", [])
+            prev_at = existing_meta.get("finalized_at", "unknown")
+            prev_ver = existing_meta.get("curated_run_version", "?")
+            print(f"WARNING: {month} was already finalized at {prev_at} (from v{prev_ver}).")
+            print(f"Finalization history: {len(finalization_history)} previous run(s).")
+        except (json.JSONDecodeError, OSError):
+            pass
+
+        if not force:
+            answer = input(
+                f"Re-finalize {month}? This will overwrite finalized data. (yes/no): "
+            ).strip().lower()
+            if answer != "yes":
+                return FinalizeResult(
+                    status="cancelled",
+                    month=month,
+                    source_version=latest_version,
+                    fin_dir=str(fin_dir),
+                    files={},
+                    meta_path=str(meta_path),
+                )
+
+    # STEP 3 & 4: Copy monthly parquets only (never cumulative_*)
+    os.makedirs(fin_dir, exist_ok=True)
+
+    # Temporarily unlock fin_dir if previously chmod'd read-only
+    if os.name != "nt":
+        try:
+            fin_dir.chmod(0o755)
+            for child in fin_dir.iterdir():
+                try:
+                    child.chmod(0o644)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    files_meta: dict[str, dict] = {}
+    con = duckdb.connect()
+    try:
+        for canonical in _MONTHLY_PARQUETS:
+            src_path = source_dir / canonical
+            target_filename = canonical
+
+            # Try alternate filename if canonical not found
+            if not src_path.is_file():
+                alt = _PARQUET_ALTERNATES.get(canonical)
+                if alt:
+                    alt_path = source_dir / alt
+                    if alt_path.is_file():
+                        src_path = alt_path
+                        target_filename = alt
+
+            if not src_path.is_file():
+                continue
+
+            dst_path = fin_dir / target_filename
+            shutil.copy2(src_path, dst_path)
+
+            src_sha = sha256_file(str(src_path))
+            dst_sha = sha256_file(str(dst_path))
+            if dst_sha != src_sha:
+                raise FinalizeError(
+                    f"Integrity check failed after copying {target_filename}: SHA256 mismatch."
+                )
+
+            row_count = con.execute(
+                f"SELECT COUNT(*) FROM read_parquet('{dst_path}')"
+            ).fetchone()[0]
+
+            files_meta[target_filename] = {
+                "sha256": dst_sha,
+                "rows": int(row_count),
+                "size_bytes": dst_path.stat().st_size,
+            }
+
+        # STEP 5: Control totals
+        def _sum_col(parquet_name: str, col: str) -> float:
+            p = fin_dir / parquet_name
+            if not p.is_file():
+                return 0.0
+            val = con.execute(
+                f"SELECT COALESCE(SUM({col}), 0) FROM read_parquet('{p}')"
+            ).fetchone()[0]
+            return float(val or 0)
+
+        control_totals = {
+            "total_revenue": _sum_col("curated_revenue.parquet", "revenue_amount"),
+            "total_gl_debits": _sum_col("curated_gl.parquet", "debit"),
+            "total_gl_credits": _sum_col("curated_gl.parquet", "credit"),
+        }
+    finally:
+        con.close()
+
+    # STEP 5: Write finalized_meta.json
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    finalization_history.append({
+        "finalized_at": now,
+        "curated_run_version": latest_version,
+        "finalized_from": str(source_dir),
+    })
+    meta = {
+        "month": month,
+        "finalized_at": now,
+        "finalized_from": str(source_dir),
+        "curated_run_version": latest_version,
+        "files": files_meta,
+        "control_totals": control_totals,
+        "finalization_history": finalization_history,
+    }
+    with meta_path.open("w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+        fh.write("\n")
+
+    # STEP 6: chmod 0o555 recursively (Unix only)
+    if os.name != "nt":
+        paths_to_lock = [fin_dir] + sorted(fin_dir.rglob("*"))
+        for p in paths_to_lock:
+            try:
+                p.chmod(0o555)
+            except OSError as exc:
+                print(f"Warning: could not set read-only permissions on {p}: {exc}")
+
+    # STEP 7: Print summary
+    summary_rows = [
+        [fname, str(fmeta["rows"]), str(fmeta["size_bytes"]), fmeta["sha256"][:12]]
+        for fname, fmeta in files_meta.items()
+    ]
+    print(format_table(["File", "Rows", "Bytes", "SHA256"], summary_rows))
+    print(f"Finalized {month} (from v{latest_version}) -> {fin_dir}")
+
+    return FinalizeResult(
+        status="finalized",
+        month=month,
+        source_version=latest_version,
+        fin_dir=str(fin_dir),
+        files=files_meta,
+        meta_path=str(meta_path),
+    )

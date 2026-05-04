@@ -1,135 +1,659 @@
 from __future__ import annotations
 
-import shutil
+import json
+import os
+import subprocess
 import sys
-from datetime import datetime
+import time
 from pathlib import Path
 
+import click
 from colorama import Fore, Style, init
 
-from config_loader import ConfigError, load_settings
-
+# ---------------------------------------------------------------------------
+# Path bootstrap (supports both direct execution and package import)
+# ---------------------------------------------------------------------------
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from src.config_loader import ConfigError, load_settings
+    from src.export import run_export
+    from src.finalize import FinalizeError, run_finalize
+    from src.manifest import write_manifest
+    from src.promote import PromoteError, run_promote
+    from src.report import run_report
+    from src.snapshot import SnapshotExistsError, run_snapshot
+    from src.transform import run_transform
+    from src.utils import format_table, list_finalized_months, setup_logger
+    from src.validate import ValidationFailedError, ValidationRunner
+else:
+    from .config_loader import ConfigError, load_settings
+    from .export import run_export
+    from .finalize import FinalizeError, run_finalize
+    from .manifest import write_manifest
+    from .promote import PromoteError, run_promote
+    from .report import run_report
+    from .snapshot import SnapshotExistsError, run_snapshot
+    from .transform import run_transform
+    from .utils import format_table, list_finalized_months, setup_logger
+    from .validate import ValidationFailedError, ValidationRunner
 
 init(autoreset=True)
 
-
-def promote_raw_data() -> None:
-    config = load_settings()
-    paths = config["paths"]
-    source_dir = Path(paths["raw_temp_month_dir"])
-    target_dir = Path(paths["raw_month_dir"])
-    snapshot_dir = Path(paths["snapshot_dir"])
-
-    expected_files = [
-        source_dir / paths["revenue_filename"],
-        source_dir / paths["backlog_filename"],
-        source_dir / paths["gl_filename"],
-    ]
-    missing_files = [path.name for path in expected_files if not path.exists()]
-    if missing_files:
-        print(Fore.RED + "Cannot promote raw data.")
-        print(f"Missing files in {source_dir}: {', '.join(missing_files)}")
-        return
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
-
-    for file_path in expected_files:
-        shutil.copy2(file_path, target_dir / file_path.name)
-
-    for mapping_name in ["customer_mapping.xlsx", "account_mapping.xlsx", "item_mapping.xlsx", "site_mapping.xlsx"]:
-        mapping_path = Path("mappings/current") / mapping_name
-        if mapping_path.exists():
-            shutil.copy2(mapping_path, snapshot_dir / mapping_name)
-
-    print(Fore.GREEN + f"Promoted raw files into {target_dir}")
-    print(Fore.GREEN + f"Saved mapping snapshot into {snapshot_dir}")
+# ---------------------------------------------------------------------------
+# Month helpers
+# ---------------------------------------------------------------------------
+_MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
-def run_full_pipeline() -> None:
-    config = load_settings()
-    paths = config["paths"]
-    output_dirs = [
-        Path(paths["curated_version_dir"]),
-        Path(paths["readable_version_dir"]),
-        Path(paths["output_version_dir"]),
-    ]
-    for directory in output_dirs:
-        directory.mkdir(parents=True, exist_ok=True)
-
-    log_path = Path(paths["log_path"])
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(f"[{datetime.now().isoformat(timespec='seconds')}] Scaffold pipeline run prepared.\n")
-
-    print(Fore.GREEN + f"Prepared run folders for v{config['run_version']}")
-    print(Fore.GREEN + f"Run log: {log_path}")
-    print(Fore.YELLOW + "The transformation pipeline has not been implemented yet in this bootstrap scaffold.")
+def _month_label(yyyy_mm: str) -> str:
+    try:
+        return _MONTH_NAMES[int(yyyy_mm[5:7]) - 1]
+    except (IndexError, ValueError):
+        return yyyy_mm
 
 
-def finalize_month() -> None:
-    config = load_settings()
-    paths = config["paths"]
-    raw_month_dir = Path(paths["raw_month_dir"])
-    finalized_month_dir = Path(paths["finalized_month_dir"])
-    finalized_month_dir.mkdir(parents=True, exist_ok=True)
+# ---------------------------------------------------------------------------
+# Core pipeline runner
+# ---------------------------------------------------------------------------
 
-    copied_any = False
-    for raw_file in [
-        Path(paths["raw_revenue_path"]),
-        Path(paths["raw_backlog_path"]),
-        Path(paths["raw_gl_path"]),
-    ]:
-        if raw_file.exists():
-            shutil.copy2(raw_file, finalized_month_dir / raw_file.name)
-            copied_any = True
+def _run_pipeline_steps(month: str, config: dict, logger, skip_snapshot: bool = False):
+    """Run all 6 pipeline steps in order. Returns (report_path, manifest_path, duration_seconds)."""
+    start_time = time.time()
+    total = 6
+    ytd_warnings: list[str] = []
 
-    if copied_any:
-        print(Fore.GREEN + f"Copied current raw files from {raw_month_dir} into {finalized_month_dir}")
+    def _step(n: int, label: str) -> None:
+        print(Fore.CYAN + f"[{n}/{total}] {label}" + Style.RESET_ALL)
+        logger.info("[%d/%d] %s", n, total, label)
+
+    # Step 1: Snapshot
+    _step(1, "Snapshotting mappings...")
+    if skip_snapshot:
+        snap_dir = Path(config["paths"]["snapshot_dir"])
+        meta_file = snap_dir / "snapshot_meta.json"
+        if meta_file.is_file():
+            with meta_file.open("r", encoding="utf-8") as fh:
+                snapshot_meta = json.load(fh)
+            print("  Skipped (existing snapshot reused).")
+        else:
+            snapshot_meta = run_snapshot(month, config)
     else:
-        print(Fore.YELLOW + f"No raw files were found in {raw_month_dir}; created {finalized_month_dir} only.")
+        snapshot_meta = run_snapshot(month, config)
+
+    # Step 2: Validate
+    _step(2, "Validating inputs...")
+    runner = ValidationRunner(month, config)
+    validation_report = runner.run()
+
+    # Step 3: Transform
+    _step(3, "Transforming data...")
+    transform_result = run_transform(month, config)
+    ytd_warnings.extend(transform_result.warnings)
+
+    # Step 4: Export
+    _step(4, "Exporting curated files...")
+    export_result = run_export(transform_result, month, config)
+
+    # Step 5: Report
+    _step(5, "Building Excel report...")
+    report_path = run_report(month, config, export_result)
+
+    # Step 6: Manifest
+    _step(6, "Writing manifest...")
+    duration = time.time() - start_time
+    manifest_path = write_manifest(
+        month=month,
+        config=config,
+        snapshot_meta=snapshot_meta,
+        validation_report=validation_report,
+        transform_result=transform_result,
+        export_result=export_result,
+        report_path=report_path,
+        duration_seconds=duration,
+    )
+
+    # Print YTD warnings if any
+    ytd_warn_msgs = [w for w in ytd_warnings if "MISSING" in w or "finalized" in w.lower()]
+    if ytd_warn_msgs:
+        bar = "=" * 62
+        print(Fore.YELLOW + Style.BRIGHT + bar)
+        print(Fore.YELLOW + Style.BRIGHT + "  YTD WARNINGS")
+        for msg in ytd_warn_msgs:
+            print(Fore.YELLOW + f"  * {msg}")
+        print(Fore.YELLOW + Style.BRIGHT + bar + Style.RESET_ALL)
+
+    return report_path, manifest_path, duration
 
 
-def menu() -> None:
-    print(Style.BRIGHT + "Reporting Automation")
-    print("1. Promote raw data")
-    print("2. Run full pipeline")
-    print("3. Finalize this month")
-    print("4. Exit")
-    choice = input("Choose an option: ").strip()
+# ---------------------------------------------------------------------------
+# Banner & menu display
+# ---------------------------------------------------------------------------
 
-    actions = {
-        "1": promote_raw_data,
-        "2": run_full_pipeline,
-        "3": finalize_month,
-    }
-    action = actions.get(choice)
-    if action is None:
-        return
-    action()
+def _read_promote_log(raw_month_dir: str) -> "dict | None":
+    try:
+        p = Path(raw_month_dir) / "promote_log.json"
+        if p.is_file():
+            with p.open("r", encoding="utf-8") as fh:
+                entries = json.load(fh)
+            if isinstance(entries, list) and entries:
+                return entries[-1]
+    except (json.JSONDecodeError, OSError):
+        pass
+    return None
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = argv or sys.argv[1:]
-    command = argv[0] if argv else "menu"
+def _read_last_manifest(output_month_dir: str) -> "dict | None":
+    """Return the most recent report_meta.json for the current month."""
+    p = Path(output_month_dir)
+    if not p.exists():
+        return None
+    best_n = 0
+    best_data: "dict | None" = None
+    for vdir in p.iterdir():
+        if not vdir.is_dir() or not vdir.name.startswith("v"):
+            continue
+        try:
+            n = int(vdir.name[1:])
+        except ValueError:
+            continue
+        meta_file = vdir / "report_meta.json"
+        if meta_file.is_file() and n > best_n:
+            try:
+                with meta_file.open("r", encoding="utf-8") as fh:
+                    best_data = json.load(fh)
+                best_n = n
+            except (json.JSONDecodeError, OSError):
+                pass
+    return best_data
+
+
+def _raw_temp_status(config: dict) -> str:
+    d = Path(config["paths"]["raw_temp_month_dir"])
+    if not d.exists():
+        return "No files found"
+    filenames = [
+        config["paths"]["revenue_filename"],
+        config["paths"]["backlog_filename"],
+        config["paths"]["gl_filename"],
+    ]
+    found = [d / f for f in filenames if (d / f).is_file()]
+    if not found:
+        return "No files found"
+    from datetime import datetime as _dt
+    latest_mtime = max(f.stat().st_mtime for f in found)
+    ts = _dt.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M")
+    return f"{len(found)}/{len(filenames)} files  (last modified {ts})"
+
+
+def _raw_status(config: dict) -> str:
+    log = _read_promote_log(config["paths"]["raw_month_dir"])
+    if log is None:
+        return "Not promoted yet"
+    return f"Promote #{log.get('promote_number', '?')}  at {log.get('promoted_at', '?')}"
+
+
+def _last_run_status(config: dict) -> str:
+    year, month_num = config["month"].split("-")
+    output_month_dir = str(
+        Path(config["paths"]["output_root"]) / year / month_num
+    )
+    manifest = _read_last_manifest(output_month_dir)
+    if manifest is None:
+        return "No runs yet"
+    ver = manifest.get("run_version", "?")
+    rev = manifest.get("control_totals", {}).get("month_revenue", 0)
+    ytd = manifest.get("control_totals", {}).get("ytd_revenue", 0)
+    return f"v{ver}  Revenue ${rev:,.0f}  YTD ${ytd:,.0f}"
+
+
+def _finalized_status(config: dict) -> str:
+    month = config["month"]
+    ytd_start = config["paths"].get("ytd_start_month", f"{month[:4]}-01")
+    finalized = set(list_finalized_months(config))
+
+    year, month_num = month.split("-")
+    sy, sm = int(ytd_start[:4]), int(ytd_start[5:7])
+    ey, em = int(year), int(month_num)
+
+    parts = []
+    y, m = sy, sm
+    while (y, m) <= (ey, em):
+        label = _month_label(f"{y:04d}-{m:02d}")
+        key = f"{y:04d}-{m:02d}"
+        if key == month:
+            parts.append(f"{label} \u2014")   # — current
+        elif key in finalized:
+            parts.append(f"{label} \u2713")   # ✓ finalized
+        else:
+            parts.append(f"{label} \u2717")   # ✗ missing
+        m += 1
+        if m > 12:
+            m, y = 1, y + 1
+    return "  ".join(parts)
+
+
+def _print_banner(config: dict) -> None:
+    company = config.get("company", "")
+    month = config["month"]
+    settings_path = "config/settings.xlsx"
+
+    print()
+    print(Style.BRIGHT + Fore.CYAN + "=" * 62 + Style.RESET_ALL)
+    print(Style.BRIGHT + f"  Reporting Automation — {company}  ({month})" + Style.RESET_ALL)
+    print(f"  Settings: {settings_path}")
+    print(Style.BRIGHT + Fore.CYAN + "-" * 62 + Style.RESET_ALL)
+    print(f"  Raw temp : {_raw_temp_status(config)}")
+    print(f"  Raw data : {_raw_status(config)}")
+    print(f"  Last run : {_last_run_status(config)}")
+    print(f"  Finalized: {_finalized_status(config)}")
+    print(Style.BRIGHT + Fore.CYAN + "=" * 62 + Style.RESET_ALL)
+
+
+def _print_menu() -> None:
+    print()
+    print("  1. Promote raw data       (raw_temp -> raw)")
+    print("  2. Run full pipeline")
+    print("  3. Finalize this month")
+    print("  4. Validate inputs only")
+    print("  5. Snapshot mappings only")
+    print("  6. View run history")
+    print("  7. Open output folder")
+    print("  8. Change month (edit settings.xlsx)")
+    print("  9. Exit")
+    print()
+
+
+# ---------------------------------------------------------------------------
+# Menu action handlers
+# ---------------------------------------------------------------------------
+
+def _menu_promote(config: dict) -> None:
+    month = config["month"]
+    try:
+        result = run_promote(month, config)
+        if result.status == "promoted":
+            answer = input(Fore.GREEN + "Promotion complete. Run full pipeline now? (yes/no): ").strip().lower()
+            if answer == "yes":
+                _menu_run(config)
+        elif result.status == "no_change":
+            answer = input("Nothing changed. Run pipeline anyway? (yes/no): ").strip().lower()
+            if answer == "yes":
+                _menu_run(config)
+        # cancelled — just return to menu
+    except PromoteError as exc:
+        print(Fore.RED + f"\nPromote error: {exc}")
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+
+
+def _menu_run(config: dict) -> None:
+    month = config["month"]
+    paths = config["paths"]
+
+    # Warn if not promoted
+    promote_log = Path(paths["raw_month_dir"]) / "promote_log.json"
+    if not promote_log.exists():
+        print(Fore.YELLOW + "Warning: promote_log.json not found for this month.")
+        print(Fore.YELLOW + "Raw data may not have been promoted yet.", end=" ")
+        if input("Continue? (yes/no): ").strip().lower() != "yes":
+            return
 
     try:
-        if command == "menu":
-            menu()
-        elif command == "promote":
-            promote_raw_data()
-        elif command == "run":
-            run_full_pipeline()
-        elif command == "finalize":
-            finalize_month()
-        else:
-            print(Fore.RED + f"Unknown command: {command}")
-            return 1
-    except ConfigError as exc:
-        print(Fore.RED + str(exc))
-        return 1
+        logger = setup_logger(paths["log_path"])
+        report_path, manifest_path, duration = _run_pipeline_steps(month, config, logger)
+        print(Fore.GREEN + f"\nPipeline complete in {duration:.1f}s")
+        print(Fore.GREEN + f"Report  : {report_path}")
+        print(Fore.GREEN + f"Manifest: {manifest_path}")
+    except ValidationFailedError as exc:
+        print(Fore.RED + f"\nValidation failed with {len(exc.report.errors)} error(s). Fix inputs and retry.")
+    except Exception as exc:
+        print(Fore.RED + f"\nPipeline error: {exc}")
+        print(Fore.RED + "Check logs/ for details.")
 
-    return 0
+
+def _menu_finalize(config: dict) -> None:
+    month = config["month"]
+    try:
+        result = run_finalize(month, config)
+        if result.status == "finalized":
+            print(Fore.GREEN + f"Finalized {month} successfully.")
+        else:
+            print("Finalization cancelled.")
+    except FinalizeError as exc:
+        print(Fore.RED + f"\nFinalize error: {exc}")
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+
+
+def _menu_validate(config: dict) -> None:
+    month = config["month"]
+    try:
+        runner = ValidationRunner(month, config)
+        report = runner.run()
+        if report.passed:
+            print(Fore.GREEN + "Validation passed.")
+        else:
+            print(Fore.RED + f"Validation failed: {len(report.errors)} error(s).")
+    except ValidationFailedError as exc:
+        print(Fore.RED + f"Validation failed: {len(exc.report.errors)} error(s).")
+    except Exception as exc:
+        print(Fore.RED + f"Validation error: {exc}")
+
+
+def _menu_snapshot(config: dict) -> None:
+    month = config["month"]
+    try:
+        run_snapshot(month, config)
+        print(Fore.GREEN + "Mapping snapshot complete.")
+    except SnapshotExistsError as exc:
+        print(Fore.YELLOW + str(exc))
+    except Exception as exc:
+        print(Fore.RED + f"Snapshot error: {exc}")
+
+
+def _menu_history(config: dict) -> None:
+    month = config["month"]
+    year, month_num = month.split("-")
+    output_month_dir = (
+        Path(config["paths"]["output_root"]) / year / month_num
+    )
+    rows = []
+    if output_month_dir.exists():
+        for vdir in sorted(output_month_dir.iterdir()):
+            if not vdir.is_dir() or not vdir.name.startswith("v"):
+                continue
+            meta_file = vdir / "report_meta.json"
+            if not meta_file.is_file():
+                continue
+            try:
+                with meta_file.open("r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                ver = data.get("run_version", "?")
+                ts = data.get("run_timestamp", "?")[:19]
+                rev = data.get("control_totals", {}).get("month_revenue", 0)
+                ytd = data.get("control_totals", {}).get("ytd_revenue", 0)
+                prom = data.get("inputs", {}).get("promote_log", [])
+                prom_num = prom[-1].get("promote_number", "?") if isinstance(prom, list) and prom else "?"
+                rows.append([f"v{ver}", ts, f"{rev:,.0f}", f"{ytd:,.0f}", str(prom_num)])
+            except (json.JSONDecodeError, OSError, TypeError):
+                continue
+
+    if rows:
+        print(format_table(["Version", "Run At", "Revenue", "YTD Revenue", "Promote#"], rows))
+    else:
+        print(f"No run history found for {month}.")
+
+
+def _menu_open_output(config: dict) -> None:
+    output_dir = Path(config["paths"]["output_version_dir"])
+    if not output_dir.exists():
+        output_dir = Path(config["paths"]["output_root"])
+    target = str(output_dir)
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", target])
+        elif sys.platform == "win32":
+            subprocess.Popen(["explorer", target])
+        else:
+            subprocess.Popen(["xdg-open", target])
+        print(f"Opened: {target}")
+    except OSError as exc:
+        print(Fore.RED + f"Could not open folder: {exc}")
+
+
+def _menu_change_month(config: dict) -> None:
+    settings = "config/settings.xlsx"
+    print(f"Opening {settings}. Change the Report Month and save, then press Enter.")
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", settings])
+        elif sys.platform == "win32":
+            subprocess.Popen(["start", "", settings], shell=True)
+        else:
+            subprocess.Popen(["xdg-open", settings])
+    except OSError as exc:
+        print(Fore.YELLOW + f"Could not auto-open file: {exc}")
+        print(f"Please open {settings} manually.")
+    input("Press Enter when done...")
+    # Config will be reloaded at the top of the menu loop
+
+
+# ---------------------------------------------------------------------------
+# Click group and commands
+# ---------------------------------------------------------------------------
+
+@click.group(invoke_without_command=True)
+@click.pass_context
+def cli(ctx: click.Context) -> None:
+    """Reporting Automation pipeline. Run without a subcommand to open the interactive menu."""
+    if ctx.invoked_subcommand is None:
+        _cmd_menu.invoke(ctx)
+
+
+@cli.command(name="menu")
+def _cmd_menu() -> None:
+    """Interactive menu (default)."""
+    while True:
+        try:
+            config = load_settings()
+        except ConfigError as exc:
+            print(Fore.RED + f"Configuration error: {exc}")
+            sys.exit(1)
+
+        _print_banner(config)
+        _print_menu()
+
+        try:
+            choice = input("Enter choice (1-9): ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            break
+
+        if choice == "1":
+            _menu_promote(config)
+        elif choice == "2":
+            _menu_run(config)
+        elif choice == "3":
+            _menu_finalize(config)
+        elif choice == "4":
+            _menu_validate(config)
+        elif choice == "5":
+            _menu_snapshot(config)
+        elif choice == "6":
+            _menu_history(config)
+        elif choice == "7":
+            _menu_open_output(config)
+        elif choice == "8":
+            _menu_change_month(config)
+        elif choice == "9":
+            break
+        else:
+            print(Fore.YELLOW + "Invalid choice. Enter a number from 1 to 9.")
+
+
+@cli.command(name="run")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+@click.option("--version", "run_version", default=None, type=int, help="Force a specific run version.")
+@click.option("--skip-snapshot", is_flag=True, default=False, help="Reuse existing mapping snapshot.")
+@click.option("--force", is_flag=True, default=False, help="Bypass version conflict checks.")
+def _cmd_run(month: str, run_version: "int | None", skip_snapshot: bool, force: bool) -> None:
+    """Run the full pipeline for a given month."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        if run_version is not None:
+            config["run_version"] = run_version
+            _patch_version_paths(config, run_version)
+        logger = setup_logger(config["paths"]["log_path"])
+        report_path, manifest_path, duration = _run_pipeline_steps(
+            month, config, logger, skip_snapshot=skip_snapshot
+        )
+        print(Fore.GREEN + f"\nDone in {duration:.1f}s")
+        print(Fore.GREEN + f"Report  : {report_path}")
+        print(Fore.GREEN + f"Manifest: {manifest_path}")
+    except (ConfigError, PromoteError, FinalizeError) as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+    except ValidationFailedError as exc:
+        print(Fore.RED + f"Validation failed ({len(exc.report.errors)} error(s)).")
+        sys.exit(1)
+    except Exception as exc:
+        print(Fore.RED + f"Pipeline error: {exc}")
+        sys.exit(1)
+
+
+@cli.command(name="validate")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+def _cmd_validate(month: str) -> None:
+    """Validate inputs for a given month without running the full pipeline."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        runner = ValidationRunner(month, config)
+        report = runner.run()
+        if report.passed:
+            print(Fore.GREEN + "Validation passed.")
+        else:
+            print(Fore.RED + f"Validation failed: {len(report.errors)} error(s).")
+            sys.exit(1)
+    except ValidationFailedError as exc:
+        print(Fore.RED + f"Validation failed: {len(exc.report.errors)} error(s).")
+        sys.exit(1)
+    except ConfigError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+
+
+@cli.command(name="snapshot")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+def _cmd_snapshot(month: str) -> None:
+    """Snapshot mapping files for a given month."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        run_snapshot(month, config)
+        print(Fore.GREEN + "Snapshot complete.")
+    except SnapshotExistsError as exc:
+        print(Fore.YELLOW + str(exc))
+        sys.exit(1)
+    except ConfigError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+
+
+@cli.command(name="promote")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+@click.option("--force", is_flag=True, default=False, help="Skip diff check and confirmation prompt.")
+def _cmd_promote(month: str, force: bool) -> None:
+    """Promote raw temp files to the raw data directory."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        result = run_promote(month, config, force=force)
+        print(Fore.GREEN + f"Status: {result.status}")
+    except PromoteError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+    except ConfigError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+
+
+@cli.command(name="finalize")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+@click.option("--force", is_flag=True, default=False, help="Re-finalize even if already finalized.")
+def _cmd_finalize(month: str, force: bool) -> None:
+    """Finalize the curated output for a given month."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        result = run_finalize(month, config, force=force)
+        print(Fore.GREEN + f"Status: {result.status}")
+    except FinalizeError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+    except ConfigError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+
+
+@cli.command(name="rerun")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+def _cmd_rerun(month: str) -> None:
+    """Re-run the pipeline for a month, auto-incrementing the version."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        # load_settings already auto-increments the version
+        logger = setup_logger(config["paths"]["log_path"])
+        report_path, manifest_path, duration = _run_pipeline_steps(month, config, logger)
+        print(Fore.GREEN + f"\nRe-run complete in {duration:.1f}s  (v{config['run_version']})")
+        print(Fore.GREEN + f"Report  : {report_path}")
+        print(Fore.GREEN + f"Manifest: {manifest_path}")
+    except (ConfigError, PromoteError, FinalizeError) as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+    except ValidationFailedError as exc:
+        print(Fore.RED + f"Validation failed ({len(exc.report.errors)} error(s)).")
+        sys.exit(1)
+    except Exception as exc:
+        print(Fore.RED + f"Pipeline error: {exc}")
+        sys.exit(1)
+
+
+@cli.command(name="status")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+def _cmd_status(month: str) -> None:
+    """Print the run history table for a given month."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        _menu_history(config)
+    except ConfigError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _patch_version_paths(config: dict, run_version: int) -> None:
+    """Re-derive version-scoped paths after a manual version override."""
+    paths = config["paths"]
+    year, month_num = config["month"].split("-")
+    output_root = Path(paths["output_root"])
+    curated_root = Path(paths["curated_root"])
+    curated_readable_root = Path(paths.get("curated_readable_root", "data/curated_readable"))
+
+    paths["curated_version_dir"] = str(curated_root / year / month_num / f"v{run_version}")
+    paths["readable_version_dir"] = str(curated_readable_root / year / month_num / f"v{run_version}")
+    paths["output_version_dir"] = str(output_root / year / month_num / f"v{run_version}")
+    paths["log_path"] = str(Path("logs") / year / month_num / f"v{run_version}_run.log")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main(argv: "list[str] | None" = None) -> int:
+    # Default to menu when called with no subcommand
+    args = argv if argv is not None else sys.argv[1:]
+    known_commands = {"run", "validate", "snapshot", "promote", "finalize", "rerun", "status", "menu"}
+    if not args or args[0] not in known_commands:
+        args = ["menu"] + [a for a in args if a not in {"--help", "-h"}]
+    try:
+        cli(args, standalone_mode=False)
+        return 0
+    except SystemExit as exc:
+        return int(exc.code) if exc.code is not None else 0
+    except (ConfigError, PromoteError, FinalizeError) as exc:
+        print(Fore.RED + f"Error: {exc}")
+        return 1
+    except Exception as exc:
+        print(Fore.RED + f"Unexpected error: {exc}")
+        return 1
 
 
 if __name__ == "__main__":
