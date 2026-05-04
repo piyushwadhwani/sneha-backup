@@ -16,100 +16,51 @@ class QADDownloader(BaseDownloader):
     source_type = "qad_playwright"
 
     def _option(self, name: str, default: str | None = None) -> str | None:
+        """Read a setting from the source-row options dict."""
         value = (self.config.options or {}).get(name)
         if value is None:
             return default
         text = str(value).strip()
         return text if text else default
 
-    def _env_option(
-        self,
-        name: str,
-        default: str | None = None,
-        required_when_configured: bool = False,
-    ) -> str | None:
-        env_name = self._option(name)
-        if not env_name:
-            return default
-        value = os.environ.get(env_name)
-        if value is None or not value.strip():
-            if required_when_configured:
-                raise ValueError(
-                    f"QAD option '{name}' points to environment variable '{env_name}', "
-                    f"but it is not set or empty."
-                )
-            return default
-        return value.strip()
-
-    def _bool_from_env(self, env_name: str | None, default: bool = False) -> bool:
-        if not env_name:
-            return default
-        raw = os.environ.get(env_name)
-        if raw is None or not raw.strip():
-            return default
-
-        normalized = raw.strip().lower()
-        if normalized in {"true", "1", "yes", "y"}:
-            return True
-        if normalized in {"false", "0", "no", "n"}:
-            return False
-        raise ValueError(
-            f"Environment variable '{env_name}' must be one of: true/false, "
-            f"1/0, yes/no, y/n."
-        )
-
-    def _runtime_root(self) -> Path:
-        if Path(".runtime").exists():
-            return Path(".runtime")
-        if Path("runtime").exists():
-            return Path("runtime")
-        return Path(".runtime")
-
-    def _resolve_profile_dir(self) -> Path:
-        explicit = self._option("profile_dir")
-        if explicit:
-            return Path(explicit)
-
-        env_value = self._env_option("profile_dir_env", required_when_configured=True)
-        if env_value:
-            return Path(env_value)
-
-        return self._runtime_root() / "browser-profiles" / "qad" / "chrome-profile"
-
-    def _resolve_download_dir(self) -> Path:
-        explicit = self._option("download_dir")
-        if explicit:
-            return Path(explicit)
-
-        env_value = self._env_option("download_dir_env", required_when_configured=True)
-        if env_value:
-            return Path(env_value)
-
-        return self._runtime_root() / "browser-profiles" / "qad" / "downloads"
-
-    def _get_username(self) -> str | None:
-        username_env_name = self._option("username_env")
-        if username_env_name:
-            username_from_env = os.environ.get(username_env_name)
-            if username_from_env and username_from_env.strip():
-                return username_from_env.strip()
-        if self.config.username and self.config.username.strip():
-            return self.config.username.strip()
-        return None
-
-    def _get_qad_timeout_ms(self) -> int:
+    def _get_qad_timeout_ms(self, qad_settings: dict[str, str]) -> int:
+        """Resolve download timeout (ms) with source-row > qad_settings > config > 120s."""
         timeout_text = self._option("download_timeout_seconds")
-        timeout_seconds = self.config.timeout_seconds
-        if timeout_text is not None:
+        if timeout_text is None:
+            timeout_text = qad_settings.get("download_timeout_seconds", "")
+        if timeout_text:
             try:
                 timeout_seconds = int(float(timeout_text))
             except ValueError as exc:
                 raise ValueError(
                     "QAD option 'download_timeout_seconds' must be a numeric value."
                 ) from exc
+        else:
+            timeout_seconds = self.config.timeout_seconds
         if timeout_seconds <= 0:
             timeout_seconds = 120
         return int(timeout_seconds * 1000)
+
+    def _qad_get_password(self, qad_settings: dict[str, str]) -> str:
+        """Read QAD password from the configured env var with global fallback."""
+        from src.downloaders.qad.settings import resolve_password_env
+        env_var = resolve_password_env(
+            config_password_env=self.config.password_env,
+            qad_settings=qad_settings,
+        )
+        if not env_var:
+            raise ValueError(
+                f"No password_env configured for '{self.config.file_key}'. "
+                "Set password_env in Download Sources or qad_settings.password_env in settings.xlsx."
+            )
+        password = os.environ.get(env_var)
+        if not password:
+            raise EnvironmentError(
+                f"Environment variable '{env_var}' is not set or is empty.\n"
+                f"  Windows:  set {env_var}=yourpassword\n"
+                f"  Mac/Linux: export {env_var}=yourpassword"
+            )
+        return password
 
     def _wait_for_manual_login(
         self,
@@ -173,24 +124,42 @@ class QADDownloader(BaseDownloader):
                     ),
                 )
 
-            login_url = self._option("login_url") or self.config.host
+            from src.downloaders.qad.settings import (
+                load_qad_settings,
+                get_qad_setting,
+                resolve_profile_dir,
+                resolve_download_dir,
+                resolve_qad_url,
+                resolve_headless,
+                resolve_username_env,
+            )
+
+            qad_settings = load_qad_settings()
+            source_options = dict(self.config.options or {})
+
+            login_url = resolve_qad_url(
+                source_host=self.config.host,
+                source_options=source_options,
+                qad_settings=qad_settings,
+            )
             if not login_url:
                 raise ValueError(
-                    "QAD login URL is missing. Set host or options.login_url in Download Sources."
+                    "QAD login URL is missing. Set host, options.login_url, "
+                    "or qad_settings.qad_url in settings.xlsx."
                 )
 
-            export_url = self._option("export_url")
-            username_selector = self._option("username_selector")
-            password_selector = self._option("password_selector")
-            submit_selector = self._option("submit_selector")
-            export_button_selector = self._option("export_button_selector")
-            download_button_selector = self._option("download_button_selector")
-            post_login_url_contains = self._option("post_login_url_contains")
-            timeout_ms = self._get_qad_timeout_ms()
-            headless = self._bool_from_env(self._option("headless_env"), default=False)
+            export_url = get_qad_setting("export_url", source_options, qad_settings)
+            username_selector = get_qad_setting("username_selector", source_options, qad_settings)
+            password_selector = get_qad_setting("password_selector", source_options, qad_settings)
+            submit_selector = get_qad_setting("submit_selector", source_options, qad_settings)
+            export_button_selector = get_qad_setting("export_button_selector", source_options, qad_settings)
+            download_button_selector = get_qad_setting("download_button_selector", source_options, qad_settings)
+            post_login_url_contains = get_qad_setting("post_login_url_contains", source_options, qad_settings)
+            timeout_ms = self._get_qad_timeout_ms(qad_settings)
+            headless = resolve_headless(source_options, qad_settings)
 
-            profile_dir = self._resolve_profile_dir()
-            download_dir = self._resolve_download_dir()
+            profile_dir = resolve_profile_dir(source_options, qad_settings)
+            download_dir = resolve_download_dir(source_options, qad_settings)
             profile_dir.mkdir(parents=True, exist_ok=True)
             download_dir.mkdir(parents=True, exist_ok=True)
 
@@ -252,12 +221,16 @@ class QADDownloader(BaseDownloader):
                             initial_url=initial_url,
                         )
                     else:
-                        username = self._get_username()
+                        username_env_name = resolve_username_env(source_options, qad_settings)
+                        username = os.environ.get(username_env_name, "").strip() or (
+                            self.config.username or ""
+                        ).strip() or None
                         if not username:
                             raise ValueError(
-                                "QAD username is missing. Set username or options.username_env."
+                                "QAD username is missing. Set username, options.username_env, "
+                                "or qad_settings.username_env in settings.xlsx."
                             )
-                        password = self._get_password()
+                        password = self._qad_get_password(qad_settings)
                         page.locator(username_selector).first.fill(username)
                         page.locator(password_selector).first.fill(password)
                         if submit_selector:

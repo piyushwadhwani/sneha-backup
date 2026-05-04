@@ -13,3 +13,7 @@ config/pipeline.yaml
 runtime/
 .runtime/
 **/chrome-profile/
+runtime/browser-profiles/
+.runtime/browser-profiles/
+.env
+.env.*

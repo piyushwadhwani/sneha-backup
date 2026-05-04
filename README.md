@@ -94,4 +94,59 @@ You can add extra rows using `options.<name>` in the `Setting` column for a file
 - `options.export_button_selector`
 - `options.download_button_selector`
 - `options.post_login_url_contains`
+
+### QAD global settings sheet (qad_settings)
+
+Instead of duplicating common values in every Download Source row, set them once in the **qad_settings** sheet of `config/settings.xlsx`:
+
+| Setting | Example | Description |
+|---|---|---|
+| `qad_url` | `https://qad.example.com` | QAD login URL used by the downloader and profile script |
+| `browser_channel` | `chromium` | Playwright browser: `chromium`, `chrome`, `msedge` |
+| `headless` | `false` | Default headless mode (`true`/`false`) |
+| `profile_dir` | `/data/profiles/qad` | Absolute path to Chrome profile (leave blank to use env/default) |
+| `download_dir` | `/data/downloads/qad` | Absolute path to download staging dir |
+| `download_timeout_seconds` | `120` | Max seconds to wait for a download |
+| `username_env` | `QAD_USERNAME` | Env var name holding the QAD username |
+| `password_env` | `QAD_PASSWORD` | Env var name holding the QAD password |
+| `username_selector` | `#username` | CSS selector for the username field |
+| `password_selector` | `#password` | CSS selector for the password field |
+| `submit_selector` | `button[type=submit]` | CSS selector for the login button |
+| `export_button_selector` | `#export-btn` | CSS selector for the Export button |
+| `download_button_selector` | `#download-btn` | CSS selector for the Download button |
+| `post_login_url_contains` | `/dashboard` | URL substring expected after login |
+
+**Precedence** (highest wins):
+1. `options.*` row in the Download Sources sheet (per-file override)
+2. Environment variable (e.g. `QAD_CHROME_PROFILE_DIR`, `QAD_HEADLESS`, `QAD_URL`)
+3. `qad_settings` sheet value
+4. Safe default
+
+**Recommended environment variables** (set in your shell or `.env` file, never commit `.env`):
+
+```bash
+export QAD_USERNAME=your.username
+export QAD_PASSWORD=yourpassword
+# Optional if not set in qad_settings sheet:
+export QAD_URL=https://qad.example.com
+export QAD_CHROME_PROFILE_DIR=/path/to/chrome-profile
+export QAD_DOWNLOAD_DIR=/path/to/downloads
+export QAD_HEADLESS=false
+```
+
+### Chrome profile utility script
+
+```bash
+# Open browser to log in and save the session
+python scripts/qad_chrome_profile.py create [--url URL] [--channel CHANNEL]
+
+# Remove temporary files from the download staging directory
+python scripts/qad_chrome_profile.py cleanup
+
+# Delete the entire Chrome profile (forces fresh login)
+python scripts/qad_chrome_profile.py reset
+
+# Print all resolved paths and settings (no passwords)
+python scripts/qad_chrome_profile.py paths
+```
 - `options.download_timeout_seconds`

@@ -165,6 +165,29 @@ def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
     return defaults
 
 
+def load_qad_settings(settings_path: str | Path = "config/settings.xlsx") -> dict[str, str]:
+    """
+    Load global QAD configuration from the qad_settings sheet in settings.xlsx.
+
+    Returns an empty dict if the sheet does not exist or the file is missing.
+    Does not affect non-QAD workflows.
+    """
+    path = Path(settings_path)
+    if not path.exists():
+        return {}
+    workbook = load_workbook(path, data_only=True)
+    if "qad_settings" not in workbook.sheetnames:
+        return {}
+    ws = workbook["qad_settings"]
+    result: dict[str, str] = {}
+    for row in range(2, ws.max_row + 1):
+        key = _normalize_text(ws.cell(row=row, column=1).value)
+        if not key:
+            continue
+        result[key] = _normalize_text(ws.cell(row=row, column=2).value)
+    return result
+
+
 def load_settings(settings_path: str = "config/settings.xlsx") -> dict:
     settings_file = Path(settings_path)
     if not settings_file.exists():
