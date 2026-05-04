@@ -10,3 +10,6 @@ data/finalized/
 output/
 logs/
 config/pipeline.yaml
+runtime/
+.runtime/
+**/chrome-profile/

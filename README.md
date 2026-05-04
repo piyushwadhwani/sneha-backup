@@ -62,3 +62,36 @@ templates/
 - `python src/run.py promote`: copy files from `data/raw_temp/YYYY/MM/` into `data/raw/YYYY/MM/`
 - `python src/run.py run`: create versioned curated/output folders and append a run log entry
 - `python src/run.py finalize`: copy current raw files into the finalized month folder
+- `python src/test_download.py --month YYYY-MM [--file revenue|order_backlog|gl_transactions]`: run a download test trigger for all or selected files
+
+## QAD Browser Downloader
+
+- QAD browser automation lives in `src/downloaders/qad/downloader.py`.
+- Source type remains `qad_playwright` in `config/settings.xlsx` under the `Download Sources` sheet.
+- The downloader uses Playwright with a dedicated persistent browser profile and should normally run headed on first use because MFA/manual login may be required.
+- Runtime browser artifacts are written under `runtime/` or `.runtime/` and should never be committed.
+- Required environment variables (recommended names):
+  - `QAD_USERNAME`
+  - `QAD_PASSWORD`
+  - `QAD_CHROME_PROFILE_DIR`
+  - `QAD_DOWNLOAD_DIR`
+- Install Playwright browser binaries with:
+  - `python -m playwright install chromium`
+
+### Optional QAD options in Download Sources
+
+You can add extra rows using `options.<name>` in the `Setting` column for a file key, for example:
+
+- `options.profile_dir_env`
+- `options.download_dir_env`
+- `options.headless_env`
+- `options.login_url`
+- `options.export_url`
+- `options.username_env`
+- `options.username_selector`
+- `options.password_selector`
+- `options.submit_selector`
+- `options.export_button_selector`
+- `options.download_button_selector`
+- `options.post_login_url_contains`
+- `options.download_timeout_seconds`

@@ -289,37 +289,66 @@ def _menu_download(config: dict) -> None:
     from src.download import run_download
 
     month = config["month"]
-    dl_sources = config.get("download_sources", {})
-    any_enabled = any(
-        source.get("enabled") and source.get("source_type", "manual") != "manual"
-        for source in dl_sources.values()
-    )
+    print()
+    print("  Download options")
+    print("  1. All files")
+    print("  2. Revenue only")
+    print("  3. Order backlog only")
+    print("  4. GL transactions only")
+    print("  5. Run download test script")
+    print("  6. Back")
 
-    if not any_enabled:
-        print()
-        print("  No download sources are enabled.")
-        print("  All files are set to source_type=manual.")
-        print()
-        print("  To enable auto-download:")
-        print("  1. Open config/settings.xlsx")
-        print("  2. Go to the Download Sources sheet")
-        print("  3. Set source_type to: qad_playwright, sftp, http, sharepoint,")
-        print("     network_folder, or email")
-        print("  4. Set enabled to: true")
-        print("  5. Fill in the connection settings")
-        print()
-        print("  Alternatively, manually place your QAD files in:")
-        print(f"  {config['paths']['raw_temp_month_dir']}")
-        print("  Then use option 2 (Promote) to commit them.")
-    else:
+    choice = input("\n  Select download option (1-6): ").strip()
+    file_selection = {
+        "1": None,
+        "2": ["revenue"],
+        "3": ["order_backlog"],
+        "4": ["gl_transactions"],
+    }
+
+    if choice == "6":
+        return
+
+    if choice == "5":
+        test_choice = input(
+            "  Test target (all/revenue/order_backlog/gl_transactions): "
+        ).strip().lower()
+        test_files = {
+            "all": [],
+            "revenue": ["revenue"],
+            "order_backlog": ["order_backlog"],
+            "gl_transactions": ["gl_transactions"],
+        }.get(test_choice)
+        if test_files is None:
+            print(Fore.YELLOW + "Invalid test target. Returning to menu.")
+            input("\n  Press Enter to return to menu.")
+            return
+
+        cmd = [sys.executable, "src/test_download.py", "--month", month]
+        for selected in test_files:
+            cmd.extend(["--file", selected])
+
         try:
-            summary = run_download(month, config)
-            if summary.overall_status in ("complete", "partial"):
-                again = input("\n  Download complete. Promote to raw now? (yes/no): ").strip()
-                if again.lower() == "yes":
-                    _menu_promote(config)
-        except Exception as exc:
+            subprocess.run(cmd, check=False)
+        except OSError as exc:
             _print_error(exc)
+        input("\n  Press Enter to return to menu.")
+        return
+
+    files = file_selection.get(choice)
+    if choice not in file_selection:
+        print(Fore.YELLOW + "Invalid choice. Returning to menu.")
+        input("\n  Press Enter to return to menu.")
+        return
+
+    try:
+        summary = run_download(month, config, files=files)
+        if summary.overall_status in ("complete", "partial"):
+            again = input("\n  Download complete. Promote to raw now? (yes/no): ").strip()
+            if again.lower() == "yes":
+                _menu_promote(config)
+    except Exception as exc:
+        _print_error(exc)
 
     input("\n  Press Enter to return to menu.")
 

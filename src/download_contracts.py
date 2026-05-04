@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -19,6 +19,7 @@ class DownloadConfig:
     remote_path: str
     filename_pattern: str
     timeout_seconds: int
+    options: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

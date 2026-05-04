@@ -563,6 +563,7 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
             remote_path=str(src_cfg.get("remote_path", "") or ""),
             filename_pattern=str(src_cfg.get("filename_pattern", "") or ""),
             timeout_seconds=int(src_cfg.get("timeout_seconds", 120) or 120),
+            options=dict(src_cfg.get("options", {}) or {}),
         )
 
         # Skip disabled non-manual sources.

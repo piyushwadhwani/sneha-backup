@@ -91,3 +91,6 @@ Expected result:
 - Existing downloaders still work.
 - source_type=qad_playwright still maps to QADDownloader.
 - QAD-specific logic is now isolated under src/downloaders/qad/.
+
+
+can you also add a menu for download file with sub option  like revenue / order etc. also have an ability to run a test script which triggers download

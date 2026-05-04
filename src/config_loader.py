@@ -100,6 +100,7 @@ def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
             "remote_path": "",
             "filename_pattern": "",
             "timeout_seconds": 120,
+            "options": {},
         },
         "order_backlog": {
             "source_type": "manual",
@@ -111,6 +112,7 @@ def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
             "remote_path": "",
             "filename_pattern": "",
             "timeout_seconds": 120,
+            "options": {},
         },
         "gl_transactions": {
             "source_type": "manual",
@@ -122,6 +124,7 @@ def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
             "remote_path": "",
             "filename_pattern": "",
             "timeout_seconds": 120,
+            "options": {},
         },
     }
 
@@ -153,6 +156,11 @@ def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
         base["filename_pattern"] = parsed.get("filename_pattern", "")
         timeout = _to_int_or_none(parsed.get("timeout_seconds", ""))
         base["timeout_seconds"] = timeout if timeout is not None else 120
+        base["options"] = {
+            setting.split(".", 1)[1].strip(): value
+            for setting, value in parsed.items()
+            if setting.startswith("options.") and setting.split(".", 1)[1].strip()
+        }
 
     return defaults
 
