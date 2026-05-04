@@ -117,8 +117,8 @@ def create_settings_excel(settings_path: Path | None = None) -> Path:
         file_locations[f"A{row_number}"] = label
         file_locations[f"B{row_number}"] = value
     file_locations["A17"] = (
-        "Raw Temp = where QAD files are downloaded. Use menu option 1 to promote them "
-        "to Raw Data before running the pipeline."
+        "Raw Temp = where QAD files are downloaded. Use menu option 1 to download and "
+        "option 2 to promote them to Raw Data before running the pipeline."
     )
     file_locations["A17"].alignment = top_alignment
     file_locations.column_dimensions["A"].width = 28
@@ -166,6 +166,73 @@ def create_settings_excel(settings_path: Path | None = None) -> Path:
     cumulative.column_dimensions["C"].width = 18
     cumulative.column_dimensions["D"].width = 32
 
+    download_sources = workbook.create_sheet("Download Sources")
+    download_sources["A1"] = "File"
+    download_sources["B1"] = "Setting"
+    download_sources["C1"] = "Value"
+    download_sources["D1"] = "Notes"
+    style_header(download_sources, ["A1", "B1", "C1", "D1"])
+
+    source_rows = [
+        (3, "revenue", "source_type", "manual", "Options: manual, qad_playwright, sftp, http, sharepoint, network_folder, email"),
+        (4, "revenue", "enabled", "false", "Set to true to enable auto-download"),
+        (5, "revenue", "host", "", "Server hostname or URL"),
+        (6, "revenue", "port", "", "Port number (22 for SFTP, 443 for HTTPS)"),
+        (7, "revenue", "username", "", "Login username"),
+        (8, "revenue", "password_env", "", "Name of environment variable holding password (never store password here)"),
+        (9, "revenue", "remote_path", "", "Full path to file on remote system, or folder path"),
+        (10, "revenue", "filename_pattern", "", "Filename or glob pattern e.g. revenue_*.xlsx"),
+        (11, "revenue", "timeout_seconds", "120", "Connection/download timeout"),
+        (13, "order_backlog", "source_type", "manual", "Options: manual, qad_playwright, sftp, http, sharepoint, network_folder, email"),
+        (14, "order_backlog", "enabled", "false", "Set to true to enable auto-download"),
+        (15, "order_backlog", "host", "", "Server hostname or URL"),
+        (16, "order_backlog", "port", "", "Port number (22 for SFTP, 443 for HTTPS)"),
+        (17, "order_backlog", "username", "", "Login username"),
+        (18, "order_backlog", "password_env", "", "Name of environment variable holding password (never store password here)"),
+        (19, "order_backlog", "remote_path", "", "Full path to file on remote system, or folder path"),
+        (20, "order_backlog", "filename_pattern", "", "Filename or glob pattern e.g. order_backlog_*.xlsx"),
+        (21, "order_backlog", "timeout_seconds", "120", "Connection/download timeout"),
+        (23, "gl_transactions", "source_type", "manual", "Options: manual, qad_playwright, sftp, http, sharepoint, network_folder, email"),
+        (24, "gl_transactions", "enabled", "false", "Set to true to enable auto-download"),
+        (25, "gl_transactions", "host", "", "Server hostname or URL"),
+        (26, "gl_transactions", "port", "", "Port number (22 for SFTP, 443 for HTTPS)"),
+        (27, "gl_transactions", "username", "", "Login username"),
+        (28, "gl_transactions", "password_env", "", "Name of environment variable holding password (never store password here)"),
+        (29, "gl_transactions", "remote_path", "", "Full path to file on remote system, or folder path"),
+        (30, "gl_transactions", "filename_pattern", "", "Filename or glob pattern e.g. gl_transactions_*.xlsx"),
+        (31, "gl_transactions", "timeout_seconds", "120", "Connection/download timeout"),
+    ]
+
+    for row_number, file_name, setting, value, notes in source_rows:
+        download_sources[f"A{row_number}"] = file_name
+        download_sources[f"B{row_number}"] = setting
+        download_sources[f"C{row_number}"] = value
+        download_sources[f"D{row_number}"] = notes
+
+    download_sources["A33"] = (
+        "SECURITY NOTE: Never enter passwords directly in this sheet.\n"
+        "Use the 'password_env' setting to name an environment variable\n"
+        "that holds the password. Example: set REVENUE_SFTP_PASS=mypassword\n"
+        "in your system environment, then set password_env to REVENUE_SFTP_PASS."
+    )
+    download_sources["A33"].alignment = top_alignment
+    download_sources["A33"].font = Font(italic=True)
+    download_sources["A35"] = (
+        "source_type options:\n"
+        "manual         = No auto-download. Place files in raw_temp manually.\n"
+        "qad_playwright = Download from QAD web UI using Playwright automation (stub).\n"
+        "sftp           = Download via SFTP/SSH (requires host, port, username, password_env, remote_path)\n"
+        "http           = Download via HTTP GET or REST API (requires host, remote_path)\n"
+        "sharepoint     = Download from SharePoint Online (requires host, username, password_env, remote_path)\n"
+        "network_folder = Copy from a mapped network drive or local folder (requires remote_path only)\n"
+        "email          = Download from email attachment (requires host, username, password_env, filename_pattern)"
+    )
+    download_sources["A35"].alignment = top_alignment
+    download_sources.column_dimensions["A"].width = 20
+    download_sources.column_dimensions["B"].width = 20
+    download_sources.column_dimensions["C"].width = 28
+    download_sources.column_dimensions["D"].width = 76
+
     instructions = workbook.create_sheet("Instructions")
     instructions.sheet_view.showGridLines = False
     instructions.sheet_view.zoomScale = 120
@@ -177,16 +244,17 @@ def create_settings_excel(settings_path: Path | None = None) -> Path:
         "  3. Double-click launch.bat (Windows) or launch.sh (Mac/Linux)\n\n"
         "EVERY MONTH:\n"
         "  1. Set Report Month in Run Settings sheet (e.g. 2025-02). Save and close.\n"
-        "  2. Copy your QAD Excel files into data/raw_temp/YYYY/MM/\n"
+        "  2. Configure Download Sources sheet (or copy files manually)\n"
         "  3. Double-click the launcher and choose:\n"
-        "     Option 1 - Promote raw data\n"
-        "     Option 2 - Run full pipeline\n\n"
+        "     Option 1 - Download raw data\n"
+        "     Option 2 - Promote raw data\n"
+        "     Option 3 - Run full pipeline\n\n"
         "MID-MONTH REFRESH (new QAD download):\n"
-        "  1. Copy new QAD files into data/raw_temp/YYYY/MM/ (overwrite existing)\n"
-        "  2. Launcher -> Option 1 (Promote) -> Option 2 (Run)\n"
+        "  1. Download/replace QAD files into data/raw_temp/YYYY/MM/\n"
+        "  2. Launcher -> Option 2 (Promote) -> Option 3 (Run)\n"
         "  Each run creates a new version (v1, v2...). Old versions are kept.\n\n"
         "END OF MONTH (after report is approved):\n"
-        "  1. Launcher -> Option 3 (Finalize this month)\n"
+        "  1. Launcher -> Option 4 (Finalize this month)\n"
         "  This locks the month permanently so future months include it in YTD totals."
     )
     instructions["A1"].alignment = top_alignment

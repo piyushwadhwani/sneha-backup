@@ -74,6 +74,89 @@ def _parse_threshold(value: str):
     return int(numeric) if numeric.is_integer() else numeric
 
 
+def _to_bool(value) -> bool:
+    return _normalize_text(value).lower() in {"true", "yes", "1"}
+
+
+def _to_int_or_none(value):
+    text = _normalize_text(value)
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except ValueError as exc:
+        raise ConfigError(f"Expected an integer value but got '{text}'.") from exc
+
+
+def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
+    defaults: dict[str, dict[str, object]] = {
+        "revenue": {
+            "source_type": "manual",
+            "enabled": False,
+            "host": "",
+            "port": None,
+            "username": "",
+            "password_env": "",
+            "remote_path": "",
+            "filename_pattern": "",
+            "timeout_seconds": 120,
+        },
+        "order_backlog": {
+            "source_type": "manual",
+            "enabled": False,
+            "host": "",
+            "port": None,
+            "username": "",
+            "password_env": "",
+            "remote_path": "",
+            "filename_pattern": "",
+            "timeout_seconds": 120,
+        },
+        "gl_transactions": {
+            "source_type": "manual",
+            "enabled": False,
+            "host": "",
+            "port": None,
+            "username": "",
+            "password_env": "",
+            "remote_path": "",
+            "filename_pattern": "",
+            "timeout_seconds": 120,
+        },
+    }
+
+    if "Download Sources" not in workbook.sheetnames:
+        return defaults
+
+    worksheet = workbook["Download Sources"]
+    grouped: dict[str, dict[str, str]] = {}
+    for row in range(2, worksheet.max_row + 1):
+        file_key = _normalize_text(worksheet.cell(row=row, column=1).value)
+        setting = _normalize_text(worksheet.cell(row=row, column=2).value)
+        if not file_key or not setting:
+            continue
+        grouped.setdefault(file_key, {})[setting] = _normalize_text(
+            worksheet.cell(row=row, column=3).value
+        )
+
+    for file_key, parsed in grouped.items():
+        if file_key not in defaults:
+            continue
+        base = defaults[file_key]
+        base["source_type"] = parsed.get("source_type", str(base["source_type"])) or "manual"
+        base["enabled"] = _to_bool(parsed.get("enabled", "false"))
+        base["host"] = parsed.get("host", "")
+        base["port"] = _to_int_or_none(parsed.get("port", ""))
+        base["username"] = parsed.get("username", "")
+        base["password_env"] = parsed.get("password_env", "")
+        base["remote_path"] = parsed.get("remote_path", "")
+        base["filename_pattern"] = parsed.get("filename_pattern", "")
+        timeout = _to_int_or_none(parsed.get("timeout_seconds", ""))
+        base["timeout_seconds"] = timeout if timeout is not None else 120
+
+    return defaults
+
+
 def load_settings(settings_path: str = "config/settings.xlsx") -> dict:
     settings_file = Path(settings_path)
     if not settings_file.exists():
@@ -179,6 +262,7 @@ def load_settings(settings_path: str = "config/settings.xlsx") -> dict:
         }
         row += 1
     config["cumulative"] = cumulative
+    config["download_sources"] = _load_download_sources(workbook)
 
     pipeline_yaml_path = settings_file.parent / "pipeline.yaml"
     with pipeline_yaml_path.open("w", encoding="utf-8") as handle:

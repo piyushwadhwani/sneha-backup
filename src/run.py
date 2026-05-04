@@ -58,7 +58,9 @@ def _month_label(yyyy_mm: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _run_pipeline_steps(month: str, config: dict, logger, skip_snapshot: bool = False):
-    """Run all 6 pipeline steps in order. Returns (report_path, manifest_path, duration_seconds)."""
+    """Run the 6 pipeline steps after raw files are already present in raw data."""
+    # Note: download (raw_temp population) is a separate pre-step.
+    # Run 'python src/run.py download' or menu option 1 before this.
     start_time = time.time()
     total = 6
     ytd_warnings: list[str] = []
@@ -247,26 +249,79 @@ def _print_banner(config: dict) -> None:
     print(f"  Raw data : {_raw_status(config)}")
     print(f"  Last run : {_last_run_status(config)}")
     print(f"  Finalized: {_finalized_status(config)}")
+    dl_sources = config.get("download_sources", {})
+    source_labels = []
+    short = {"revenue": "rev", "order_backlog": "bkl", "gl_transactions": "gl"}
+    for key, cfg in dl_sources.items():
+        stype = cfg.get("source_type", "manual")
+        enabled = cfg.get("enabled", False)
+        label = f"{short.get(key, key)}:{stype}" + ("✓" if enabled else "-")
+        source_labels.append(label)
+    dl_status = "  ".join(source_labels) if source_labels else "not configured"
+    print(f"  Sources:   {dl_status}")
     print(Style.BRIGHT + Fore.CYAN + "=" * 62 + Style.RESET_ALL)
 
 
 def _print_menu() -> None:
     print()
-    print("  1. Promote raw data       (raw_temp -> raw)")
-    print("  2. Run full pipeline")
-    print("  3. Finalize this month")
-    print("  4. Validate inputs only")
-    print("  5. Snapshot mappings only")
-    print("  6. View run history")
-    print("  7. Open output folder")
-    print("  8. Change month (edit settings.xlsx)")
-    print("  9. Exit")
+    print("  1. Download raw data      (fetch files into raw_temp)")
+    print("  2. Promote raw data       (raw_temp -> raw)")
+    print("  3. Run full pipeline")
+    print("  4. Finalize this month")
+    print("  5. Validate inputs only")
+    print("  6. Snapshot mappings only")
+    print("  7. View run history")
+    print("  8. Open output folder")
+    print("  9. Change month")
+    print("  10. Exit")
     print()
 
 
 # ---------------------------------------------------------------------------
 # Menu action handlers
 # ---------------------------------------------------------------------------
+
+def _print_error(exc: Exception) -> None:
+    print(Fore.RED + f"\nError: {exc}")
+
+
+def _menu_download(config: dict) -> None:
+    from src.download import run_download
+
+    month = config["month"]
+    dl_sources = config.get("download_sources", {})
+    any_enabled = any(
+        source.get("enabled") and source.get("source_type", "manual") != "manual"
+        for source in dl_sources.values()
+    )
+
+    if not any_enabled:
+        print()
+        print("  No download sources are enabled.")
+        print("  All files are set to source_type=manual.")
+        print()
+        print("  To enable auto-download:")
+        print("  1. Open config/settings.xlsx")
+        print("  2. Go to the Download Sources sheet")
+        print("  3. Set source_type to: qad_playwright, sftp, http, sharepoint,")
+        print("     network_folder, or email")
+        print("  4. Set enabled to: true")
+        print("  5. Fill in the connection settings")
+        print()
+        print("  Alternatively, manually place your QAD files in:")
+        print(f"  {config['paths']['raw_temp_month_dir']}")
+        print("  Then use option 2 (Promote) to commit them.")
+    else:
+        try:
+            summary = run_download(month, config)
+            if summary.overall_status in ("complete", "partial"):
+                again = input("\n  Download complete. Promote to raw now? (yes/no): ").strip()
+                if again.lower() == "yes":
+                    _menu_promote(config)
+        except Exception as exc:
+            _print_error(exc)
+
+    input("\n  Press Enter to return to menu.")
 
 def _menu_promote(config: dict) -> None:
     month = config["month"]
@@ -445,31 +500,66 @@ def _cmd_menu() -> None:
         _print_menu()
 
         try:
-            choice = input("Enter choice (1-9): ").strip()
+            choice = input("Enter choice (1-10): ").strip()
         except (KeyboardInterrupt, EOFError):
             print()
             break
 
         if choice == "1":
-            _menu_promote(config)
+            _menu_download(config)
         elif choice == "2":
-            _menu_run(config)
+            _menu_promote(config)
         elif choice == "3":
-            _menu_finalize(config)
+            _menu_run(config)
         elif choice == "4":
-            _menu_validate(config)
+            _menu_finalize(config)
         elif choice == "5":
-            _menu_snapshot(config)
+            _menu_validate(config)
         elif choice == "6":
-            _menu_history(config)
+            _menu_snapshot(config)
         elif choice == "7":
-            _menu_open_output(config)
+            _menu_history(config)
         elif choice == "8":
-            _menu_change_month(config)
+            _menu_open_output(config)
         elif choice == "9":
+            _menu_change_month(config)
+        elif choice == "10":
             break
         else:
-            print(Fore.YELLOW + "Invalid choice. Enter a number from 1 to 9.")
+            print(Fore.YELLOW + "Invalid choice. Enter a number from 1 to 10.")
+
+
+@cli.command(name="download")
+@click.option("--month", required=False, help="Report month in YYYY-MM format.")
+@click.option(
+    "--file",
+    "files",
+    multiple=True,
+    type=click.Choice(["revenue", "order_backlog", "gl_transactions"]),
+    help="Download specific files only. Repeat for multiple.",
+)
+def _cmd_download(month: str | None, files: tuple[str, ...]) -> None:
+    """Download QAD raw files from configured sources into raw_temp."""
+    from src.download import run_download
+
+    try:
+        config = load_settings()
+        if month:
+            config["month"] = month
+        summary = run_download(
+            config["month"],
+            config,
+            files=list(files) if files else None,
+        )
+        click.echo(f"\nDownload complete. Status: {summary.overall_status}")
+        if summary.overall_status != "failed":
+            click.echo(f"Next: python src/run.py promote --month {config['month']}")
+    except ConfigError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+    except Exception as exc:
+        print(Fore.RED + f"Download error: {exc}")
+        sys.exit(1)
 
 
 @cli.command(name="run")
@@ -640,7 +730,17 @@ def _patch_version_paths(config: dict, run_version: int) -> None:
 def main(argv: "list[str] | None" = None) -> int:
     # Default to menu when called with no subcommand
     args = argv if argv is not None else sys.argv[1:]
-    known_commands = {"run", "validate", "snapshot", "promote", "finalize", "rerun", "status", "menu"}
+    known_commands = {
+        "run",
+        "validate",
+        "snapshot",
+        "download",
+        "promote",
+        "finalize",
+        "rerun",
+        "status",
+        "menu",
+    }
     if not args or args[0] not in known_commands:
         args = ["menu"] + [a for a in args if a not in {"--help", "-h"}]
     try:

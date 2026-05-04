@@ -6,3 +6,7 @@ pyarrow>=15.0.0
 faker>=24.0.0
 pandas>=2.0.0
 colorama>=0.4.6
+paramiko>=3.4.0
+requests>=2.31.0
+office365-rest-python-client>=2.5.0
+imaplib2>=3.6
