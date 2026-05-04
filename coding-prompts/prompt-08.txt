@@ -1,0 +1,1014 @@
+Add a download stage to the pipeline. This is a new module src/download.py
+with a plug-in stub architecture. Each QAD file (revenue, backlog, GL)
+can have its own source type independently configured in settings.xlsx.
+
+The stubs are NOT fully implemented — they raise NotImplementedError with
+clear instructions on what a developer needs to fill in. The structure,
+config loading, logging, error handling, and pipeline wiring ARE fully
+implemented so this can be dropped into production with minimal changes.
+
+════════════════════════════════════════
+STEP 1 — Update requirements.txt
+════════════════════════════════════════
+Add these packages (keep all existing ones):
+
+  paramiko>=3.4.0          # SFTP downloads
+  requests>=2.31.0         # HTTP/REST API downloads
+  office365-rest-python-client>=2.5.0   # SharePoint downloads
+  imaplib2>=3.6            # Email/IMAP attachment downloads (stdlib imaplib also usable)
+
+════════════════════════════════════════
+STEP 2 — Update config/settings.xlsx
+════════════════════════════════════════
+Add a new sheet "Download Sources" to settings.xlsx.
+Add it to create_settings_excel() in bootstrap.py AND update load_settings()
+in src/config_loader.py to parse it.
+
+── Sheet: "Download Sources" ──
+This sheet configures where each QAD file is downloaded from.
+Each file has its own set of rows so different files can come from different sources.
+
+Header row 1 (bold, #DEEAF1 fill):
+  File | Setting | Value | Notes
+
+Data rows (group by file, with a blank row between groups):
+
+Revenue file:
+  Row 3:  revenue | source_type    | manual         | Options: manual, sftp, http, sharepoint, network_folder, email
+  Row 4:  revenue | enabled        | false          | Set to true to enable auto-download
+  Row 5:  revenue | host           |                | Server hostname or URL
+  Row 6:  revenue | port           |                | Port number (22 for SFTP, 443 for HTTPS)
+  Row 7:  revenue | username       |                | Login username
+  Row 8:  revenue | password_env   |                | Name of environment variable holding password (never store password here)
+  Row 9:  revenue | remote_path    |                | Full path to file on remote system, or folder path
+  Row 10: revenue | filename_pattern|               | Filename or glob pattern e.g. revenue_*.xlsx
+  Row 11: revenue | timeout_seconds| 120            | Connection/download timeout
+
+Blank row 12.
+
+Backlog file:
+  Row 13: order_backlog | source_type     | manual  | (same settings as above)
+  Row 14: order_backlog | enabled         | false
+  Row 15: order_backlog | host            |
+  Row 16: order_backlog | port            |
+  Row 17: order_backlog | username        |
+  Row 18: order_backlog | password_env    |
+  Row 19: order_backlog | remote_path     |
+  Row 20: order_backlog | filename_pattern|
+  Row 21: order_backlog | timeout_seconds | 120
+
+Blank row 22.
+
+GL file:
+  Row 23: gl_transactions | source_type     | manual  | (same settings as above)
+  Row 24: gl_transactions | enabled         | false
+  Row 25: gl_transactions | host            |
+  Row 26: gl_transactions | port            |
+  Row 27: gl_transactions | username        |
+  Row 28: gl_transactions | password_env    |
+  Row 29: gl_transactions | remote_path     |
+  Row 30: gl_transactions | filename_pattern|
+  Row 31: gl_transactions | timeout_seconds | 120
+
+Note cell A33 (no fill, italic):
+  "SECURITY NOTE: Never enter passwords directly in this sheet.
+   Use the 'password_env' setting to name an environment variable
+   that holds the password. Example: set REVENUE_SFTP_PASS=mypassword
+   in your system environment, then set password_env to REVENUE_SFTP_PASS."
+
+Note cell A35:
+  "source_type options:
+   manual         = No auto-download. Place files in raw_temp manually.
+   sftp           = Download via SFTP/SSH (requires host, port, username, password_env, remote_path)
+   http           = Download via HTTP GET or REST API (requires host, remote_path)
+   sharepoint     = Download from SharePoint Online (requires host, username, password_env, remote_path)
+   network_folder = Copy from a mapped network drive or local folder (requires remote_path only)
+   email          = Download from email attachment (requires host, username, password_env, filename_pattern)"
+
+── Update src/config_loader.py ──
+In load_settings(), parse "Download Sources" sheet into config['download_sources']:
+{
+  'revenue': {
+    'source_type': 'manual',
+    'enabled': False,
+    'host': '',
+    'port': None,
+    'username': '',
+    'password_env': '',
+    'remote_path': '',
+    'filename_pattern': '',
+    'timeout_seconds': 120,
+  },
+  'order_backlog': { ...same structure... },
+  'gl_transactions': { ...same structure... },
+}
+
+Parse the sheet by reading rows where column A (File) is non-empty.
+Group rows by the File value. For each group, build a dict from Setting -> Value.
+Cast 'enabled' to bool ('true'/'yes'/'1' -> True, else False).
+Cast 'port' and 'timeout_seconds' to int if non-empty, else None/120.
+
+════════════════════════════════════════
+STEP 3 — src/download.py
+════════════════════════════════════════
+
+This is the main download module. Structure:
+
+  DownloadConfig      — dataclass for one file's download config
+  DownloadResult      — dataclass for the result of one file download
+  DownloadSummary     — dataclass for the result of a full download run
+  BaseDownloader      — abstract base class
+  ManualDownloader    — stub: no-op, reminds user to place files manually
+  SFTPDownloader      — stub: SFTP/SSH download
+  HTTPDownloader      — stub: HTTP GET / REST API download
+  SharePointDownloader— stub: SharePoint Online download
+  NetworkFolderDownloader — stub: copy from local/network path
+  EmailDownloader     — stub: IMAP email attachment download
+  get_downloader()    — factory: returns the right downloader for a source_type
+  run_download()      — main entry point
+
+── Dataclasses ──
+
+@dataclass
+class DownloadConfig:
+    file_key: str           # 'revenue', 'order_backlog', 'gl_transactions'
+    dest_filename: str      # e.g. 'revenue.xlsx'
+    dest_dir: str           # data/raw_temp/YYYY/MM/
+    source_type: str
+    enabled: bool
+    host: str
+    port: int | None
+    username: str
+    password_env: str       # name of env var, NOT the password itself
+    remote_path: str
+    filename_pattern: str
+    timeout_seconds: int
+
+@dataclass
+class DownloadResult:
+    file_key: str
+    dest_filename: str
+    status: str             # 'downloaded' | 'skipped_manual' | 'skipped_disabled'
+                            # | 'failed' | 'already_current'
+    source_type: str
+    dest_path: str
+    size_bytes: int | None
+    sha256: str | None
+    duration_seconds: float
+    error: str | None = None
+    note: str | None = None
+
+@dataclass
+class DownloadSummary:
+    month: str
+    download_timestamp: str
+    results: list[DownloadResult]
+    overall_status: str     # 'complete' | 'partial' | 'all_manual' | 'failed'
+    download_log_path: str
+
+── Abstract base class ──
+
+from abc import ABC, abstractmethod
+
+class BaseDownloader(ABC):
+
+    def __init__(self, config: DownloadConfig):
+        self.config = config
+
+    def _get_password(self) -> str:
+        """
+        Read password from environment variable named in config.password_env.
+        Never accept a hardcoded password.
+        """
+        import os
+        env_var = self.config.password_env
+        if not env_var:
+            raise ValueError(
+                f"No password_env configured for {self.config.file_key}. "
+                f"Set password_env to the name of an environment variable "
+                f"that holds the password."
+            )
+        password = os.environ.get(env_var)
+        if not password:
+            raise EnvironmentError(
+                f"Environment variable '{env_var}' is not set or is empty. "
+                f"Set it in your system environment before running the pipeline.\n"
+                f"Windows:  set {env_var}=yourpassword\n"
+                f"Mac/Linux: export {env_var}=yourpassword"
+            )
+        return password
+
+    def _ensure_dest_dir(self):
+        import os
+        os.makedirs(self.config.dest_dir, exist_ok=True)
+
+    def _dest_path(self) -> str:
+        import os
+        return os.path.join(self.config.dest_dir, self.config.dest_filename)
+
+    @abstractmethod
+    def download(self) -> DownloadResult:
+        """Download the file and return a DownloadResult."""
+        pass
+
+── ManualDownloader ──
+
+class ManualDownloader(BaseDownloader):
+    """
+    No-op downloader. Used when source_type = 'manual'.
+    Checks if the file already exists in raw_temp and reports its status.
+    """
+
+    def download(self) -> DownloadResult:
+        import os, time
+        from src.utils import sha256_file
+        t0 = time.time()
+        dest = self._dest_path()
+        if os.path.exists(dest):
+            sha = sha256_file(dest)
+            size = os.path.getsize(dest)
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='skipped_manual',
+                source_type='manual',
+                dest_path=dest,
+                size_bytes=size,
+                sha256=sha,
+                duration_seconds=round(time.time()-t0, 3),
+                note=f"File already present in raw_temp. Manual placement confirmed."
+            )
+        else:
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='skipped_manual',
+                source_type='manual',
+                dest_path=dest,
+                size_bytes=None,
+                sha256=None,
+                duration_seconds=round(time.time()-t0, 3),
+                note=(
+                    f"File not found in raw_temp. Manual action required:\n"
+                    f"  Copy {self.config.dest_filename} to:\n"
+                    f"  {self.config.dest_dir}"
+                )
+            )
+
+── SFTPDownloader ──
+
+class SFTPDownloader(BaseDownloader):
+    """
+    Downloads a file from a remote SFTP/SSH server using paramiko.
+
+    ── STUB — requires implementation ──
+    The connection and download logic is stubbed with TODO markers.
+    To implement:
+      1. Install paramiko: already in requirements.txt
+      2. Fill in the TODO sections below
+      3. Test with: python src/download.py --month 2025-01 --file revenue
+
+    Config required in settings.xlsx Download Sources:
+      host:            SFTP server hostname (e.g. sftp.qad-exports.com)
+      port:            22
+      username:        your SFTP username
+      password_env:    name of env var holding password (e.g. QAD_SFTP_PASSWORD)
+      remote_path:     full path to file OR directory on the server
+                       e.g. /exports/monthly/revenue.xlsx
+                       OR   /exports/monthly/   (if using filename_pattern)
+      filename_pattern: optional glob pattern if remote_path is a directory
+                        e.g. revenue_2025*.xlsx (will pick the latest match)
+    """
+
+    def download(self) -> DownloadResult:
+        import time
+        t0 = time.time()
+        self._ensure_dest_dir()
+        dest = self._dest_path()
+
+        try:
+            password = self._get_password()
+
+            # TODO: Implement SFTP connection and download
+            # Reference implementation below — uncomment and adapt:
+            #
+            # import paramiko
+            # transport = paramiko.Transport((self.config.host, self.config.port or 22))
+            # transport.connect(username=self.config.username, password=password)
+            # sftp = paramiko.SFTPClient.from_transport(transport)
+            #
+            # If remote_path is a directory and filename_pattern is set,
+            # list the directory and find the latest matching file:
+            # import fnmatch
+            # files = sftp.listdir(self.config.remote_path)
+            # matches = fnmatch.filter(files, self.config.filename_pattern)
+            # if not matches:
+            #     raise FileNotFoundError(
+            #         f"No files matching '{self.config.filename_pattern}' "
+            #         f"in {self.config.remote_path}"
+            #     )
+            # latest = sorted(matches)[-1]
+            # remote_file = f"{self.config.remote_path.rstrip('/')}/{latest}"
+            #
+            # Otherwise use remote_path directly:
+            # remote_file = self.config.remote_path
+            #
+            # sftp.get(remote_file, dest)
+            # sftp.close()
+            # transport.close()
+
+            raise NotImplementedError(
+                f"SFTPDownloader is a stub. To enable SFTP download for "
+                f"'{self.config.file_key}':\n"
+                f"  1. Open src/download.py\n"
+                f"  2. Find the SFTPDownloader.download() method\n"
+                f"  3. Uncomment and adapt the paramiko code in the TODO block\n"
+                f"  4. Set enabled=true and fill in host/port/username/password_env/"
+                f"remote_path in the 'Download Sources' sheet of config/settings.xlsx"
+            )
+
+        except NotImplementedError:
+            raise
+        except Exception as e:
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='failed',
+                source_type='sftp',
+                dest_path=dest,
+                size_bytes=None,
+                sha256=None,
+                duration_seconds=round(time.time()-t0, 3),
+                error=str(e)
+            )
+
+── HTTPDownloader ──
+
+class HTTPDownloader(BaseDownloader):
+    """
+    Downloads a file via HTTP GET or a REST API endpoint using requests.
+
+    ── STUB — requires implementation ──
+    To implement:
+      1. requests is already in requirements.txt
+      2. Fill in the TODO section below
+      3. For APIs that require auth tokens or custom headers, add those in the TODO block
+
+    Config required in settings.xlsx Download Sources:
+      host:          base URL (e.g. https://api.qad.com)
+      remote_path:   endpoint path (e.g. /v2/exports/revenue?month=2025-01)
+      username:      API username or client_id (if required)
+      password_env:  env var holding API password, key, or bearer token
+      port:          usually 443 for HTTPS, leave blank to use URL default
+      filename_pattern: not used for HTTP — dest_filename is always used
+
+    For Bearer token auth, store the full token in the env var and
+    add header: Authorization: Bearer {token} in the TODO block.
+    """
+
+    def download(self) -> DownloadResult:
+        import time, os
+        from src.utils import sha256_file
+        t0 = time.time()
+        self._ensure_dest_dir()
+        dest = self._dest_path()
+
+        try:
+            # TODO: Implement HTTP download
+            # Reference implementation below — uncomment and adapt:
+            #
+            # import requests
+            #
+            # # Build URL
+            # base = self.config.host.rstrip('/')
+            # path = self.config.remote_path.lstrip('/')
+            # url = f"{base}/{path}"
+            #
+            # # Auth — choose ONE of these patterns:
+            #
+            # # Pattern A: Basic auth
+            # password = self._get_password()
+            # auth = (self.config.username, password)
+            # response = requests.get(url, auth=auth,
+            #                         timeout=self.config.timeout_seconds,
+            #                         stream=True)
+            #
+            # # Pattern B: Bearer token
+            # token = self._get_password()
+            # headers = {"Authorization": f"Bearer {token}"}
+            # response = requests.get(url, headers=headers,
+            #                         timeout=self.config.timeout_seconds,
+            #                         stream=True)
+            #
+            # # Pattern C: API key in query param
+            # api_key = self._get_password()
+            # response = requests.get(url, params={"api_key": api_key},
+            #                         timeout=self.config.timeout_seconds,
+            #                         stream=True)
+            #
+            # response.raise_for_status()
+            # with open(dest, 'wb') as f:
+            #     for chunk in response.iter_content(chunk_size=8192):
+            #         f.write(chunk)
+
+            raise NotImplementedError(
+                f"HTTPDownloader is a stub. To enable HTTP download for "
+                f"'{self.config.file_key}':\n"
+                f"  1. Open src/download.py\n"
+                f"  2. Find HTTPDownloader.download() and uncomment the TODO block\n"
+                f"  3. Choose the auth pattern that matches your API\n"
+                f"  4. Set enabled=true, host, remote_path, password_env in settings.xlsx"
+            )
+
+        except NotImplementedError:
+            raise
+        except Exception as e:
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='failed', source_type='http',
+                dest_path=dest, size_bytes=None, sha256=None,
+                duration_seconds=round(time.time()-t0, 3), error=str(e)
+            )
+
+── SharePointDownloader ──
+
+class SharePointDownloader(BaseDownloader):
+    """
+    Downloads a file from SharePoint Online using office365-rest-python-client.
+
+    ── STUB — requires implementation ──
+    To implement:
+      1. office365-rest-python-client is already in requirements.txt
+      2. You will need an Azure App Registration with Files.Read permissions
+         OR use username/password auth (less secure, may require MFA bypass)
+      3. Fill in the TODO section below
+
+    Config required in settings.xlsx Download Sources:
+      host:          SharePoint tenant URL
+                     e.g. https://yourcompany.sharepoint.com
+      username:      user principal name (e.g. reports@yourcompany.com)
+      password_env:  env var holding the SharePoint password
+      remote_path:   site-relative path to the file
+                     e.g. /sites/Finance/Shared Documents/QAD Exports/revenue.xlsx
+      filename_pattern: not used — remote_path must point to the exact file
+    """
+
+    def download(self) -> DownloadResult:
+        import time
+        t0 = time.time()
+        self._ensure_dest_dir()
+        dest = self._dest_path()
+
+        try:
+            # TODO: Implement SharePoint download
+            # Reference implementation below — uncomment and adapt:
+            #
+            # from office365.runtime.auth.user_credential import UserCredential
+            # from office365.sharepoint.client_context import ClientContext
+            #
+            # password = self._get_password()
+            # ctx = ClientContext(self.config.host).with_credentials(
+            #     UserCredential(self.config.username, password)
+            # )
+            #
+            # with open(dest, 'wb') as f:
+            #     ctx.web.get_file_by_server_relative_url(
+            #         self.config.remote_path
+            #     ).download(f).execute_query()
+            #
+            # NOTE: If your org uses MFA, UserCredential won't work.
+            # Use ClientCredential (app registration) instead:
+            # from office365.runtime.auth.client_credential import ClientCredential
+            # ctx = ClientContext(self.config.host).with_credentials(
+            #     ClientCredential(client_id, client_secret)
+            # )
+
+            raise NotImplementedError(
+                f"SharePointDownloader is a stub. To enable SharePoint download for "
+                f"'{self.config.file_key}':\n"
+                f"  1. Open src/download.py and find SharePointDownloader.download()\n"
+                f"  2. Uncomment and adapt the TODO block\n"
+                f"  3. If your org uses MFA, switch to ClientCredential (app registration)\n"
+                f"  4. Set enabled=true, host, remote_path, username, password_env in settings.xlsx"
+            )
+
+        except NotImplementedError:
+            raise
+        except Exception as e:
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='failed', source_type='sharepoint',
+                dest_path=dest, size_bytes=None, sha256=None,
+                duration_seconds=round(time.time()-t0, 3), error=str(e)
+            )
+
+── NetworkFolderDownloader ──
+
+class NetworkFolderDownloader(BaseDownloader):
+    """
+    Copies a file from a mapped network drive or local folder.
+    This is fully implemented — no stub needed for basic usage.
+
+    Config required in settings.xlsx Download Sources:
+      remote_path:     full path to source file OR source folder
+                       e.g. Z:\\QAD_Exports\\Monthly\\  (Windows network drive)
+                            /mnt/qad/exports/monthly/  (Linux/Mac mount)
+                            C:\\Users\\finance\\Downloads\\  (local folder)
+      filename_pattern: if remote_path is a folder, use this glob pattern
+                        to find the latest matching file
+                        e.g. revenue_2025*.xlsx
+      host, username, password_env: not used for network folders
+    """
+
+    def download(self) -> DownloadResult:
+        import time, os, shutil, glob
+        from src.utils import sha256_file
+        t0 = time.time()
+        self._ensure_dest_dir()
+        dest = self._dest_path()
+
+        try:
+            remote = self.config.remote_path
+
+            # If remote_path is a directory, find the latest matching file
+            if os.path.isdir(remote):
+                pattern = self.config.filename_pattern
+                if not pattern:
+                    raise ValueError(
+                        f"remote_path is a directory but filename_pattern is not set "
+                        f"for {self.config.file_key}. "
+                        f"Set filename_pattern to a glob like 'revenue_*.xlsx'."
+                    )
+                matches = glob.glob(os.path.join(remote, pattern))
+                if not matches:
+                    raise FileNotFoundError(
+                        f"No files matching '{pattern}' found in {remote}"
+                    )
+                source_file = sorted(matches)[-1]   # latest alphabetically
+            else:
+                source_file = remote
+
+            if not os.path.exists(source_file):
+                raise FileNotFoundError(f"Source file not found: {source_file}")
+
+            shutil.copy2(source_file, dest)
+            sha = sha256_file(dest)
+            size = os.path.getsize(dest)
+
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='downloaded', source_type='network_folder',
+                dest_path=dest, size_bytes=size, sha256=sha,
+                duration_seconds=round(time.time()-t0, 3),
+                note=f"Copied from: {source_file}"
+            )
+
+        except Exception as e:
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='failed', source_type='network_folder',
+                dest_path=dest, size_bytes=None, sha256=None,
+                duration_seconds=round(time.time()-t0, 3), error=str(e)
+            )
+
+── EmailDownloader ──
+
+class EmailDownloader(BaseDownloader):
+    """
+    Downloads a file from an email attachment using IMAP.
+
+    ── STUB — requires implementation ──
+    Searches the inbox for an email matching a subject pattern,
+    finds the attachment matching filename_pattern, and saves it.
+
+    To implement:
+      1. imaplib is in Python stdlib — no extra install needed
+      2. Fill in the TODO section below
+
+    Config required in settings.xlsx Download Sources:
+      host:            IMAP server (e.g. imap.gmail.com or outlook.office365.com)
+      port:            993 (IMAP SSL)
+      username:        email address
+      password_env:    env var holding email password or app password
+      remote_path:     IMAP folder to search (e.g. INBOX or Finance/QAD Reports)
+      filename_pattern: attachment filename pattern to match
+                        e.g. revenue_*.xlsx or revenue.xlsx
+
+    NOTE: Gmail requires an App Password (not your regular password).
+          Outlook/O365 may require OAuth2 instead of basic auth — if so,
+          switch to the MSAL library for token acquisition.
+    """
+
+    def download(self) -> DownloadResult:
+        import time
+        t0 = time.time()
+        self._ensure_dest_dir()
+        dest = self._dest_path()
+
+        try:
+            # TODO: Implement email attachment download
+            # Reference implementation below — uncomment and adapt:
+            #
+            # import imaplib, email, fnmatch, os
+            # from email.header import decode_header
+            #
+            # password = self._get_password()
+            # mail = imaplib.IMAP4_SSL(self.config.host, self.config.port or 993)
+            # mail.login(self.config.username, password)
+            # mail.select(self.config.remote_path or 'INBOX')
+            #
+            # # Search for emails with attachments (adjust search criteria as needed)
+            # status, messages = mail.search(None, 'ALL')
+            # email_ids = messages[0].split()
+            # email_ids.reverse()  # most recent first
+            #
+            # found = False
+            # for eid in email_ids[:50]:  # check last 50 emails
+            #     status, msg_data = mail.fetch(eid, '(RFC822)')
+            #     msg = email.message_from_bytes(msg_data[0][1])
+            #     for part in msg.walk():
+            #         if part.get_content_disposition() != 'attachment':
+            #             continue
+            #         att_filename = part.get_filename()
+            #         if not att_filename:
+            #             continue
+            #         if fnmatch.fnmatch(att_filename, self.config.filename_pattern):
+            #             with open(dest, 'wb') as f:
+            #                 f.write(part.get_payload(decode=True))
+            #             found = True
+            #             break
+            #     if found:
+            #         break
+            #
+            # mail.logout()
+            # if not found:
+            #     raise FileNotFoundError(
+            #         f"No email attachment matching '{self.config.filename_pattern}' "
+            #         f"found in {self.config.remote_path or 'INBOX'}"
+            #     )
+
+            raise NotImplementedError(
+                f"EmailDownloader is a stub. To enable email download for "
+                f"'{self.config.file_key}':\n"
+                f"  1. Open src/download.py and find EmailDownloader.download()\n"
+                f"  2. Uncomment and adapt the TODO block\n"
+                f"  3. For Gmail: use an App Password (not your regular password)\n"
+                f"  4. For Outlook/O365 with MFA: replace imaplib with MSAL OAuth2\n"
+                f"  5. Set enabled=true, host, port, username, password_env,\n"
+                f"     remote_path (folder), filename_pattern in settings.xlsx"
+            )
+
+        except NotImplementedError:
+            raise
+        except Exception as e:
+            return DownloadResult(
+                file_key=self.config.file_key,
+                dest_filename=self.config.dest_filename,
+                status='failed', source_type='email',
+                dest_path=dest, size_bytes=None, sha256=None,
+                duration_seconds=round(time.time()-t0, 3), error=str(e)
+            )
+
+── Factory function ──
+
+DOWNLOADER_REGISTRY = {
+    'manual':         ManualDownloader,
+    'sftp':           SFTPDownloader,
+    'http':           HTTPDownloader,
+    'sharepoint':     SharePointDownloader,
+    'network_folder': NetworkFolderDownloader,
+    'email':          EmailDownloader,
+}
+
+def get_downloader(config: DownloadConfig) -> BaseDownloader:
+    cls = DOWNLOADER_REGISTRY.get(config.source_type)
+    if cls is None:
+        valid = ', '.join(DOWNLOADER_REGISTRY.keys())
+        raise ValueError(
+            f"Unknown source_type '{config.source_type}' for {config.file_key}. "
+            f"Valid options: {valid}. "
+            f"Check the Download Sources sheet in config/settings.xlsx."
+        )
+    return cls(config)
+
+── Main entry point ──
+
+def run_download(month: str, config: dict,
+                 files: list[str] | None = None) -> DownloadSummary:
+    """
+    Download QAD raw files into data/raw_temp/YYYY/MM/.
+
+    Args:
+        month:  "YYYY-MM"
+        config: loaded from config_loader.load_settings()
+        files:  optional list of file keys to download e.g. ['revenue', 'order_backlog']
+                If None, download all three files.
+
+    Returns DownloadSummary with results for each file.
+    """
+    import time, os, json
+    from datetime import datetime
+    from src.utils import sha256_file, ensure_dir, setup_logger
+
+    YYYY, MM = month[:4], month[5:7]
+    dest_dir = config['paths']['raw_temp_month_dir']
+    ensure_dir(dest_dir)
+
+    log_path = os.path.join(dest_dir, 'download_log.json')
+    logger = setup_logger(config['paths']['log_path'])
+
+    # Map file keys to destination filenames
+    FILE_MAP = {
+        'revenue':         config['paths']['revenue_filename'],
+        'order_backlog':   config['paths']['backlog_filename'],
+        'gl_transactions': config['paths']['gl_filename'],
+    }
+
+    # Which files to process
+    target_files = files if files else list(FILE_MAP.keys())
+
+    results = []
+    for file_key in target_files:
+        if file_key not in FILE_MAP:
+            logger.warning(f"Unknown file key '{file_key}'. Skipping.")
+            continue
+
+        src_cfg = config['download_sources'].get(file_key, {})
+
+        dl_config = DownloadConfig(
+            file_key=file_key,
+            dest_filename=FILE_MAP[file_key],
+            dest_dir=dest_dir,
+            source_type=src_cfg.get('source_type', 'manual'),
+            enabled=src_cfg.get('enabled', False),
+            host=src_cfg.get('host', ''),
+            port=src_cfg.get('port'),
+            username=src_cfg.get('username', ''),
+            password_env=src_cfg.get('password_env', ''),
+            remote_path=src_cfg.get('remote_path', ''),
+            filename_pattern=src_cfg.get('filename_pattern', ''),
+            timeout_seconds=src_cfg.get('timeout_seconds', 120),
+        )
+
+        # Skip disabled non-manual sources
+        if not dl_config.enabled and dl_config.source_type != 'manual':
+            logger.info(f"[{file_key}] source_type={dl_config.source_type} but enabled=false. Skipping.")
+            results.append(DownloadResult(
+                file_key=file_key,
+                dest_filename=FILE_MAP[file_key],
+                status='skipped_disabled',
+                source_type=dl_config.source_type,
+                dest_path=os.path.join(dest_dir, FILE_MAP[file_key]),
+                size_bytes=None, sha256=None, duration_seconds=0,
+                note="Set enabled=true in Download Sources sheet to activate."
+            ))
+            continue
+
+        logger.info(f"[{file_key}] Downloading via {dl_config.source_type}...")
+        downloader = get_downloader(dl_config)
+
+        try:
+            result = downloader.download()
+        except NotImplementedError as e:
+            # Stub not yet implemented — treat as manual, don't crash
+            result = DownloadResult(
+                file_key=file_key,
+                dest_filename=FILE_MAP[file_key],
+                status='skipped_manual',
+                source_type=dl_config.source_type,
+                dest_path=os.path.join(dest_dir, FILE_MAP[file_key]),
+                size_bytes=None, sha256=None, duration_seconds=0,
+                note=str(e)
+            )
+
+        results.append(result)
+        _log_result(logger, result)
+
+    # Determine overall status
+    statuses = {r.status for r in results}
+    if 'failed' in statuses:
+        overall = 'failed'
+    elif all(r.status in ('skipped_manual', 'skipped_disabled') for r in results):
+        overall = 'all_manual'
+    elif 'downloaded' in statuses:
+        overall = 'complete' if 'failed' not in statuses else 'partial'
+    else:
+        overall = 'all_manual'
+
+    summary = DownloadSummary(
+        month=month,
+        download_timestamp=datetime.now().isoformat(),
+        results=results,
+        overall_status=overall,
+        download_log_path=log_path,
+    )
+
+    # Write download_log.json into raw_temp/YYYY/MM/
+    log_data = {
+        'month': month,
+        'download_timestamp': summary.download_timestamp,
+        'overall_status': overall,
+        'dest_dir': dest_dir,
+        'files': {
+            r.file_key: {
+                'status': r.status,
+                'source_type': r.source_type,
+                'dest_path': r.dest_path,
+                'size_bytes': r.size_bytes,
+                'sha256': r.sha256,
+                'duration_seconds': r.duration_seconds,
+                'error': r.error,
+                'note': r.note,
+            }
+            for r in results
+        }
+    }
+    with open(log_path, 'w') as f:
+        json.dump(log_data, f, indent=2)
+
+    _print_download_summary(results, dest_dir)
+    return summary
+
+
+def _log_result(logger, result: DownloadResult):
+    if result.status == 'downloaded':
+        logger.info(f"  [{result.file_key}] OK  {result.dest_filename}  "
+                    f"{result.size_bytes} bytes  {result.duration_seconds}s")
+    elif result.status in ('skipped_manual', 'skipped_disabled'):
+        logger.info(f"  [{result.file_key}] SKIP ({result.status})  {result.note or ''}")
+    elif result.status == 'failed':
+        logger.error(f"  [{result.file_key}] FAIL  {result.error}")
+
+
+def _print_download_summary(results: list[DownloadResult], dest_dir: str):
+    print(f"\n  Download summary → {dest_dir}")
+    print(f"  {'File':<28} {'Source':<16} {'Status':<20} {'Size':>10}")
+    print(f"  {'-'*28} {'-'*16} {'-'*20} {'-'*10}")
+    for r in results:
+        size_str = f"{r.size_bytes:,}" if r.size_bytes else "—"
+        print(f"  {r.dest_filename:<28} {r.source_type:<16} {r.status:<20} {size_str:>10}")
+        if r.note and r.status != 'downloaded':
+            # Print first line of note only, truncated
+            first_line = r.note.split('\n')[0][:72]
+            print(f"  {'':28} {first_line}")
+        if r.error:
+            print(f"  {'':28} ERROR: {r.error[:72]}")
+
+════════════════════════════════════════
+STEP 4 — __main__ block in src/download.py
+════════════════════════════════════════
+
+if __name__ == '__main__':
+    import argparse
+    from src.config_loader import load_settings
+
+    parser = argparse.ArgumentParser(description='Download QAD raw files to raw_temp')
+    parser.add_argument('--month', required=True, help='YYYY-MM')
+    parser.add_argument('--file', nargs='+',
+                        choices=['revenue', 'order_backlog', 'gl_transactions'],
+                        help='Download specific files only. Default: all three.')
+    args = parser.parse_args()
+
+    config = load_settings()
+    config['month'] = args.month
+
+    summary = run_download(args.month, config, files=args.file)
+
+    print(f"\n  Overall status: {summary.overall_status}")
+    if summary.overall_status == 'all_manual':
+        print(f"  All files set to manual. Place QAD files in:")
+        print(f"  {config['paths']['raw_temp_month_dir']}")
+        print(f"  Then use menu option 2 (Promote) or run:")
+        print(f"  python src/run.py promote --month {args.month}")
+
+════════════════════════════════════════
+STEP 5 — Update src/run.py
+════════════════════════════════════════
+
+── Add new menu option ──
+Insert option 1 "Download raw data" before the existing Promote option.
+Renumber all existing options up by 1.
+
+Updated menu:
+  1. Download raw data     (fetch files from configured source into raw_temp)
+  2. Promote raw data      (copy raw_temp → raw)
+  3. Run full pipeline
+  4. Finalize this month
+  5. Validate inputs only
+  6. Snapshot mappings only
+  7. View run history
+  8. Open output folder
+  9. Change month
+  10. Exit
+
+── Add _menu_download(config) ──
+
+def _menu_download(config):
+    from src.download import run_download
+    month = config['month']
+    dl_sources = config.get('download_sources', {})
+    any_enabled = any(
+        v.get('enabled') and v.get('source_type','manual') != 'manual'
+        for v in dl_sources.values()
+    )
+
+    if not any_enabled:
+        print()
+        print("  No download sources are enabled.")
+        print("  All files are set to source_type=manual.")
+        print()
+        print("  To enable auto-download:")
+        print("  1. Open config/settings.xlsx")
+        print("  2. Go to the 'Download Sources' sheet")
+        print("  3. Set source_type to: sftp, http, sharepoint,")
+        print("     network_folder, or email")
+        print("  4. Set enabled to: true")
+        print("  5. Fill in the connection settings")
+        print()
+        print("  Alternatively, manually place your QAD files in:")
+        print(f"  {config['paths']['raw_temp_month_dir']}")
+        print("  Then use option 2 (Promote) to commit them.")
+    else:
+        try:
+            summary = run_download(month, config)
+            if summary.overall_status in ('complete', 'partial'):
+                again = input(
+                    "\n  Download complete. Promote to raw now? (yes/no): "
+                ).strip()
+                if again.lower() == 'yes':
+                    _menu_promote(config)
+        except Exception as e:
+            _print_error(e)
+
+    input("\n  Press Enter to return to menu.")
+
+── Update _print_banner() ──
+Add a "Download sources" line to the banner status section:
+
+  # Build download source status string
+  dl_sources = config.get('download_sources', {})
+  source_labels = []
+  for key, cfg in dl_sources.items():
+      stype = cfg.get('source_type', 'manual')
+      enabled = cfg.get('enabled', False)
+      short = {'revenue': 'rev', 'order_backlog': 'bkl', 'gl_transactions': 'gl'}
+      label = f"{short.get(key, key)}:{stype}" + ("✓" if enabled else "–")
+      source_labels.append(label)
+  dl_status = "  ".join(source_labels)
+
+  Print in banner:
+  print(f"   Sources:   {dl_status}")
+
+  Example output:
+  Sources:   rev:sftp✓   bkl:manual–   gl:sftp✓
+
+── Add CLI command: download ──
+
+@click.command()
+@click.option('--month')
+@click.option('--file', 'files', multiple=True,
+              type=click.Choice(['revenue', 'order_backlog', 'gl_transactions']),
+              help='Download specific files only. Repeat for multiple.')
+def download(month, files):
+    """Download QAD raw files from configured sources into raw_temp."""
+    from src.download import run_download
+    config = load_settings()
+    if month: config['month'] = month
+    summary = run_download(config['month'], config,
+                           files=list(files) if files else None)
+    click.echo(f"\nDownload complete. Status: {summary.overall_status}")
+    if summary.overall_status != 'failed':
+        click.echo(f"Next: python src/run.py promote --month {config['month']}")
+
+Register download in the click Group alongside existing commands.
+
+Also update _run_pipeline_steps() docstring to note that download is a
+pre-step run separately (or via menu option 1), not part of the 6 automated steps.
+Add a comment at the top of _run_pipeline_steps():
+  # Note: download (raw_temp population) is a separate pre-step.
+  # Run 'python src/run.py download' or menu option 1 before this.
+
+════════════════════════════════════════
+STEP 6 — Verification
+════════════════════════════════════════
+After creating all files:
+
+1. Run: python src/download.py --month 2025-01
+   With all sources set to manual (default), it should:
+   - Print the summary table showing all three files as 'skipped_manual'
+   - Write download_log.json to data/raw_temp/2025/01/
+   - NOT crash or raise errors
+
+2. Run: python src/run.py menu
+   Confirm menu now shows option 1 as "Download raw data" and the
+   banner shows the Sources line.
+
+3. Run: python src/run.py download --month 2025-01
+   Should produce identical output to step 1.
+
+4. Open data/raw_temp/2025/01/download_log.json and confirm it was
+   written with overall_status: "all_manual" and correct file entries.
