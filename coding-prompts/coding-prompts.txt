@@ -1,0 +1,1044 @@
+Prompt 00 — Bootstrap & environment setup
+You are setting up a brand-new Python project in this completely empty folder.
+Do not assume any files exist. Create everything from scratch.
+
+════════════════════════════════════════
+STEP 1 — FOLDER STRUCTURE
+════════════════════════════════════════
+Create these directories. Add a .gitkeep file inside each so they are not empty:
+
+  config/
+  mappings/current/
+  mappings/snapshots/
+  data/raw_temp/          ← QAD downloads land here first
+  data/raw/               ← promoted/committed raw, pipeline reads from here
+  data/curated/
+  data/curated_readable/
+  data/finalized/         ← locked monthly snapshots for cumulative datasets
+  output/
+  templates/v1/
+  logs/
+  src/
+
+════════════════════════════════════════
+STEP 2 — requirements.txt
+════════════════════════════════════════
+Create requirements.txt at the project root:
+
+  duckdb>=0.10.0
+  openpyxl>=3.1.0
+  pyyaml>=6.0
+  click>=8.1.0
+  pyarrow>=15.0.0
+  faker>=24.0.0
+  pandas>=2.0.0
+  colorama>=0.4.6
+
+════════════════════════════════════════
+STEP 3 — bootstrap.py
+════════════════════════════════════════
+Create bootstrap.py at the project root. Users run this once with: python bootstrap.py
+
+It must:
+1. Check Python version >= 3.10. If not, print a clear message and exit.
+2. Create a virtual environment at .venv/ if it does not already exist.
+3. Install all packages from requirements.txt into the venv using subprocess.
+4. Call create_settings_excel() (defined below) to create config/settings.xlsx
+   if it does not already exist.
+5. Print a success message with exact next steps.
+
+════════════════════════════════════════
+STEP 4 — config/settings.xlsx
+════════════════════════════════════════
+Create this file inside bootstrap.py as a function create_settings_excel().
+Use openpyxl. Apply bold font and light blue fill (#DEEAF1) to all header rows.
+Set sensible column widths throughout.
+
+── Sheet: "Run Settings" ──
+Two-column layout (Setting | Value). Data starts at row 3.
+Row 1: headers — "Setting", "Value"
+Row 3: Report Month          | 2025-01       [note cell C3: "Format: YYYY-MM"]
+Row 4: Report Title          | Monthly Financial Report
+Row 5: Company Name          | Acme Corp
+Row 6: Run Version           | auto          [note: 'auto' increments from last run]
+Row 7: Template Version      | 1
+
+── Sheet: "File Locations" ──
+Two-column layout (Setting | Value). Data starts at row 3.
+Row 3:  Raw Temp Folder         | data/raw_temp
+Row 4:  Raw Data Folder         | data/raw
+Row 5:  QAD Revenue Filename    | revenue.xlsx
+Row 6:  QAD Backlog Filename    | order_backlog.xlsx
+Row 7:  QAD GL Filename         | gl_transactions.xlsx
+Row 8:  Customer Mapping        | mappings/current/customer_mapping.xlsx
+Row 9:  Account Mapping         | mappings/current/account_mapping.xlsx
+Row 10: Item Mapping            | mappings/current/item_mapping.xlsx
+Row 11: Site Mapping            | mappings/current/site_mapping.xlsx
+Row 12: Output Folder           | output
+Row 13: Curated Data Folder     | data/curated
+Row 14: Finalized Data Folder   | data/finalized
+Row 15: YTD Start Month         | 2025-01
+Note cell A17: "Raw Temp = where QAD files are downloaded. Use menu option 1 to promote them to Raw Data before running the pipeline."
+
+── Sheet: "Validation Thresholds" ──
+Two-column layout. Data starts at row 3.
+Row 3: Minimum Revenue Rows     | 50
+Row 4: Minimum Backlog Rows     | 10
+Row 5: Minimum GL Rows          | 100
+Row 6: Revenue Delta Warning %  | 0.5
+
+── Sheet: "Cumulative Datasets" ──
+Four-column layout (Table Name | Cumulative? | YTD Start Month | Notes). Data at row 3.
+Row 3: revenue            | Yes | 2025-01 | Revenue year-to-date
+Row 4: order_backlog      | No  |         | Point-in-time snapshot only
+Row 5: gl_transactions    | Yes | 2025-01 | GL year-to-date
+Note cell A7: "Cumulative = Yes means this table unions all finalized prior months with the
+current month on every pipeline run. YTD Start Month = first month to include."
+
+── Sheet: "Instructions" ──
+No gridlines. Zoom 120%. Plain text in cell A1:
+
+HOW TO USE THIS PIPELINE
+
+FIRST-TIME SETUP:
+  1. Run: python bootstrap.py
+  2. Run: python src/generate_dummy_data.py
+  3. Double-click launch.bat (Windows) or launch.sh (Mac/Linux)
+
+EVERY MONTH:
+  1. Set Report Month in Run Settings sheet (e.g. 2025-02). Save and close.
+  2. Copy your QAD Excel files into data/raw_temp/YYYY/MM/
+  3. Double-click the launcher and choose:
+     Option 1 - Promote raw data
+     Option 2 - Run full pipeline
+
+MID-MONTH REFRESH (new QAD download):
+  1. Copy new QAD files into data/raw_temp/YYYY/MM/ (overwrite existing)
+  2. Launcher → Option 1 (Promote) → Option 2 (Run)
+  Each run creates a new version (v1, v2...). Old versions are kept.
+
+END OF MONTH (after report is approved):
+  1. Launcher → Option 3 (Finalize this month)
+  This locks the month permanently so future months include it in YTD totals.
+
+════════════════════════════════════════
+STEP 5 — src/config_loader.py
+════════════════════════════════════════
+Create src/config_loader.py. All other modules import load_settings() from here.
+
+Function: load_settings(settings_path="config/settings.xlsx") -> dict
+
+Parse all five sheets and return a unified config dict:
+
+1. Parse "Run Settings" sheet into config['month'], config['title'],
+   config['company'], config['template_version'].
+
+2. Resolve run_version: if value is 'auto', scan output/YYYY/MM/ for existing
+   vN directories, return max(N)+1 (or 1 if none exist). Otherwise parse as int.
+   Store as config['run_version'] (always an integer after this step).
+
+3. Parse "File Locations". Build config['paths'] dict with keys:
+     raw_temp_root, raw_root, revenue_filename, backlog_filename, gl_filename,
+     customer_mapping, account_mapping, item_mapping, site_mapping,
+     output_root, curated_root, curated_readable_root, finalized_root,
+     ytd_start_month.
+   Compute derived paths using YYYY/MM from config['month']:
+     raw_temp_month_dir   = raw_temp_root/YYYY/MM
+     raw_month_dir        = raw_root/YYYY/MM
+     finalized_month_dir  = finalized_root/YYYY/MM
+     snapshot_dir         = mappings/snapshots/YYYY/MM
+     curated_version_dir  = curated_root/YYYY/MM/v{run_version}
+     readable_version_dir = curated_readable_root/YYYY/MM/v{run_version}
+     output_version_dir   = output_root/YYYY/MM/v{run_version}
+     log_path             = logs/YYYY/MM/v{run_version}_run.log
+     raw_revenue_path     = raw_month_dir/revenue_filename
+     raw_backlog_path     = raw_month_dir/backlog_filename
+     raw_gl_path          = raw_month_dir/gl_filename
+
+4. Parse "Validation Thresholds" into config['thresholds'].
+
+5. Parse "Cumulative Datasets" into config['cumulative']:
+   { 'revenue': {'enabled': True, 'ytd_start': '2025-01'}, ... }
+
+6. Raise ConfigError with plain-English message if settings file missing,
+   Report Month missing or malformed, or any required File Locations row is blank.
+
+7. Write config/pipeline.yaml as a side effect.
+
+8. Return the full config dict.
+
+════════════════════════════════════════
+STEP 6 — Launchers
+════════════════════════════════════════
+
+launch.bat (Windows):
+  @echo off
+  cd /d "%~dp0"
+  call .venv\Scripts\activate.bat
+  python src/run.py menu
+  pause
+
+launch.sh (Mac/Linux, chmod +x):
+  #!/bin/bash
+  cd "$(dirname "$0")"
+  source .venv/bin/activate
+  python src/run.py menu
+
+════════════════════════════════════════
+STEP 7 — .gitignore
+════════════════════════════════════════
+  .venv/
+  __pycache__/
+  *.pyc
+  .DS_Store
+  data/raw_temp/
+  data/raw/
+  data/curated/
+  data/curated_readable/
+  data/finalized/
+  output/
+  logs/
+  config/pipeline.yaml
+
+════════════════════════════════════════
+STEP 8 — README.md
+════════════════════════════════════════
+Create README.md with sections:
+Overview, Prerequisites, First-Time Setup, Monthly Workflow,
+Mid-Month Refresh, Folder Structure, CLI Reference.
+
+════════════════════════════════════════
+FINAL STEP
+════════════════════════════════════════
+After creating all files, run: python bootstrap.py
+Confirm it exits successfully. Print the full folder tree.
+Prompt 01 — Dummy data generator
+Create src/generate_dummy_data.py.
+
+IMPORTANT:
+- Import load_settings() from src/config_loader.py. Do NOT hardcode any paths.
+- QAD files go to config['paths']['raw_temp_month_dir'] (data/raw_temp/YYYY/MM/).
+- Mapping files go to mappings/current/.
+- Create directories if they do not exist.
+- Seed random with 42 for reproducibility.
+
+Generate data for TWO months: 2024-12 and 2025-01.
+
+════════════════════════════════════════
+RAW QAD FILES (for each month into raw_temp/YYYY/MM/)
+════════════════════════════════════════
+
+revenue.xlsx — 200 rows:
+  date (random dates in month), customer_code (CUST001–CUST010),
+  item_code (ITEM001–ITEM008), site_code (SITE_CA/SITE_TX/SITE_ON/SITE_BC),
+  revenue_amount (float 500–50000, 2dp), quantity (int 1–100),
+  currency (USD 80% / CAD 20%), order_number (ORD-YYYYMM-NNNN)
+
+order_backlog.xlsx — 80 rows:
+  snapshot_date (last day of month), customer_code, item_code, site_code,
+  order_value (float 1000–100000, 2dp), quantity (int 1–200),
+  expected_ship_date (1–6 months ahead), order_number
+
+gl_transactions.xlsx — 300 rows:
+  date, account_code (GL-1000 to GL-1110, 12 codes in steps of 10),
+  description (realistic: "Revenue recognition", "COGS adjustment",
+  "Payroll accrual", "Accounts receivable", "Depreciation",
+  "Prepaid expense", "Intercompany transfer", "FX revaluation",
+  "Bad debt expense", "Deferred revenue release"),
+  debit (float or 0.0), credit (float or 0.0),
+  reference (JNL-YYYYMM-NNN), period (YYYYMM string),
+  journal_type (AR/AP/JE/CR)
+  RULE: each row must have debit > 0 OR credit > 0, never both.
+
+════════════════════════════════════════
+MAPPING FILES (once into mappings/current/)
+════════════════════════════════════════
+
+customer_mapping.xlsx — 10 rows:
+  customer_code (CUST001–CUST010), customer_name (fictional realistic names),
+  region (North America x7 / EMEA x2 / APAC x1),
+  segment (Enterprise x4 / Mid-Market x4 / SMB x2),
+  sales_rep (fictional full names), active (TRUE x9 / FALSE x1)
+
+account_mapping.xlsx — 12 rows:
+  account_code (GL-1000 to GL-1110), account_name,
+  category (Revenue x3 / COGS x3 / OpEx x4 / Balance Sheet x2),
+  subcategory, reporting_line, active (all TRUE)
+
+item_mapping.xlsx — 8 rows:
+  item_code (ITEM001–ITEM008), item_name (fictional product names),
+  product_family (Hardware x3 / Software x3 / Services x2),
+  product_line, unit_of_measure (EA/LIC/HR), standard_cost (float 50–5000)
+
+site_mapping.xlsx — 4 rows:
+  SITE_CA | Los Angeles Warehouse | West    | USA    | USD
+  SITE_TX | Dallas Distribution   | Central | USA    | USD
+  SITE_ON | Toronto Office        | Canada  | Canada | CAD
+  SITE_BC | Vancouver Hub         | Canada  | Canada | CAD
+
+════════════════════════════════════════
+OUTPUT
+════════════════════════════════════════
+Print a formatted summary table showing file, location, and row count for every
+file generated. End with: "Next step: open the launcher and choose option 1 (Promote)."
+
+Add __main__ block: python src/generate_dummy_data.py
+Prompt 02 — Snapshot module
+Create src/snapshot.py and src/utils.py.
+
+════════════════════════════════════════
+src/utils.py
+════════════════════════════════════════
+
+def sha256_file(path: str) -> str:
+    Read file as raw bytes. Return hex SHA-256 digest.
+
+def setup_logger(log_path: str) -> logging.Logger:
+    Create log directory if needed. Return logger writing to both file
+    (with timestamps) and stdout (without timestamps). Level: INFO.
+
+def ensure_dir(path: str) -> None:
+    os.makedirs(path, exist_ok=True)
+
+def format_table(headers: list, rows: list[list]) -> str:
+    Build plain-text ASCII table with auto-sized column widths. Return as string.
+
+def list_finalized_months(config: dict) -> list[str]:
+    Scan config['paths']['finalized_root'] for YYYY/MM/ subdirectories
+    containing a valid finalized_meta.json. Return sorted list of "YYYY-MM" strings.
+
+════════════════════════════════════════
+src/snapshot.py
+════════════════════════════════════════
+
+class SnapshotExistsError(Exception): pass
+
+def run_snapshot(month: str, config: dict) -> dict:
+
+STEP 1: Resolve paths
+  src_dir  = config['paths']['mappings_current']   (mappings/current/)
+  snap_dir = config['paths']['snapshot_dir']        (mappings/snapshots/YYYY/MM/)
+
+STEP 2: Check for existing snapshot
+  If snap_dir exists and has .xlsx files:
+    Print warning with existing creation date.
+    Ask: "Overwrite existing snapshot? (yes/no): "
+    If not "yes": raise SnapshotExistsError.
+
+STEP 3: Validate source
+  Confirm customer_mapping.xlsx, account_mapping.xlsx, item_mapping.xlsx,
+  site_mapping.xlsx all exist in src_dir.
+  If any missing: raise FileNotFoundError listing exactly which are missing.
+
+STEP 4: Copy and hash
+  ensure_dir(snap_dir)
+  For each .xlsx file: shutil.copy2, compute sha256 of destination,
+  read row count using openpyxl (max_row - 1 to exclude header).
+
+STEP 5: Write snapshot_meta.json
+  {
+    "month": "YYYY-MM",
+    "snapshot_timestamp": "ISO8601",
+    "created_by": "pipeline_snapshot",
+    "files": {
+      "customer_mapping.xlsx": {"sha256": "...", "size_bytes": N, "rows": N},
+      ...4 files total...
+    }
+  }
+
+STEP 6: Set read-only (Unix only)
+  Recursively chmod snap_dir to 0o555. Warn on failure. Skip on Windows.
+
+STEP 7: Print summary showing each file, row count, and sha256 prefix.
+
+Return the snapshot_meta dict.
+
+__main__ block: python src/snapshot.py --month 2025-01
+Prompt 03 — Validation module
+Create src/validate.py.
+
+════════════════════════════════════════
+DATACLASSES
+════════════════════════════════════════
+
+@dataclass
+class ValidationError:
+    level: str        # 'ERROR' or 'WARN'
+    check_name: str
+    message: str
+    detail: str = ""
+
+@dataclass
+class ValidationReport:
+    passed: bool
+    errors: list[ValidationError]
+    warnings: list[ValidationError]
+    row_counts: dict
+    checks_run: int = 0
+
+class ValidationFailedError(Exception):
+    def __init__(self, report): self.report = report
+
+════════════════════════════════════════
+MAIN FUNCTION: run_validation(month, config) -> ValidationReport
+════════════════════════════════════════
+
+Use pandas to load Excel files. Collect ALL failures before raising.
+Print each check as it runs (live feedback with colorama: green/yellow/red).
+
+── Group 1: Raw file existence ──
+Check os.path.exists() for revenue, backlog, and GL files.
+ERROR if missing, with instructions to download and promote.
+
+── Group 2: Column name checks ──
+Expected columns (exact, case-sensitive):
+  revenue.xlsx:          date, customer_code, item_code, site_code,
+                         revenue_amount, quantity, currency, order_number
+  order_backlog.xlsx:    snapshot_date, customer_code, item_code, site_code,
+                         order_value, quantity, expected_ship_date, order_number
+  gl_transactions.xlsx:  date, account_code, description, debit, credit,
+                         reference, period, journal_type
+
+── Group 3: Row count minimums ──
+From config['thresholds']: min_revenue_rows, min_backlog_rows, min_gl_rows.
+
+── Group 4: Null checks ──
+revenue:        date, customer_code, item_code, site_code, revenue_amount
+order_backlog:  snapshot_date, customer_code, item_code, order_value
+gl:             date, account_code, debit, credit
+
+── Group 5: Value range checks ──
+revenue_amount >= 0, order_value >= 0, debit >= 0, credit >= 0.
+WARN if any GL row has both debit > 0 AND credit > 0.
+
+── Group 6: Date format checks ──
+Parse date columns. WARN on unparseable values or dates outside target month (>5% of rows).
+
+── Group 7: Mapping snapshot existence ──
+ERROR if snapshot_dir missing or any of the 4 mapping files absent.
+
+── Group 8: Mapping column checks ──
+customer_mapping: customer_code, customer_name, region, segment
+account_mapping:  account_code, account_name, category
+item_mapping:     item_code, item_name, product_family
+site_mapping:     site_code, site_name, region, country
+
+── Group 9: Duplicate code check ──
+ERROR if any duplicate values in code columns of any mapping table.
+
+── Group 10: Referential integrity ──
+Check every code in revenue/backlog/GL exists in corresponding mapping.
+WARN (not ERROR) with up to 5 example orphaned values and total count.
+Include fix instructions: "Add these codes to mappings/current/customer_mapping.xlsx"
+
+════════════════════════════════════════
+TERMINAL OUTPUT FORMAT
+════════════════════════════════════════
+  Checking revenue.xlsx...              200 rows   PASS
+  Checking referential integrity...                WARN  3 unknown customer_codes
+  ...
+  Validation complete: 20 checks, 0 errors, 1 warning
+
+Raise ValidationFailedError if any ERRORs exist.
+
+__main__ block: python src/validate.py --month 2025-01  (exit 0 or 1)
+Prompt 04 — DuckDB transformation
+Create src/transform.py.
+
+Use ONLY an in-memory DuckDB connection. Never write a .db file.
+Import load_settings() from src/config_loader.py.
+
+════════════════════════════════════════
+DATACLASS
+════════════════════════════════════════
+
+@dataclass
+class TransformResult:
+    con: object                    # live duckdb connection, kept open for export
+    table_names: list[str]
+    view_names: list[str]
+    row_counts: dict
+    warnings: list[str]
+    control_totals: dict
+
+════════════════════════════════════════
+MAIN FUNCTION: run_transform(month, config) -> TransformResult
+════════════════════════════════════════
+
+con = duckdb.connect()
+con.execute("INSTALL spatial; LOAD spatial;")
+
+── STAGE 1: Load raw files and mapping snapshots as views ──
+
+Always specify sheet_name explicitly:
+  CREATE VIEW raw_revenue AS
+    SELECT * FROM read_xlsx('{raw_revenue_path}', header=True, sheet='Sheet1')
+  (repeat for raw_backlog, raw_gl)
+
+  CREATE VIEW map_customer AS
+    SELECT * FROM read_xlsx('{snap_dir}/customer_mapping.xlsx', header=True, sheet='Sheet1')
+  (repeat for map_account, map_item, map_site)
+
+── STAGE 2: Staged tables (cast + clean) ──
+
+  CREATE TABLE staged_revenue AS
+  SELECT
+    TRY_CAST(date AS DATE)             AS date,
+    TRIM(customer_code)                AS customer_code,
+    TRIM(item_code)                    AS item_code,
+    TRIM(site_code)                    AS site_code,
+    TRY_CAST(revenue_amount AS DOUBLE) AS revenue_amount,
+    TRY_CAST(quantity AS INTEGER)      AS quantity,
+    TRIM(currency)                     AS currency,
+    TRIM(order_number)                 AS order_number,
+    CURRENT_TIMESTAMP                  AS load_timestamp
+  FROM raw_revenue
+  WHERE date IS NOT NULL AND revenue_amount IS NOT NULL
+
+(Create staged_backlog and staged_gl with equivalent logic and appropriate columns.)
+
+── STAGE 3: Curated tables (join mappings + calculated columns) ──
+
+  CREATE TABLE curated_revenue AS
+  SELECT
+    r.date, r.order_number,
+    r.customer_code, c.customer_name, c.region AS customer_region,
+    c.segment AS customer_segment,
+    r.item_code, i.item_name, i.product_family, i.product_line,
+    r.site_code, s.site_name, s.region AS site_region,
+    s.country, s.reporting_currency,
+    r.revenue_amount, r.quantity, r.currency AS transaction_currency,
+    CASE WHEN r.currency != s.reporting_currency
+         THEN r.revenue_amount * 1.35 ELSE r.revenue_amount
+    END AS revenue_reporting_currency,
+    DATE_TRUNC('month', r.date)  AS report_month,
+    EXTRACT(QUARTER FROM r.date) AS fiscal_quarter,
+    EXTRACT(YEAR FROM r.date)    AS fiscal_year,
+    CASE WHEN c.customer_name IS NULL THEN 'UNMAPPED' ELSE 'OK' END AS mapping_status
+  FROM staged_revenue r
+  LEFT JOIN map_customer c USING (customer_code)
+  LEFT JOIN map_item     i USING (item_code)
+  LEFT JOIN map_site     s USING (site_code)
+
+  CREATE TABLE curated_backlog AS
+  (join staged_backlog to map_customer, map_item, map_site;
+   add backlog_age_days = DATEDIFF('day', snapshot_date, expected_ship_date))
+
+  CREATE TABLE curated_gl AS
+  (join staged_gl to map_account;
+   add net_amount = credit - debit,
+   is_revenue = category == 'Revenue',
+   report_month = DATE_TRUNC('month', date))
+
+Collect UNMAPPED warnings from all three curated tables and add to result.warnings.
+
+── STAGE 4: Monthly summary views ──
+
+  CREATE VIEW revenue_by_customer AS
+  SELECT customer_name, customer_segment, customer_region,
+         SUM(revenue_amount) AS total_revenue,
+         SUM(revenue_reporting_currency) AS total_revenue_reporting,
+         SUM(quantity) AS total_quantity,
+         COUNT(DISTINCT order_number) AS order_count,
+         SUM(revenue_amount)/NULLIF(COUNT(DISTINCT order_number),0) AS avg_order_value
+  FROM curated_revenue
+  GROUP BY customer_name, customer_segment, customer_region
+  ORDER BY total_revenue DESC
+
+  CREATE VIEW revenue_by_product AS (group by product_family, product_line)
+  CREATE VIEW revenue_by_region AS  (include pct_of_total using window SUM)
+  CREATE VIEW gl_summary AS         (group by category, subcategory)
+
+── STAGE 5: Cumulative datasets ──
+
+Call build_cumulative_tables(con, month, config, result) after Stage 4.
+
+def build_cumulative_tables(con, month, config, result):
+  from pathlib import Path
+  cumulative_cfg = config.get('cumulative', {})
+  year, month_num = int(month[:4]), int(month[5:7])
+  finalized_root = Path(config['paths']['finalized_root'])
+
+  for table_name, cfg in cumulative_cfg.items():
+    if not cfg.get('enabled'): continue
+    curated_table = f"curated_{table_name}"
+
+    # Verify curated table exists in DuckDB
+    exists = con.execute(f"SELECT COUNT(*) FROM information_schema.tables "
+                         f"WHERE table_name='{curated_table}'").fetchone()[0]
+    if not exists:
+      result.warnings.append(f"Cumulative skipped for '{table_name}': table not found.")
+      continue
+
+    # Find finalized months from ytd_start up to (but not including) current month
+    ytd_start = cfg.get('ytd_start', f"{year:04d}-01")
+    sy, sm = int(ytd_start[:4]), int(ytd_start[5:7])
+    finalized_paths, missing_months = [], []
+    y, m = sy, sm
+    while (y, m) < (year, month_num):
+      path = finalized_root / f"{y:04d}" / f"{m:02d}" / f"{table_name}.parquet"
+      (finalized_paths if path.exists() else missing_months).append(
+        str(path) if path.exists() else f"{y:04d}-{m:02d}"
+      )
+      m += 1
+      if m > 12: m, y = 1, y+1
+
+    if missing_months:
+      result.warnings.append(
+        f"Cumulative '{table_name}': finalized data MISSING for: "
+        + ", ".join(missing_months)
+        + ". Use menu option 3 (Finalize month) to include them."
+      )
+
+    union_parts = [f"SELECT * FROM read_parquet('{p}')" for p in finalized_paths]
+    union_parts.append(f"SELECT * FROM {curated_table}")
+    cumulative_table = f"cumulative_{table_name}"
+    con.execute(f"DROP TABLE IF EXISTS {cumulative_table}")
+    con.execute(f"CREATE TABLE {cumulative_table} AS " + " UNION ALL ".join(union_parts))
+
+    row_count = con.execute(f"SELECT COUNT(*) FROM {cumulative_table}").fetchone()[0]
+    result.table_names.append(cumulative_table)
+    result.row_counts[cumulative_table] = row_count
+
+    if table_name == 'revenue':
+      # Create YTD summary views
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_revenue_by_customer AS
+        SELECT customer_name, customer_segment, customer_region,
+               SUM(revenue_amount) AS total_revenue_ytd,
+               SUM(revenue_reporting_currency) AS total_revenue_reporting_ytd,
+               COUNT(DISTINCT order_number) AS order_count_ytd,
+               COUNT(DISTINCT report_month) AS months_active
+        FROM {cumulative_table}
+        GROUP BY customer_name, customer_segment, customer_region
+        ORDER BY total_revenue_ytd DESC""")
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_revenue_by_product AS
+        SELECT product_family, product_line,
+               SUM(revenue_amount) AS total_revenue_ytd,
+               SUM(quantity) AS total_quantity_ytd,
+               COUNT(DISTINCT report_month) AS months_with_sales
+        FROM {cumulative_table}
+        GROUP BY product_family, product_line ORDER BY total_revenue_ytd DESC""")
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_revenue_by_month AS
+        SELECT report_month, SUM(revenue_amount) AS monthly_revenue,
+               SUM(SUM(revenue_amount)) OVER (ORDER BY report_month) AS cumulative_revenue,
+               COUNT(DISTINCT order_number) AS orders
+        FROM {cumulative_table} GROUP BY report_month ORDER BY report_month""")
+      result.control_totals['ytd_revenue'] = con.execute(
+        f"SELECT SUM(revenue_amount) FROM {cumulative_table}").fetchone()[0] or 0
+      result.control_totals['ytd_revenue_reporting'] = con.execute(
+        f"SELECT SUM(revenue_reporting_currency) FROM {cumulative_table}").fetchone()[0] or 0
+
+    elif table_name == 'gl_transactions':
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_gl_by_category AS
+        SELECT category, subcategory, report_month,
+               SUM(debit) AS total_debit, SUM(credit) AS total_credit,
+               SUM(net_amount) AS net_amount,
+               SUM(SUM(net_amount)) OVER (
+                 PARTITION BY category, subcategory ORDER BY report_month
+               ) AS cumulative_net
+        FROM {cumulative_table}
+        GROUP BY category, subcategory, report_month
+        ORDER BY category, subcategory, report_month""")
+
+════════════════════════════════════════
+CONTROL TOTALS
+════════════════════════════════════════
+After all stages, populate result.control_totals:
+  month_revenue           = SUM(revenue_amount) FROM curated_revenue
+  month_revenue_reporting = SUM(revenue_reporting_currency) FROM curated_revenue
+  month_backlog_value     = SUM(order_value) FROM curated_backlog
+  month_gl_debits         = SUM(debit) FROM curated_gl
+  month_gl_credits        = SUM(credit) FROM curated_gl
+
+Print stage-by-stage summary. Return result (con kept open).
+Prompt 05 — Export module
+Create src/export.py.
+
+Import sha256_file from src/utils. Import load_settings from src/config_loader.
+
+════════════════════════════════════════
+EXCEPTIONS AND DATACLASS
+════════════════════════════════════════
+
+class ExportVersionConflictError(Exception): pass
+class ExportIntegrityError(Exception): pass
+
+@dataclass
+class ExportResult:
+    curated_dir: str
+    readable_dir: str
+    output_files: dict      # table_name -> {parquet, csv, row_count, sha256, type}
+    summary_files: dict     # view_name -> csv_path
+    total_rows_exported: int = 0
+
+════════════════════════════════════════
+MAIN FUNCTION: run_export(transform_result, month, config) -> ExportResult
+════════════════════════════════════════
+
+── Version conflict check ──
+curated_dir  = config['paths']['curated_version_dir']
+readable_dir = config['paths']['readable_version_dir']
+
+If curated_dir exists AND contains .parquet files:
+  raise ExportVersionConflictError(
+    f"Version v{N} already exists for {month}.\n"
+    f"Set Run Version to 'auto' in settings.xlsx or increment it manually."
+  )
+
+os.makedirs(curated_dir, exist_ok=True)
+os.makedirs(readable_dir, exist_ok=True)
+con = transform_result.con
+
+── Export curated tables (revenue, backlog, gl) ──
+For each of curated_revenue, curated_backlog, curated_gl:
+  parquet_path = curated_dir/{base_name}.parquet
+  csv_path     = readable_dir/{base_name}.csv
+  con.execute(f"COPY {table} TO '{parquet_path}' (FORMAT PARQUET)")
+  con.execute(f"COPY {table} TO '{csv_path}' (HEADER, DELIMITER ',')")
+
+  # Integrity check
+  written = con.execute(f"SELECT COUNT(*) FROM read_parquet('{parquet_path}')").fetchone()[0]
+  expected = transform_result.row_counts.get(table, 0)
+  if written != expected: raise ExportIntegrityError(f"Row count mismatch for {table}")
+
+  sha = sha256_file(parquet_path)
+  export_result.output_files[table] = {parquet, csv, row_count=written, sha256=sha, type='curated'}
+
+── Export cumulative tables ──
+tables starting with 'cumulative_' — same Parquet + CSV + integrity check pattern.
+Set type='cumulative' in output_files dict.
+
+── Export monthly summary views to CSV ──
+views: revenue_by_customer, revenue_by_product, revenue_by_region, gl_summary
+dir: readable_dir/summaries/
+Check each view exists in DuckDB before exporting.
+
+── Export YTD summary views to CSV ──
+views: ytd_revenue_by_customer, ytd_revenue_by_product,
+       ytd_revenue_by_month, ytd_gl_by_category
+dir: readable_dir/ytd_summaries/
+Check each view exists before exporting.
+
+── Print export summary ──
+Show each file exported with row count and path.
+
+Return export_result.
+Prompt 06 — Excel template + report generator
+Create src/create_template.py and src/report.py.
+
+════════════════════════════════════════
+PART A — src/create_template.py
+════════════════════════════════════════
+Creates templates/v{template_version}/financial_report_template.xlsx.
+Run once with: python src/create_template.py
+
+Import load_settings() from src/config_loader.py.
+
+Style constants:
+  HEADER_FILL  = PatternFill("solid", fgColor="1F4E79")
+  HEADER_FONT  = Font(bold=True, color="FFFFFF", size=11)
+  TITLE_FONT   = Font(bold=True, color="1F4E79", size=18)
+  ALT_FILL     = PatternFill("solid", fgColor="F0F7FF")
+  CURRENCY_FMT = '#,##0.00'
+  DATE_FMT     = 'YYYY-MM-DD'
+
+── Sheet: "Cover" (no gridlines, zoom 110%) ──
+  B2: config['title']       — TITLE_FONT
+  B3: "[REPORT_MONTH]"      — 14pt, #1F4E79
+  B4: config['company']     — 12pt, gray
+  B5: "Generated: [GENERATED_AT]"
+  B6: "Run version: [RUN_VERSION]"
+  B7: "Pipeline: Financial Reporting Automation v1.0"
+  Fill B2:G8 with #EBF3FB. Row heights: row 2=36, rows 3-7=24.
+
+── Sheet: "Revenue Summary" ──
+Headers: Month | Customer Region | Customer Segment | Product Family | Product Line |
+         Revenue (USD) | Revenue (Reporting CCY) | Quantity | Orders | Avg Order Value
+Column widths: 12,18,18,18,18,16,20,12,10,16
+Freeze row 1. Table style "TableStyleMedium9".
+
+── Sheet: "Revenue by Customer" ──
+Headers: Customer Name | Segment | Region | Revenue (USD) | % of Total | Orders | Avg Value
+Widths: 25,15,18,16,12,10,14. Freeze row 1.
+
+── Sheet: "Revenue by Product" ──
+Headers: Product Family | Product Line | Revenue (USD) | Quantity | Avg Unit Revenue
+Widths: 18,20,16,12,16. Freeze row 1.
+
+── Sheet: "Order Backlog" ──
+Headers: Customer | Item | Site | Order Value | Quantity | Expected Ship | Age (Days)
+Widths: 22,20,16,14,10,14,12. Freeze row 1.
+
+── Sheet: "GL Summary" ──
+Headers: Category | Subcategory | Reporting Line | Total Debit | Total Credit | Net Amount
+Widths: 18,22,22,14,14,14. Freeze row 1.
+
+── Sheet: "YTD Revenue" ──
+Headers: Month | Monthly Revenue | Cumulative Revenue | Orders
+Widths: 12,18,20,10. Freeze row 1.
+
+── Sheet: "YTD by Customer" ──
+Headers: Customer Name | Segment | Region | YTD Revenue | YTD Orders | Months Active
+Widths: 25,15,18,16,12,14. Freeze row 1.
+
+── Sheet: "Data Quality Log" ──
+Headers: Check | Status | Detail | Timestamp. Widths: 30,10,50,20. Freeze row 1.
+
+Set "Cover" as active sheet. Save. Print confirmation.
+Add __main__ block. Run immediately after generating.
+
+════════════════════════════════════════
+PART B — src/report.py
+════════════════════════════════════════
+
+def run_report(month, config, export_result) -> str:
+
+STEP 1: Resolve paths
+  template = f"templates/v{config['template_version']}/financial_report_template.xlsx"
+  report_filename = f"financial_report_{YYYY}_{MM}_v{N}.xlsx"
+  report_path = config['paths']['output_version_dir'] / report_filename
+  Raise FileNotFoundError with instructions if template missing.
+
+STEP 2: Copy template to report_path (never modify the template).
+
+STEP 3: Open copy with openpyxl (keep_vba=False).
+
+STEP 4: Fill Cover sheet
+  Find cells with placeholder strings and replace:
+    "[REPORT_MONTH]" → nicely formatted month (e.g. "January 2025")
+    "[GENERATED_AT]" → datetime.now().strftime("%Y-%m-%d %H:%M")
+    "[RUN_VERSION]"  → f"v{N}"
+
+STEP 5: Fill data sheets from CSV files
+  Helper: write_sheet_from_csv(ws, csv_path, currency_cols=[], pct_cols=[], date_cols=[])
+    Read CSV with pandas. Write rows starting at row 2.
+    Apply number formats, alternating row fills (white / #F0F7FF).
+    If CSV path not found, write "Data not available for this run." in A2.
+
+  Map sheets to CSV sources from export_result:
+    "Revenue Summary"     ← summary_files['revenue_by_customer']
+    "Revenue by Customer" ← summary_files['revenue_by_customer']
+    "Revenue by Product"  ← summary_files['revenue_by_product']
+    "Order Backlog"       ← output_files['curated_backlog']['csv']
+    "GL Summary"          ← summary_files['gl_summary']
+    "YTD Revenue"         ← summary_files['ytd_revenue_by_month']
+    "YTD by Customer"     ← summary_files['ytd_revenue_by_customer']
+
+STEP 6: Add TOTAL rows on Revenue Summary and GL Summary
+  After last data row: "TOTAL" in col A (bold), SUM formulas for numeric columns.
+
+STEP 7: Fill Data Quality Log with transform_result warnings if available.
+
+STEP 8: Set Cover as active sheet. Save. Return report_path.
+
+__main__ block: python src/report.py --month 2025-01
+Prompt 07 — Promote, finalize, manifest, and menu runner
+Create src/promote.py, src/finalize.py, src/manifest.py, and src/run.py.
+
+════════════════════════════════════════
+PART A — src/promote.py
+════════════════════════════════════════
+
+class PromoteError(Exception): pass
+
+@dataclass
+class PromoteResult:
+    status: str          # 'promoted' | 'no_change' | 'cancelled'
+    promote_number: int
+    files: dict
+    dst_dir: str
+    promote_log_path: str
+
+def run_promote(month, config, force=False) -> PromoteResult:
+
+STEP 1: Paths
+  src_dir = config['paths']['raw_temp_month_dir']
+  dst_dir = config['paths']['raw_month_dir']
+  filenames = [revenue_filename, backlog_filename, gl_filename]
+
+STEP 2: Validate source
+  If src_dir missing or no expected files found: raise PromoteError with
+  plain-English instructions showing exact path where files should be placed.
+  Check each filename exists. Collect ALL missing. Raise if any.
+
+STEP 3: Source file stats
+  For each file: sha256, size_bytes, row_count (openpyxl), mtime.
+
+STEP 4: Load existing promote_log.json
+  If exists: get promote_number = max existing + 1, load history.
+  Else: promote_number = 1, history = [].
+
+STEP 5: Diff with existing raw/
+  If dst_dir has files, compute sha256 for each and determine:
+    status = 'CHANGED' | 'UNCHANGED' | 'NEW' per file.
+  Print diff table with old/new row counts.
+  If all UNCHANGED and not force:
+    Print "All files identical. Nothing to promote." Return no_change result.
+
+STEP 6: Confirm (unless force=True)
+  Ask: "Promote to data/raw/YYYY/MM/? This will overwrite existing files. (yes/no): "
+  If not "yes": return cancelled result.
+
+STEP 7: Copy files
+  os.makedirs(dst_dir, exist_ok=True)
+  shutil.copy2 each file. Verify sha256(dst) == sha256(src).
+
+STEP 8: Write promote_log.json with full history array accumulating all promotes.
+
+STEP 9: Print summary showing each file, row count, and status.
+
+════════════════════════════════════════
+PART B — src/finalize.py
+════════════════════════════════════════
+
+class FinalizeError(Exception): pass
+
+@dataclass
+class FinalizeResult:
+    status: str          # 'finalized' | 'cancelled'
+    month: str
+    source_version: int
+    fin_dir: str
+    files: dict
+    meta_path: str
+
+def run_finalize(month, config, force=False) -> FinalizeResult:
+
+STEP 1: Find latest curated version
+  Scan curated_root/YYYY/MM/ for vN directories with report_meta.json. Take highest N.
+  If none found: raise FinalizeError with instructions to run pipeline first.
+
+STEP 2: Check if already finalized
+  If finalized_meta.json exists:
+    Show warning with previous finalization details.
+    If not force: ask confirmation. Return cancelled if not confirmed.
+    Load finalization_history from existing meta.
+  Else: finalization_history = []
+
+STEP 3: Identify files to copy
+  Copy only monthly curated parquets: revenue, order_backlog, gl_transactions.
+  NEVER copy cumulative_*.parquet — finalized = monthly slices only.
+
+STEP 4: Copy and verify
+  os.makedirs(fin_dir, exist_ok=True). shutil.copy2 each parquet.
+  Verify sha256(dst) == sha256(src). Get row counts via duckdb SELECT COUNT(*).
+
+STEP 5: Write finalized_meta.json
+  {
+    "month": month, "finalized_at": ISO8601, "finalized_from": source_dir,
+    "curated_run_version": N,
+    "files": { filename: {sha256, rows, size_bytes} },
+    "control_totals": {total_revenue, total_gl_debits, total_gl_credits},
+    "finalization_history": finalization_history
+  }
+
+STEP 6: chmod recursively 0o555 (Unix only, warn on Windows/failure).
+
+STEP 7: Print summary. Return FinalizeResult.
+
+════════════════════════════════════════
+PART C — src/manifest.py
+════════════════════════════════════════
+
+def write_manifest(month, config, snapshot_meta, validation_report,
+                   transform_result, export_result, report_path,
+                   duration_seconds) -> str:
+
+Build and write output/YYYY/MM/vN/report_meta.json:
+{
+  "pipeline_name", "company", "month", "run_version", "run_timestamp",
+  "duration_seconds", "git_commit" (from git rev-parse HEAD or 'not a git repo'),
+  "settings_file": "config/settings.xlsx",
+  "inputs": {
+    "raw_files": {each file: {path, sha256, size_bytes}},
+    "mapping_snapshots": snapshot_meta['files'],
+    "promote_log": contents of raw_month_dir/promote_log.json or {}
+  },
+  "validation": {passed, errors count, warnings count, checks_run},
+  "transform": {tables: row_counts dict, warnings list},
+  "outputs": {curated_dir, readable_dir, files dict, report: {path, sha256}},
+  "control_totals": {
+    month_revenue, month_revenue_reporting, month_backlog_value,
+    month_gl_debits, month_gl_credits, ytd_revenue, ytd_revenue_reporting
+  },
+  "prior_run_comparison": {
+    prior_version, revenue_delta_pct,
+    status: 'first_run' | 'ok' | 'warning'
+  },
+  "ytd_summary": {
+    ytd_start_month, current_month,
+    finalized_months_available (from list_finalized_months),
+    finalized_months_included (those < current month),
+    missing_finalized_months
+  }
+}
+
+If revenue delta > config['thresholds']['revenue_delta_warning_pct']:
+  Print a prominent amber warning with the delta percentage.
+
+Return manifest_path.
+
+════════════════════════════════════════
+PART D — src/run.py
+════════════════════════════════════════
+
+Use click. Call colorama.init() at startup.
+
+── Core pipeline runner ──
+def _run_pipeline_steps(month, config, logger, skip_snapshot=False):
+  Runs all 6 steps in order, printing [N/6] progress for each.
+  Steps: snapshot, validate, transform, export, report, manifest.
+  After completion, prints any YTD warnings in a highlighted box.
+  Returns (report_path, manifest_path, duration_seconds).
+
+── Menu (called by launchers) ──
+@click.command()
+def menu():
+  while True:
+    config = load_settings()   # reload each iteration
+    _print_banner(config)      # shows raw_temp status, raw status, last run, finalized months
+    _print_menu()              # 9 options
+    choice = input("Enter choice (1-9): ").strip()
+    if choice == '1': _menu_promote(config)
+    elif choice == '2': _menu_run(config)
+    elif choice == '3': _menu_finalize(config)
+    elif choice == '4': _menu_validate(config)
+    elif choice == '5': _menu_snapshot(config)
+    elif choice == '6': _menu_history(config)
+    elif choice == '7': _menu_open_output(config)
+    elif choice == '8': _menu_change_month(config)
+    elif choice == '9': break
+
+Banner shows:
+  Company, month, settings file path.
+  Raw temp: file count + last modified OR "No files found"
+  Raw data: promote number + timestamp OR "Not promoted yet"
+  Last run: version + revenue + YTD revenue from manifest OR "No runs yet"
+  Finalized: Jan ✓  Feb ✓  Mar ✗  Apr —  (✓=finalized, ✗=missing, —=current)
+
+Menu options:
+  1. Promote raw data      (raw_temp → raw; if done, ask "run now?")
+  2. Run full pipeline     (checks promote_log exists first; warns if not promoted)
+  3. Finalize this month   (shows what will be finalized, asks confirm)
+  4. Validate inputs only
+  5. Snapshot mappings only
+  6. View run history      (table of all versions with revenue, YTD, promote#)
+  7. Open output folder    (subprocess Finder/Explorer)
+  8. Change month          (opens settings.xlsx, waits for Enter, reloads)
+  9. Exit
+
+All exceptions caught and printed as plain-English error + fix instructions.
+Never show a raw Python traceback to the user.
+
+── CLI commands (power users) ──
+
+  run      --month YYYY-MM [--version N] [--skip-snapshot] [--force]
+  validate --month YYYY-MM
+  snapshot --month YYYY-MM
+  promote  --month YYYY-MM [--force]
+  finalize --month YYYY-MM [--force]
+  rerun    --month YYYY-MM  (auto-increments version)
+  status   --month YYYY-MM  (prints run history table)
+  menu     (default when no command given)
+
+Register all as a click Group. Default to menu when sys.argv has no subcommand.
