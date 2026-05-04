@@ -22,15 +22,24 @@ class QADDownloader(BaseDownloader):
         text = str(value).strip()
         return text if text else default
 
-    def _env_option(self, name: str, default: str | None = None) -> str | None:
+    def _env_option(
+        self,
+        name: str,
+        default: str | None = None,
+        required_when_configured: bool = False,
+    ) -> str | None:
         env_name = self._option(name)
         if not env_name:
             return default
         value = os.environ.get(env_name)
-        if value is None:
+        if value is None or not value.strip():
+            if required_when_configured:
+                raise ValueError(
+                    f"QAD option '{name}' points to environment variable '{env_name}', "
+                    f"but it is not set or empty."
+                )
             return default
-        text = value.strip()
-        return text if text else default
+        return value.strip()
 
     def _bool_from_env(self, env_name: str | None, default: bool = False) -> bool:
         if not env_name:
@@ -61,7 +70,7 @@ class QADDownloader(BaseDownloader):
         if explicit:
             return Path(explicit)
 
-        env_value = self._env_option("profile_dir_env")
+        env_value = self._env_option("profile_dir_env", required_when_configured=True)
         if env_value:
             return Path(env_value)
 
@@ -72,7 +81,7 @@ class QADDownloader(BaseDownloader):
         if explicit:
             return Path(explicit)
 
-        env_value = self._env_option("download_dir_env")
+        env_value = self._env_option("download_dir_env", required_when_configured=True)
         if env_value:
             return Path(env_value)
 
@@ -108,9 +117,11 @@ class QADDownloader(BaseDownloader):
         timeout_ms: int,
         post_login_url_contains: str | None,
         export_url: str | None,
+        initial_url: str,
     ) -> None:
         start = time.time()
         deadline = start + (timeout_ms / 1000.0)
+        allow_fallback_after = start + 5.0
 
         while time.time() < deadline:
             current_url = page.url or ""
@@ -118,9 +129,15 @@ class QADDownloader(BaseDownloader):
                 return
             if export_url and export_url in current_url:
                 return
+            if current_url and current_url != initial_url:
+                return
 
             try:
                 page.wait_for_load_state("networkidle", timeout=1000)
+                if not post_login_url_contains and not export_url and time.time() >= allow_fallback_after:
+                    # Fallback for unknown QAD flows: if no explicit URL hints are configured,
+                    # allow headed sessions to continue after user interaction settles.
+                    return
             except Exception:
                 page.wait_for_timeout(500)
 
@@ -209,6 +226,7 @@ class QADDownloader(BaseDownloader):
 
                 LOGGER.info("Opening QAD page.")
                 page.goto(login_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                initial_url = page.url or login_url
 
                 if username_selector or password_selector:
                     if not (username_selector and password_selector):
@@ -231,6 +249,7 @@ class QADDownloader(BaseDownloader):
                             timeout_ms=timeout_ms,
                             post_login_url_contains=post_login_url_contains,
                             export_url=export_url,
+                            initial_url=initial_url,
                         )
                     else:
                         username = self._get_username()
@@ -251,6 +270,7 @@ class QADDownloader(BaseDownloader):
                             timeout_ms=timeout_ms,
                             post_login_url_contains=post_login_url_contains,
                             export_url=export_url,
+                            initial_url=initial_url,
                         )
                 else:
                     if headless:
@@ -263,6 +283,7 @@ class QADDownloader(BaseDownloader):
                         timeout_ms=timeout_ms,
                         post_login_url_contains=post_login_url_contains,
                         export_url=export_url,
+                        initial_url=initial_url,
                     )
 
                 if export_url:

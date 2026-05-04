@@ -553,6 +553,9 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
 
     Returns DownloadSummary with results for each file.
     """
+    if config.get("month") != month:
+        patch_download_month_paths(config, month)
+
     dest_dir = config["paths"]["raw_temp_month_dir"]
     ensure_dir(dest_dir)
 
@@ -738,7 +741,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     config = load_settings()
-    config["month"] = args.month
+    patch_download_month_paths(config, args.month)
 
     summary = run_download(args.month, config, files=args.file)
 
