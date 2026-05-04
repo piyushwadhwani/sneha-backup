@@ -1,0 +1,209 @@
+Prompt 04 — DuckDB transformation
+Create src/transform.py.
+
+Use ONLY an in-memory DuckDB connection. Never write a .db file.
+Import load_settings() from src/config_loader.py.
+
+════════════════════════════════════════
+DATACLASS
+════════════════════════════════════════
+
+@dataclass
+class TransformResult:
+    con: object                    # live duckdb connection, kept open for export
+    table_names: list[str]
+    view_names: list[str]
+    row_counts: dict
+    warnings: list[str]
+    control_totals: dict
+
+════════════════════════════════════════
+MAIN FUNCTION: run_transform(month, config) -> TransformResult
+════════════════════════════════════════
+
+con = duckdb.connect()
+con.execute("INSTALL spatial; LOAD spatial;")
+
+── STAGE 1: Load raw files and mapping snapshots as views ──
+
+Always specify sheet_name explicitly:
+  CREATE VIEW raw_revenue AS
+    SELECT * FROM read_xlsx('{raw_revenue_path}', header=True, sheet='Sheet1')
+  (repeat for raw_backlog, raw_gl)
+
+  CREATE VIEW map_customer AS
+    SELECT * FROM read_xlsx('{snap_dir}/customer_mapping.xlsx', header=True, sheet='Sheet1')
+  (repeat for map_account, map_item, map_site)
+
+── STAGE 2: Staged tables (cast + clean) ──
+
+  CREATE TABLE staged_revenue AS
+  SELECT
+    TRY_CAST(date AS DATE)             AS date,
+    TRIM(customer_code)                AS customer_code,
+    TRIM(item_code)                    AS item_code,
+    TRIM(site_code)                    AS site_code,
+    TRY_CAST(revenue_amount AS DOUBLE) AS revenue_amount,
+    TRY_CAST(quantity AS INTEGER)      AS quantity,
+    TRIM(currency)                     AS currency,
+    TRIM(order_number)                 AS order_number,
+    CURRENT_TIMESTAMP                  AS load_timestamp
+  FROM raw_revenue
+  WHERE date IS NOT NULL AND revenue_amount IS NOT NULL
+
+(Create staged_backlog and staged_gl with equivalent logic and appropriate columns.)
+
+── STAGE 3: Curated tables (join mappings + calculated columns) ──
+
+  CREATE TABLE curated_revenue AS
+  SELECT
+    r.date, r.order_number,
+    r.customer_code, c.customer_name, c.region AS customer_region,
+    c.segment AS customer_segment,
+    r.item_code, i.item_name, i.product_family, i.product_line,
+    r.site_code, s.site_name, s.region AS site_region,
+    s.country, s.reporting_currency,
+    r.revenue_amount, r.quantity, r.currency AS transaction_currency,
+    CASE WHEN r.currency != s.reporting_currency
+         THEN r.revenue_amount * 1.35 ELSE r.revenue_amount
+    END AS revenue_reporting_currency,
+    DATE_TRUNC('month', r.date)  AS report_month,
+    EXTRACT(QUARTER FROM r.date) AS fiscal_quarter,
+    EXTRACT(YEAR FROM r.date)    AS fiscal_year,
+    CASE WHEN c.customer_name IS NULL THEN 'UNMAPPED' ELSE 'OK' END AS mapping_status
+  FROM staged_revenue r
+  LEFT JOIN map_customer c USING (customer_code)
+  LEFT JOIN map_item     i USING (item_code)
+  LEFT JOIN map_site     s USING (site_code)
+
+  CREATE TABLE curated_backlog AS
+  (join staged_backlog to map_customer, map_item, map_site;
+   add backlog_age_days = DATEDIFF('day', snapshot_date, expected_ship_date))
+
+  CREATE TABLE curated_gl AS
+  (join staged_gl to map_account;
+   add net_amount = credit - debit,
+   is_revenue = category == 'Revenue',
+   report_month = DATE_TRUNC('month', date))
+
+Collect UNMAPPED warnings from all three curated tables and add to result.warnings.
+
+── STAGE 4: Monthly summary views ──
+
+  CREATE VIEW revenue_by_customer AS
+  SELECT customer_name, customer_segment, customer_region,
+         SUM(revenue_amount) AS total_revenue,
+         SUM(revenue_reporting_currency) AS total_revenue_reporting,
+         SUM(quantity) AS total_quantity,
+         COUNT(DISTINCT order_number) AS order_count,
+         SUM(revenue_amount)/NULLIF(COUNT(DISTINCT order_number),0) AS avg_order_value
+  FROM curated_revenue
+  GROUP BY customer_name, customer_segment, customer_region
+  ORDER BY total_revenue DESC
+
+  CREATE VIEW revenue_by_product AS (group by product_family, product_line)
+  CREATE VIEW revenue_by_region AS  (include pct_of_total using window SUM)
+  CREATE VIEW gl_summary AS         (group by category, subcategory)
+
+── STAGE 5: Cumulative datasets ──
+
+Call build_cumulative_tables(con, month, config, result) after Stage 4.
+
+def build_cumulative_tables(con, month, config, result):
+  from pathlib import Path
+  cumulative_cfg = config.get('cumulative', {})
+  year, month_num = int(month[:4]), int(month[5:7])
+  finalized_root = Path(config['paths']['finalized_root'])
+
+  for table_name, cfg in cumulative_cfg.items():
+    if not cfg.get('enabled'): continue
+    curated_table = f"curated_{table_name}"
+
+    # Verify curated table exists in DuckDB
+    exists = con.execute(f"SELECT COUNT(*) FROM information_schema.tables "
+                         f"WHERE table_name='{curated_table}'").fetchone()[0]
+    if not exists:
+      result.warnings.append(f"Cumulative skipped for '{table_name}': table not found.")
+      continue
+
+    # Find finalized months from ytd_start up to (but not including) current month
+    ytd_start = cfg.get('ytd_start', f"{year:04d}-01")
+    sy, sm = int(ytd_start[:4]), int(ytd_start[5:7])
+    finalized_paths, missing_months = [], []
+    y, m = sy, sm
+    while (y, m) < (year, month_num):
+      path = finalized_root / f"{y:04d}" / f"{m:02d}" / f"{table_name}.parquet"
+      (finalized_paths if path.exists() else missing_months).append(
+        str(path) if path.exists() else f"{y:04d}-{m:02d}"
+      )
+      m += 1
+      if m > 12: m, y = 1, y+1
+
+    if missing_months:
+      result.warnings.append(
+        f"Cumulative '{table_name}': finalized data MISSING for: "
+        + ", ".join(missing_months)
+        + ". Use menu option 3 (Finalize month) to include them."
+      )
+
+    union_parts = [f"SELECT * FROM read_parquet('{p}')" for p in finalized_paths]
+    union_parts.append(f"SELECT * FROM {curated_table}")
+    cumulative_table = f"cumulative_{table_name}"
+    con.execute(f"DROP TABLE IF EXISTS {cumulative_table}")
+    con.execute(f"CREATE TABLE {cumulative_table} AS " + " UNION ALL ".join(union_parts))
+
+    row_count = con.execute(f"SELECT COUNT(*) FROM {cumulative_table}").fetchone()[0]
+    result.table_names.append(cumulative_table)
+    result.row_counts[cumulative_table] = row_count
+
+    if table_name == 'revenue':
+      # Create YTD summary views
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_revenue_by_customer AS
+        SELECT customer_name, customer_segment, customer_region,
+               SUM(revenue_amount) AS total_revenue_ytd,
+               SUM(revenue_reporting_currency) AS total_revenue_reporting_ytd,
+               COUNT(DISTINCT order_number) AS order_count_ytd,
+               COUNT(DISTINCT report_month) AS months_active
+        FROM {cumulative_table}
+        GROUP BY customer_name, customer_segment, customer_region
+        ORDER BY total_revenue_ytd DESC""")
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_revenue_by_product AS
+        SELECT product_family, product_line,
+               SUM(revenue_amount) AS total_revenue_ytd,
+               SUM(quantity) AS total_quantity_ytd,
+               COUNT(DISTINCT report_month) AS months_with_sales
+        FROM {cumulative_table}
+        GROUP BY product_family, product_line ORDER BY total_revenue_ytd DESC""")
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_revenue_by_month AS
+        SELECT report_month, SUM(revenue_amount) AS monthly_revenue,
+               SUM(SUM(revenue_amount)) OVER (ORDER BY report_month) AS cumulative_revenue,
+               COUNT(DISTINCT order_number) AS orders
+        FROM {cumulative_table} GROUP BY report_month ORDER BY report_month""")
+      result.control_totals['ytd_revenue'] = con.execute(
+        f"SELECT SUM(revenue_amount) FROM {cumulative_table}").fetchone()[0] or 0
+      result.control_totals['ytd_revenue_reporting'] = con.execute(
+        f"SELECT SUM(revenue_reporting_currency) FROM {cumulative_table}").fetchone()[0] or 0
+
+    elif table_name == 'gl_transactions':
+      con.execute(f"""CREATE OR REPLACE VIEW ytd_gl_by_category AS
+        SELECT category, subcategory, report_month,
+               SUM(debit) AS total_debit, SUM(credit) AS total_credit,
+               SUM(net_amount) AS net_amount,
+               SUM(SUM(net_amount)) OVER (
+                 PARTITION BY category, subcategory ORDER BY report_month
+               ) AS cumulative_net
+        FROM {cumulative_table}
+        GROUP BY category, subcategory, report_month
+        ORDER BY category, subcategory, report_month""")
+
+════════════════════════════════════════
+CONTROL TOTALS
+════════════════════════════════════════
+After all stages, populate result.control_totals:
+  month_revenue           = SUM(revenue_amount) FROM curated_revenue
+  month_revenue_reporting = SUM(revenue_reporting_currency) FROM curated_revenue
+  month_backlog_value     = SUM(order_value) FROM curated_backlog
+  month_gl_debits         = SUM(debit) FROM curated_gl
+  month_gl_credits        = SUM(credit) FROM curated_gl
+
+Print stage-by-stage summary. Return result (con kept open).

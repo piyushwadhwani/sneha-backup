@@ -1,0 +1,71 @@
+Prompt 02 — Snapshot module
+Create src/snapshot.py and src/utils.py.
+
+════════════════════════════════════════
+src/utils.py
+════════════════════════════════════════
+
+def sha256_file(path: str) -> str:
+    Read file as raw bytes. Return hex SHA-256 digest.
+
+def setup_logger(log_path: str) -> logging.Logger:
+    Create log directory if needed. Return logger writing to both file
+    (with timestamps) and stdout (without timestamps). Level: INFO.
+
+def ensure_dir(path: str) -> None:
+    os.makedirs(path, exist_ok=True)
+
+def format_table(headers: list, rows: list[list]) -> str:
+    Build plain-text ASCII table with auto-sized column widths. Return as string.
+
+def list_finalized_months(config: dict) -> list[str]:
+    Scan config['paths']['finalized_root'] for YYYY/MM/ subdirectories
+    containing a valid finalized_meta.json. Return sorted list of "YYYY-MM" strings.
+
+════════════════════════════════════════
+src/snapshot.py
+════════════════════════════════════════
+
+class SnapshotExistsError(Exception): pass
+
+def run_snapshot(month: str, config: dict) -> dict:
+
+STEP 1: Resolve paths
+  src_dir  = config['paths']['mappings_current']   (mappings/current/)
+  snap_dir = config['paths']['snapshot_dir']        (mappings/snapshots/YYYY/MM/)
+
+STEP 2: Check for existing snapshot
+  If snap_dir exists and has .xlsx files:
+    Print warning with existing creation date.
+    Ask: "Overwrite existing snapshot? (yes/no): "
+    If not "yes": raise SnapshotExistsError.
+
+STEP 3: Validate source
+  Confirm customer_mapping.xlsx, account_mapping.xlsx, item_mapping.xlsx,
+  site_mapping.xlsx all exist in src_dir.
+  If any missing: raise FileNotFoundError listing exactly which are missing.
+
+STEP 4: Copy and hash
+  ensure_dir(snap_dir)
+  For each .xlsx file: shutil.copy2, compute sha256 of destination,
+  read row count using openpyxl (max_row - 1 to exclude header).
+
+STEP 5: Write snapshot_meta.json
+  {
+    "month": "YYYY-MM",
+    "snapshot_timestamp": "ISO8601",
+    "created_by": "pipeline_snapshot",
+    "files": {
+      "customer_mapping.xlsx": {"sha256": "...", "size_bytes": N, "rows": N},
+      ...4 files total...
+    }
+  }
+
+STEP 6: Set read-only (Unix only)
+  Recursively chmod snap_dir to 0o555. Warn on failure. Skip on Windows.
+
+STEP 7: Print summary showing each file, row count, and sha256 prefix.
+
+Return the snapshot_meta dict.
+
+__main__ block: python src/snapshot.py --month 2025-01

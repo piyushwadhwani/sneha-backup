@@ -1,0 +1,210 @@
+Prompt 07 — Promote, finalize, manifest, and menu runner
+Create src/promote.py, src/finalize.py, src/manifest.py, and src/run.py.
+
+════════════════════════════════════════
+PART A — src/promote.py
+════════════════════════════════════════
+
+class PromoteError(Exception): pass
+
+@dataclass
+class PromoteResult:
+    status: str          # 'promoted' | 'no_change' | 'cancelled'
+    promote_number: int
+    files: dict
+    dst_dir: str
+    promote_log_path: str
+
+def run_promote(month, config, force=False) -> PromoteResult:
+
+STEP 1: Paths
+  src_dir = config['paths']['raw_temp_month_dir']
+  dst_dir = config['paths']['raw_month_dir']
+  filenames = [revenue_filename, backlog_filename, gl_filename]
+
+STEP 2: Validate source
+  If src_dir missing or no expected files found: raise PromoteError with
+  plain-English instructions showing exact path where files should be placed.
+  Check each filename exists. Collect ALL missing. Raise if any.
+
+STEP 3: Source file stats
+  For each file: sha256, size_bytes, row_count (openpyxl), mtime.
+
+STEP 4: Load existing promote_log.json
+  If exists: get promote_number = max existing + 1, load history.
+  Else: promote_number = 1, history = [].
+
+STEP 5: Diff with existing raw/
+  If dst_dir has files, compute sha256 for each and determine:
+    status = 'CHANGED' | 'UNCHANGED' | 'NEW' per file.
+  Print diff table with old/new row counts.
+  If all UNCHANGED and not force:
+    Print "All files identical. Nothing to promote." Return no_change result.
+
+STEP 6: Confirm (unless force=True)
+  Ask: "Promote to data/raw/YYYY/MM/? This will overwrite existing files. (yes/no): "
+  If not "yes": return cancelled result.
+
+STEP 7: Copy files
+  os.makedirs(dst_dir, exist_ok=True)
+  shutil.copy2 each file. Verify sha256(dst) == sha256(src).
+
+STEP 8: Write promote_log.json with full history array accumulating all promotes.
+
+STEP 9: Print summary showing each file, row count, and status.
+
+════════════════════════════════════════
+PART B — src/finalize.py
+════════════════════════════════════════
+
+class FinalizeError(Exception): pass
+
+@dataclass
+class FinalizeResult:
+    status: str          # 'finalized' | 'cancelled'
+    month: str
+    source_version: int
+    fin_dir: str
+    files: dict
+    meta_path: str
+
+def run_finalize(month, config, force=False) -> FinalizeResult:
+
+STEP 1: Find latest curated version
+  Scan curated_root/YYYY/MM/ for vN directories with report_meta.json. Take highest N.
+  If none found: raise FinalizeError with instructions to run pipeline first.
+
+STEP 2: Check if already finalized
+  If finalized_meta.json exists:
+    Show warning with previous finalization details.
+    If not force: ask confirmation. Return cancelled if not confirmed.
+    Load finalization_history from existing meta.
+  Else: finalization_history = []
+
+STEP 3: Identify files to copy
+  Copy only monthly curated parquets: revenue, order_backlog, gl_transactions.
+  NEVER copy cumulative_*.parquet — finalized = monthly slices only.
+
+STEP 4: Copy and verify
+  os.makedirs(fin_dir, exist_ok=True). shutil.copy2 each parquet.
+  Verify sha256(dst) == sha256(src). Get row counts via duckdb SELECT COUNT(*).
+
+STEP 5: Write finalized_meta.json
+  {
+    "month": month, "finalized_at": ISO8601, "finalized_from": source_dir,
+    "curated_run_version": N,
+    "files": { filename: {sha256, rows, size_bytes} },
+    "control_totals": {total_revenue, total_gl_debits, total_gl_credits},
+    "finalization_history": finalization_history
+  }
+
+STEP 6: chmod recursively 0o555 (Unix only, warn on Windows/failure).
+
+STEP 7: Print summary. Return FinalizeResult.
+
+════════════════════════════════════════
+PART C — src/manifest.py
+════════════════════════════════════════
+
+def write_manifest(month, config, snapshot_meta, validation_report,
+                   transform_result, export_result, report_path,
+                   duration_seconds) -> str:
+
+Build and write output/YYYY/MM/vN/report_meta.json:
+{
+  "pipeline_name", "company", "month", "run_version", "run_timestamp",
+  "duration_seconds", "git_commit" (from git rev-parse HEAD or 'not a git repo'),
+  "settings_file": "config/settings.xlsx",
+  "inputs": {
+    "raw_files": {each file: {path, sha256, size_bytes}},
+    "mapping_snapshots": snapshot_meta['files'],
+    "promote_log": contents of raw_month_dir/promote_log.json or {}
+  },
+  "validation": {passed, errors count, warnings count, checks_run},
+  "transform": {tables: row_counts dict, warnings list},
+  "outputs": {curated_dir, readable_dir, files dict, report: {path, sha256}},
+  "control_totals": {
+    month_revenue, month_revenue_reporting, month_backlog_value,
+    month_gl_debits, month_gl_credits, ytd_revenue, ytd_revenue_reporting
+  },
+  "prior_run_comparison": {
+    prior_version, revenue_delta_pct,
+    status: 'first_run' | 'ok' | 'warning'
+  },
+  "ytd_summary": {
+    ytd_start_month, current_month,
+    finalized_months_available (from list_finalized_months),
+    finalized_months_included (those < current month),
+    missing_finalized_months
+  }
+}
+
+If revenue delta > config['thresholds']['revenue_delta_warning_pct']:
+  Print a prominent amber warning with the delta percentage.
+
+Return manifest_path.
+
+════════════════════════════════════════
+PART D — src/run.py
+════════════════════════════════════════
+
+Use click. Call colorama.init() at startup.
+
+── Core pipeline runner ──
+def _run_pipeline_steps(month, config, logger, skip_snapshot=False):
+  Runs all 6 steps in order, printing [N/6] progress for each.
+  Steps: snapshot, validate, transform, export, report, manifest.
+  After completion, prints any YTD warnings in a highlighted box.
+  Returns (report_path, manifest_path, duration_seconds).
+
+── Menu (called by launchers) ──
+@click.command()
+def menu():
+  while True:
+    config = load_settings()   # reload each iteration
+    _print_banner(config)      # shows raw_temp status, raw status, last run, finalized months
+    _print_menu()              # 9 options
+    choice = input("Enter choice (1-9): ").strip()
+    if choice == '1': _menu_promote(config)
+    elif choice == '2': _menu_run(config)
+    elif choice == '3': _menu_finalize(config)
+    elif choice == '4': _menu_validate(config)
+    elif choice == '5': _menu_snapshot(config)
+    elif choice == '6': _menu_history(config)
+    elif choice == '7': _menu_open_output(config)
+    elif choice == '8': _menu_change_month(config)
+    elif choice == '9': break
+
+Banner shows:
+  Company, month, settings file path.
+  Raw temp: file count + last modified OR "No files found"
+  Raw data: promote number + timestamp OR "Not promoted yet"
+  Last run: version + revenue + YTD revenue from manifest OR "No runs yet"
+  Finalized: Jan ✓  Feb ✓  Mar ✗  Apr —  (✓=finalized, ✗=missing, —=current)
+
+Menu options:
+  1. Promote raw data      (raw_temp → raw; if done, ask "run now?")
+  2. Run full pipeline     (checks promote_log exists first; warns if not promoted)
+  3. Finalize this month   (shows what will be finalized, asks confirm)
+  4. Validate inputs only
+  5. Snapshot mappings only
+  6. View run history      (table of all versions with revenue, YTD, promote#)
+  7. Open output folder    (subprocess Finder/Explorer)
+  8. Change month          (opens settings.xlsx, waits for Enter, reloads)
+  9. Exit
+
+All exceptions caught and printed as plain-English error + fix instructions.
+Never show a raw Python traceback to the user.
+
+── CLI commands (power users) ──
+
+  run      --month YYYY-MM [--version N] [--skip-snapshot] [--force]
+  validate --month YYYY-MM
+  snapshot --month YYYY-MM
+  promote  --month YYYY-MM [--force]
+  finalize --month YYYY-MM [--force]
+  rerun    --month YYYY-MM  (auto-increments version)
+  status   --month YYYY-MM  (prints run history table)
+  menu     (default when no command given)
+
+Register all as a click Group. Default to menu when sys.argv has no subcommand.

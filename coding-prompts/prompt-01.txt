@@ -1,0 +1,71 @@
+Prompt 01 — Dummy data generator
+Create src/generate_dummy_data.py.
+
+IMPORTANT:
+- Import load_settings() from src/config_loader.py. Do NOT hardcode any paths.
+- QAD files go to config['paths']['raw_temp_month_dir'] (data/raw_temp/YYYY/MM/).
+- Mapping files go to mappings/current/.
+- Create directories if they do not exist.
+- Seed random with 42 for reproducibility.
+
+Generate data for TWO months: 2024-12 and 2025-01.
+
+════════════════════════════════════════
+RAW QAD FILES (for each month into raw_temp/YYYY/MM/)
+════════════════════════════════════════
+
+revenue.xlsx — 200 rows:
+  date (random dates in month), customer_code (CUST001–CUST010),
+  item_code (ITEM001–ITEM008), site_code (SITE_CA/SITE_TX/SITE_ON/SITE_BC),
+  revenue_amount (float 500–50000, 2dp), quantity (int 1–100),
+  currency (USD 80% / CAD 20%), order_number (ORD-YYYYMM-NNNN)
+
+order_backlog.xlsx — 80 rows:
+  snapshot_date (last day of month), customer_code, item_code, site_code,
+  order_value (float 1000–100000, 2dp), quantity (int 1–200),
+  expected_ship_date (1–6 months ahead), order_number
+
+gl_transactions.xlsx — 300 rows:
+  date, account_code (GL-1000 to GL-1110, 12 codes in steps of 10),
+  description (realistic: "Revenue recognition", "COGS adjustment",
+  "Payroll accrual", "Accounts receivable", "Depreciation",
+  "Prepaid expense", "Intercompany transfer", "FX revaluation",
+  "Bad debt expense", "Deferred revenue release"),
+  debit (float or 0.0), credit (float or 0.0),
+  reference (JNL-YYYYMM-NNN), period (YYYYMM string),
+  journal_type (AR/AP/JE/CR)
+  RULE: each row must have debit > 0 OR credit > 0, never both.
+
+════════════════════════════════════════
+MAPPING FILES (once into mappings/current/)
+════════════════════════════════════════
+
+customer_mapping.xlsx — 10 rows:
+  customer_code (CUST001–CUST010), customer_name (fictional realistic names),
+  region (North America x7 / EMEA x2 / APAC x1),
+  segment (Enterprise x4 / Mid-Market x4 / SMB x2),
+  sales_rep (fictional full names), active (TRUE x9 / FALSE x1)
+
+account_mapping.xlsx — 12 rows:
+  account_code (GL-1000 to GL-1110), account_name,
+  category (Revenue x3 / COGS x3 / OpEx x4 / Balance Sheet x2),
+  subcategory, reporting_line, active (all TRUE)
+
+item_mapping.xlsx — 8 rows:
+  item_code (ITEM001–ITEM008), item_name (fictional product names),
+  product_family (Hardware x3 / Software x3 / Services x2),
+  product_line, unit_of_measure (EA/LIC/HR), standard_cost (float 50–5000)
+
+site_mapping.xlsx — 4 rows:
+  SITE_CA | Los Angeles Warehouse | West    | USA    | USD
+  SITE_TX | Dallas Distribution   | Central | USA    | USD
+  SITE_ON | Toronto Office        | Canada  | Canada | CAD
+  SITE_BC | Vancouver Hub         | Canada  | Canada | CAD
+
+════════════════════════════════════════
+OUTPUT
+════════════════════════════════════════
+Print a formatted summary table showing file, location, and row count for every
+file generated. End with: "Next step: open the launcher and choose option 1 (Promote)."
+
+Add __main__ block: python src/generate_dummy_data.py

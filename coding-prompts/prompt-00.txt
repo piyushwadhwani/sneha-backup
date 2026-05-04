@@ -1,0 +1,214 @@
+Prompt 00 — Bootstrap & environment setup
+You are setting up a brand-new Python project in this completely empty folder.
+Do not assume any files exist. Create everything from scratch.
+
+════════════════════════════════════════
+STEP 1 — FOLDER STRUCTURE
+════════════════════════════════════════
+Create these directories. Add a .gitkeep file inside each so they are not empty:
+
+  config/
+  mappings/current/
+  mappings/snapshots/
+  data/raw_temp/          ← QAD downloads land here first
+  data/raw/               ← promoted/committed raw, pipeline reads from here
+  data/curated/
+  data/curated_readable/
+  data/finalized/         ← locked monthly snapshots for cumulative datasets
+  output/
+  templates/v1/
+  logs/
+  src/
+
+════════════════════════════════════════
+STEP 2 — requirements.txt
+════════════════════════════════════════
+Create requirements.txt at the project root:
+
+  duckdb>=0.10.0
+  openpyxl>=3.1.0
+  pyyaml>=6.0
+  click>=8.1.0
+  pyarrow>=15.0.0
+  faker>=24.0.0
+  pandas>=2.0.0
+  colorama>=0.4.6
+
+════════════════════════════════════════
+STEP 3 — bootstrap.py
+════════════════════════════════════════
+Create bootstrap.py at the project root. Users run this once with: python bootstrap.py
+
+It must:
+1. Check Python version >= 3.10. If not, print a clear message and exit.
+2. Create a virtual environment at .venv/ if it does not already exist.
+3. Install all packages from requirements.txt into the venv using subprocess.
+4. Call create_settings_excel() (defined below) to create config/settings.xlsx
+   if it does not already exist.
+5. Print a success message with exact next steps.
+
+════════════════════════════════════════
+STEP 4 — config/settings.xlsx
+════════════════════════════════════════
+Create this file inside bootstrap.py as a function create_settings_excel().
+Use openpyxl. Apply bold font and light blue fill (#DEEAF1) to all header rows.
+Set sensible column widths throughout.
+
+── Sheet: "Run Settings" ──
+Two-column layout (Setting | Value). Data starts at row 3.
+Row 1: headers — "Setting", "Value"
+Row 3: Report Month          | 2025-01       [note cell C3: "Format: YYYY-MM"]
+Row 4: Report Title          | Monthly Financial Report
+Row 5: Company Name          | Acme Corp
+Row 6: Run Version           | auto          [note: 'auto' increments from last run]
+Row 7: Template Version      | 1
+
+── Sheet: "File Locations" ──
+Two-column layout (Setting | Value). Data starts at row 3.
+Row 3:  Raw Temp Folder         | data/raw_temp
+Row 4:  Raw Data Folder         | data/raw
+Row 5:  QAD Revenue Filename    | revenue.xlsx
+Row 6:  QAD Backlog Filename    | order_backlog.xlsx
+Row 7:  QAD GL Filename         | gl_transactions.xlsx
+Row 8:  Customer Mapping        | mappings/current/customer_mapping.xlsx
+Row 9:  Account Mapping         | mappings/current/account_mapping.xlsx
+Row 10: Item Mapping            | mappings/current/item_mapping.xlsx
+Row 11: Site Mapping            | mappings/current/site_mapping.xlsx
+Row 12: Output Folder           | output
+Row 13: Curated Data Folder     | data/curated
+Row 14: Finalized Data Folder   | data/finalized
+Row 15: YTD Start Month         | 2025-01
+Note cell A17: "Raw Temp = where QAD files are downloaded. Use menu option 1 to promote them to Raw Data before running the pipeline."
+
+── Sheet: "Validation Thresholds" ──
+Two-column layout. Data starts at row 3.
+Row 3: Minimum Revenue Rows     | 50
+Row 4: Minimum Backlog Rows     | 10
+Row 5: Minimum GL Rows          | 100
+Row 6: Revenue Delta Warning %  | 0.5
+
+── Sheet: "Cumulative Datasets" ──
+Four-column layout (Table Name | Cumulative? | YTD Start Month | Notes). Data at row 3.
+Row 3: revenue            | Yes | 2025-01 | Revenue year-to-date
+Row 4: order_backlog      | No  |         | Point-in-time snapshot only
+Row 5: gl_transactions    | Yes | 2025-01 | GL year-to-date
+Note cell A7: "Cumulative = Yes means this table unions all finalized prior months with the
+current month on every pipeline run. YTD Start Month = first month to include."
+
+── Sheet: "Instructions" ──
+No gridlines. Zoom 120%. Plain text in cell A1:
+
+HOW TO USE THIS PIPELINE
+
+FIRST-TIME SETUP:
+  1. Run: python bootstrap.py
+  2. Run: python src/generate_dummy_data.py
+  3. Double-click launch.bat (Windows) or launch.sh (Mac/Linux)
+
+EVERY MONTH:
+  1. Set Report Month in Run Settings sheet (e.g. 2025-02). Save and close.
+  2. Copy your QAD Excel files into data/raw_temp/YYYY/MM/
+  3. Double-click the launcher and choose:
+     Option 1 - Promote raw data
+     Option 2 - Run full pipeline
+
+MID-MONTH REFRESH (new QAD download):
+  1. Copy new QAD files into data/raw_temp/YYYY/MM/ (overwrite existing)
+  2. Launcher → Option 1 (Promote) → Option 2 (Run)
+  Each run creates a new version (v1, v2...). Old versions are kept.
+
+END OF MONTH (after report is approved):
+  1. Launcher → Option 3 (Finalize this month)
+  This locks the month permanently so future months include it in YTD totals.
+
+════════════════════════════════════════
+STEP 5 — src/config_loader.py
+════════════════════════════════════════
+Create src/config_loader.py. All other modules import load_settings() from here.
+
+Function: load_settings(settings_path="config/settings.xlsx") -> dict
+
+Parse all five sheets and return a unified config dict:
+
+1. Parse "Run Settings" sheet into config['month'], config['title'],
+   config['company'], config['template_version'].
+
+2. Resolve run_version: if value is 'auto', scan output/YYYY/MM/ for existing
+   vN directories, return max(N)+1 (or 1 if none exist). Otherwise parse as int.
+   Store as config['run_version'] (always an integer after this step).
+
+3. Parse "File Locations". Build config['paths'] dict with keys:
+     raw_temp_root, raw_root, revenue_filename, backlog_filename, gl_filename,
+     customer_mapping, account_mapping, item_mapping, site_mapping,
+     output_root, curated_root, curated_readable_root, finalized_root,
+     ytd_start_month.
+   Compute derived paths using YYYY/MM from config['month']:
+     raw_temp_month_dir   = raw_temp_root/YYYY/MM
+     raw_month_dir        = raw_root/YYYY/MM
+     finalized_month_dir  = finalized_root/YYYY/MM
+     snapshot_dir         = mappings/snapshots/YYYY/MM
+     curated_version_dir  = curated_root/YYYY/MM/v{run_version}
+     readable_version_dir = curated_readable_root/YYYY/MM/v{run_version}
+     output_version_dir   = output_root/YYYY/MM/v{run_version}
+     log_path             = logs/YYYY/MM/v{run_version}_run.log
+     raw_revenue_path     = raw_month_dir/revenue_filename
+     raw_backlog_path     = raw_month_dir/backlog_filename
+     raw_gl_path          = raw_month_dir/gl_filename
+
+4. Parse "Validation Thresholds" into config['thresholds'].
+
+5. Parse "Cumulative Datasets" into config['cumulative']:
+   { 'revenue': {'enabled': True, 'ytd_start': '2025-01'}, ... }
+
+6. Raise ConfigError with plain-English message if settings file missing,
+   Report Month missing or malformed, or any required File Locations row is blank.
+
+7. Write config/pipeline.yaml as a side effect.
+
+8. Return the full config dict.
+
+════════════════════════════════════════
+STEP 6 — Launchers
+════════════════════════════════════════
+
+launch.bat (Windows):
+  @echo off
+  cd /d "%~dp0"
+  call .venv\Scripts\activate.bat
+  python src/run.py menu
+  pause
+
+launch.sh (Mac/Linux, chmod +x):
+  #!/bin/bash
+  cd "$(dirname "$0")"
+  source .venv/bin/activate
+  python src/run.py menu
+
+════════════════════════════════════════
+STEP 7 — .gitignore
+════════════════════════════════════════
+  .venv/
+  __pycache__/
+  *.pyc
+  .DS_Store
+  data/raw_temp/
+  data/raw/
+  data/curated/
+  data/curated_readable/
+  data/finalized/
+  output/
+  logs/
+  config/pipeline.yaml
+
+════════════════════════════════════════
+STEP 8 — README.md
+════════════════════════════════════════
+Create README.md with sections:
+Overview, Prerequisites, First-Time Setup, Monthly Workflow,
+Mid-Month Refresh, Folder Structure, CLI Reference.
+
+════════════════════════════════════════
+FINAL STEP
+════════════════════════════════════════
+After creating all files, run: python bootstrap.py
+Confirm it exits successfully. Print the full folder tree.

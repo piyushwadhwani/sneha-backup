@@ -1,0 +1,88 @@
+Prompt 03 — Validation module
+Create src/validate.py.
+
+════════════════════════════════════════
+DATACLASSES
+════════════════════════════════════════
+
+@dataclass
+class ValidationError:
+    level: str        # 'ERROR' or 'WARN'
+    check_name: str
+    message: str
+    detail: str = ""
+
+@dataclass
+class ValidationReport:
+    passed: bool
+    errors: list[ValidationError]
+    warnings: list[ValidationError]
+    row_counts: dict
+    checks_run: int = 0
+
+class ValidationFailedError(Exception):
+    def __init__(self, report): self.report = report
+
+════════════════════════════════════════
+MAIN FUNCTION: run_validation(month, config) -> ValidationReport
+════════════════════════════════════════
+
+Use pandas to load Excel files. Collect ALL failures before raising.
+Print each check as it runs (live feedback with colorama: green/yellow/red).
+
+── Group 1: Raw file existence ──
+Check os.path.exists() for revenue, backlog, and GL files.
+ERROR if missing, with instructions to download and promote.
+
+── Group 2: Column name checks ──
+Expected columns (exact, case-sensitive):
+  revenue.xlsx:          date, customer_code, item_code, site_code,
+                         revenue_amount, quantity, currency, order_number
+  order_backlog.xlsx:    snapshot_date, customer_code, item_code, site_code,
+                         order_value, quantity, expected_ship_date, order_number
+  gl_transactions.xlsx:  date, account_code, description, debit, credit,
+                         reference, period, journal_type
+
+── Group 3: Row count minimums ──
+From config['thresholds']: min_revenue_rows, min_backlog_rows, min_gl_rows.
+
+── Group 4: Null checks ──
+revenue:        date, customer_code, item_code, site_code, revenue_amount
+order_backlog:  snapshot_date, customer_code, item_code, order_value
+gl:             date, account_code, debit, credit
+
+── Group 5: Value range checks ──
+revenue_amount >= 0, order_value >= 0, debit >= 0, credit >= 0.
+WARN if any GL row has both debit > 0 AND credit > 0.
+
+── Group 6: Date format checks ──
+Parse date columns. WARN on unparseable values or dates outside target month (>5% of rows).
+
+── Group 7: Mapping snapshot existence ──
+ERROR if snapshot_dir missing or any of the 4 mapping files absent.
+
+── Group 8: Mapping column checks ──
+customer_mapping: customer_code, customer_name, region, segment
+account_mapping:  account_code, account_name, category
+item_mapping:     item_code, item_name, product_family
+site_mapping:     site_code, site_name, region, country
+
+── Group 9: Duplicate code check ──
+ERROR if any duplicate values in code columns of any mapping table.
+
+── Group 10: Referential integrity ──
+Check every code in revenue/backlog/GL exists in corresponding mapping.
+WARN (not ERROR) with up to 5 example orphaned values and total count.
+Include fix instructions: "Add these codes to mappings/current/customer_mapping.xlsx"
+
+════════════════════════════════════════
+TERMINAL OUTPUT FORMAT
+════════════════════════════════════════
+  Checking revenue.xlsx...              200 rows   PASS
+  Checking referential integrity...                WARN  3 unknown customer_codes
+  ...
+  Validation complete: 20 checks, 0 errors, 1 warning
+
+Raise ValidationFailedError if any ERRORs exist.
+
+__main__ block: python src/validate.py --month 2025-01  (exit 0 or 1)

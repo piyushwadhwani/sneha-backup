@@ -1,0 +1,109 @@
+Prompt 06 — Excel template + report generator
+Create src/create_template.py and src/report.py.
+
+════════════════════════════════════════
+PART A — src/create_template.py
+════════════════════════════════════════
+Creates templates/v{template_version}/financial_report_template.xlsx.
+Run once with: python src/create_template.py
+
+Import load_settings() from src/config_loader.py.
+
+Style constants:
+  HEADER_FILL  = PatternFill("solid", fgColor="1F4E79")
+  HEADER_FONT  = Font(bold=True, color="FFFFFF", size=11)
+  TITLE_FONT   = Font(bold=True, color="1F4E79", size=18)
+  ALT_FILL     = PatternFill("solid", fgColor="F0F7FF")
+  CURRENCY_FMT = '#,##0.00'
+  DATE_FMT     = 'YYYY-MM-DD'
+
+── Sheet: "Cover" (no gridlines, zoom 110%) ──
+  B2: config['title']       — TITLE_FONT
+  B3: "[REPORT_MONTH]"      — 14pt, #1F4E79
+  B4: config['company']     — 12pt, gray
+  B5: "Generated: [GENERATED_AT]"
+  B6: "Run version: [RUN_VERSION]"
+  B7: "Pipeline: Financial Reporting Automation v1.0"
+  Fill B2:G8 with #EBF3FB. Row heights: row 2=36, rows 3-7=24.
+
+── Sheet: "Revenue Summary" ──
+Headers: Month | Customer Region | Customer Segment | Product Family | Product Line |
+         Revenue (USD) | Revenue (Reporting CCY) | Quantity | Orders | Avg Order Value
+Column widths: 12,18,18,18,18,16,20,12,10,16
+Freeze row 1. Table style "TableStyleMedium9".
+
+── Sheet: "Revenue by Customer" ──
+Headers: Customer Name | Segment | Region | Revenue (USD) | % of Total | Orders | Avg Value
+Widths: 25,15,18,16,12,10,14. Freeze row 1.
+
+── Sheet: "Revenue by Product" ──
+Headers: Product Family | Product Line | Revenue (USD) | Quantity | Avg Unit Revenue
+Widths: 18,20,16,12,16. Freeze row 1.
+
+── Sheet: "Order Backlog" ──
+Headers: Customer | Item | Site | Order Value | Quantity | Expected Ship | Age (Days)
+Widths: 22,20,16,14,10,14,12. Freeze row 1.
+
+── Sheet: "GL Summary" ──
+Headers: Category | Subcategory | Reporting Line | Total Debit | Total Credit | Net Amount
+Widths: 18,22,22,14,14,14. Freeze row 1.
+
+── Sheet: "YTD Revenue" ──
+Headers: Month | Monthly Revenue | Cumulative Revenue | Orders
+Widths: 12,18,20,10. Freeze row 1.
+
+── Sheet: "YTD by Customer" ──
+Headers: Customer Name | Segment | Region | YTD Revenue | YTD Orders | Months Active
+Widths: 25,15,18,16,12,14. Freeze row 1.
+
+── Sheet: "Data Quality Log" ──
+Headers: Check | Status | Detail | Timestamp. Widths: 30,10,50,20. Freeze row 1.
+
+Set "Cover" as active sheet. Save. Print confirmation.
+Add __main__ block. Run immediately after generating.
+
+════════════════════════════════════════
+PART B — src/report.py
+════════════════════════════════════════
+
+def run_report(month, config, export_result) -> str:
+
+STEP 1: Resolve paths
+  template = f"templates/v{config['template_version']}/financial_report_template.xlsx"
+  report_filename = f"financial_report_{YYYY}_{MM}_v{N}.xlsx"
+  report_path = config['paths']['output_version_dir'] / report_filename
+  Raise FileNotFoundError with instructions if template missing.
+
+STEP 2: Copy template to report_path (never modify the template).
+
+STEP 3: Open copy with openpyxl (keep_vba=False).
+
+STEP 4: Fill Cover sheet
+  Find cells with placeholder strings and replace:
+    "[REPORT_MONTH]" → nicely formatted month (e.g. "January 2025")
+    "[GENERATED_AT]" → datetime.now().strftime("%Y-%m-%d %H:%M")
+    "[RUN_VERSION]"  → f"v{N}"
+
+STEP 5: Fill data sheets from CSV files
+  Helper: write_sheet_from_csv(ws, csv_path, currency_cols=[], pct_cols=[], date_cols=[])
+    Read CSV with pandas. Write rows starting at row 2.
+    Apply number formats, alternating row fills (white / #F0F7FF).
+    If CSV path not found, write "Data not available for this run." in A2.
+
+  Map sheets to CSV sources from export_result:
+    "Revenue Summary"     ← summary_files['revenue_by_customer']
+    "Revenue by Customer" ← summary_files['revenue_by_customer']
+    "Revenue by Product"  ← summary_files['revenue_by_product']
+    "Order Backlog"       ← output_files['curated_backlog']['csv']
+    "GL Summary"          ← summary_files['gl_summary']
+    "YTD Revenue"         ← summary_files['ytd_revenue_by_month']
+    "YTD by Customer"     ← summary_files['ytd_revenue_by_customer']
+
+STEP 6: Add TOTAL rows on Revenue Summary and GL Summary
+  After last data row: "TOTAL" in col A (bold), SUM formulas for numeric columns.
+
+STEP 7: Fill Data Quality Log with transform_result warnings if available.
+
+STEP 8: Set Cover as active sheet. Save. Return report_path.
+
+__main__ block: python src/report.py --month 2025-01
