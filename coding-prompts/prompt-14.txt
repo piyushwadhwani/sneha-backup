@@ -1,0 +1,335 @@
+Prompt 13 — Implement common QAD login function in QADDownloader
+
+You are working in an existing Python project called reporting-automation.
+
+Before editing, inspect the current files:
+
+  src/download.py
+  src/download_contracts.py
+  src/downloaders/qad/downloader.py
+  src/downloaders/qad/settings.py
+  src/downloaders/qad/__init__.py
+  config/settings.xlsx
+  scripts/qad_chrome_profile.py
+  requirements.txt
+
+PROJECT CONTEXT
+The project automates downloading multiple QAD files for a monthly reporting pipeline.
+
+QAD browser automation lives in:
+
+  src/downloaders/qad/downloader.py
+
+The QAD source type is:
+
+  qad_playwright
+
+QAD uses a SAML login button followed by Microsoft login screens.
+
+GOAL
+Create a common reusable login method inside QADDownloader:
+
+  do_login(page) -> bool
+
+This method should be used by QADDownloader before downloading files.
+
+Important: when multiple QAD files are downloaded in one browser session, do_login(page) should not repeat the login flow for every file. It should be idempotent.
+
+DESIRED LOGIN FLOW
+
+1. First check whether QAD is already logged in.
+
+A successful QAD login is indicated by one of these elements:
+
+  li#kMenuUserInfo_mn_active
+  [data-id="userMenuItem"]
+  [data-id="logoutMenuItem"]
+
+Use a combined selector like:
+
+  li#kMenuUserInfo_mn_active, [data-id='userMenuItem'], [data-id='logoutMenuItem']
+
+Do not use user-specific profile text such as "Profile: Sneha Chhabra".
+Do not hardcode a specific username or email.
+
+If this logged-in indicator is visible:
+
+  - set self._logged_in = True
+  - return True
+
+2. Check whether the QAD SAML button is present.
+
+Selector:
+
+  button#logInBtnHSIO_Prod_SAML
+
+This corresponds to the button:
+
+  <button type="button" id="logInBtnHSIO_Prod_SAML" class="btn btn-primary samlButton">
+    Sign In with HSIO_Prod_SAML
+  </button>
+
+If present and visible:
+
+  - click it
+  - wait for either:
+      Microsoft username input
+      Microsoft password input
+      QAD logged-in indicator
+
+3. Handle Microsoft username screen.
+
+Username input selectors:
+
+  input#i0116
+  input[name="loginfmt"]
+
+This is the email / phone / Skype input.
+
+If the username input is visible:
+
+  - get the username from environment variable
+  - the environment variable name should come from existing config:
+      source row username_env
+      or qad_settings.username_env
+      or default QAD_USERNAME
+  - fill the username input
+  - click the Microsoft submit button:
+
+      input#idSIButton9
+
+  - wait for either:
+      password input
+      QAD logged-in indicator
+      another Microsoft prompt
+
+Do not log the username value.
+
+4. Handle Microsoft password screen.
+
+Password input selectors:
+
+  input#i0118
+  input[name="passwd"]
+
+If the password input is visible:
+
+  - get the password from environment variable
+  - the environment variable name should come from existing config:
+      source row password_env
+      or qad_settings.password_env
+      or default QAD_PASSWORD
+  - fill the password input
+  - click the Microsoft submit button:
+
+      input#idSIButton9
+
+  - wait for either:
+      QAD logged-in indicator
+      Stay signed in prompt
+      MFA/manual prompt
+
+Do not log the password value.
+
+5. Handle Microsoft "Stay signed in?" prompt if it appears.
+
+Microsoft may reuse the same submit button:
+
+  input#idSIButton9
+
+If a visible submit button appears after the password step and the page appears to be asking whether to stay signed in:
+
+  - click input#idSIButton9 to accept
+  - wait for QAD logged-in indicator
+
+Keep the logic defensive. Do not rely on one exact text string only.
+
+6. Handle MFA or unexpected manual prompt.
+
+If login does not reach QAD automatically:
+
+  - If browser is headed:
+      log/print a safe message:
+        Complete MFA/login in the browser. Waiting for QAD user menu...
+      wait up to login_timeout_seconds for QAD logged-in indicator.
+
+  - If browser is headless:
+      fail clearly with a QADLoginError:
+        QAD login requires MFA/manual interaction but browser is running headless.
+
+Do not attempt to bypass MFA.
+
+7. Final confirmation.
+
+At the end, wait for QAD logged-in indicator:
+
+  li#kMenuUserInfo_mn_active
+  [data-id="userMenuItem"]
+  [data-id="logoutMenuItem"]
+
+If found:
+
+  - set self._logged_in = True
+  - return True
+
+If not found:
+
+  - raise QADLoginError with a clear message.
+
+IMPLEMENTATION DETAILS
+
+1. Add login state to QADDownloader.
+
+In QADDownloader.__init__ or equivalent initialization, add:
+
+  self._logged_in = False
+
+If QADDownloader does not currently define __init__, add one that calls super().__init__(*args, **kwargs).
+
+2. Add constants or class attributes for selectors.
+
+Use stable selectors:
+
+  QAD_SAML_BUTTON_SELECTOR = "button#logInBtnHSIO_Prod_SAML"
+
+  MICROSOFT_USERNAME_SELECTOR = "input#i0116, input[name='loginfmt']"
+
+  MICROSOFT_PASSWORD_SELECTOR = "input#i0118, input[name='passwd']"
+
+  MICROSOFT_SUBMIT_SELECTOR = "input#idSIButton9"
+
+  QAD_LOGGED_IN_SELECTOR = "li#kMenuUserInfo_mn_active, [data-id='userMenuItem'], [data-id='logoutMenuItem']"
+
+3. Add helper methods.
+
+Inside QADDownloader, add small helpers:
+
+  _is_visible(page, selector: str, timeout_ms: int = 1000) -> bool
+  _click_if_visible(page, selector: str, timeout_ms: int = 1000) -> bool
+  _is_logged_in(page) -> bool
+  _wait_for_logged_in(page, timeout_ms: int) -> bool
+  _get_username() -> str
+  _get_password() -> str
+  _get_login_timeout_ms() -> int
+  _is_headless() -> bool
+
+Use Playwright sync API.
+
+Implement visibility checks using locator.wait_for(state="visible", timeout=timeout_ms) in try/except.
+
+Do not use long fixed sleeps. Prefer waiting for specific selectors.
+
+Small waits like page.wait_for_timeout(500) are acceptable only after clicks if needed.
+
+4. Credentials.
+
+Do not read raw credential values from settings.xlsx.
+
+settings.xlsx may contain only env var names:
+
+  username_env = QAD_USERNAME
+  password_env = QAD_PASSWORD
+
+Actual values must come from:
+
+  os.environ[username_env]
+  os.environ[password_env]
+
+If username env var is missing, raise QADLoginError with a clear message naming the missing env var.
+
+If password env var is missing, raise QADLoginError with a clear message naming the missing env var.
+
+Do not print the values.
+
+5. Add QADLoginError.
+
+Preferred:
+
+  create src/downloaders/qad/exceptions.py
+
+with:
+
+  class QADLoginError(RuntimeError):
+      pass
+
+Then import it in downloader.py.
+
+If an exceptions module already exists, add QADLoginError there.
+
+6. Integrate do_login into existing download flow.
+
+In QADDownloader.download() or the QAD batch download flow:
+
+  - Navigate to QAD login URL or export URL.
+  - Call:
+
+      self.do_login(page)
+
+  - Only continue to download/export if do_login(page) returns True.
+
+If there is a multi-file batch method such as download_many(), call do_login(page) once before the file loop.
+
+Do not call full login repeatedly for each file.
+
+7. Multi-file behavior.
+
+When downloading multiple QAD files in one session:
+
+  - launch browser/context once
+  - create page once
+  - navigate to QAD once
+  - call do_login(page) once
+  - loop through file downloads
+  - close context once
+
+Inside the file loop, it is acceptable to call _is_logged_in(page) as a quick check, but do not repeat the full login flow unless the session expired.
+
+8. Logging.
+
+Use the project’s existing logging style if available.
+
+Safe messages:
+
+  QAD login already active.
+  Clicking QAD SAML sign-in button.
+  Microsoft username step detected.
+  Microsoft password step detected.
+  Waiting for QAD login confirmation.
+  QAD login confirmed.
+  Waiting for manual MFA/login completion.
+
+Unsafe messages:
+
+  Do not log username value.
+  Do not log password value.
+  Do not log cookies.
+  Do not log local storage.
+  Do not log auth headers.
+  Do not log tokens.
+
+9. Validation.
+
+Run:
+
+  python -m py_compile src/downloaders/qad/downloader.py
+
+If created:
+
+  python -m py_compile src/downloaders/qad/exceptions.py
+
+Also run:
+
+  python -m py_compile src/download.py
+  python scripts/qad_chrome_profile.py paths
+
+Expected behavior:
+
+  - If already logged in through persistent profile, do_login returns quickly.
+  - If QAD SAML button appears, it clicks it.
+  - If Microsoft username input appears, it fills username from env var.
+  - If Microsoft password input appears, it fills password from env var.
+  - If Stay signed in prompt appears, it accepts it.
+  - If MFA is required in headed mode, it waits for manual completion.
+  - If MFA is required in headless mode, it fails clearly.
+  - Login success is confirmed by QAD user menu indicators.
+  - do_login can be reused for multiple file downloads without repeated login.
