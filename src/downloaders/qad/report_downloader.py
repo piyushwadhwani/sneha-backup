@@ -18,6 +18,41 @@ from src.downloaders.qad.exceptions import QADFileDownloadError, QADSessionError
 from src.utils import sha256_file
 
 LOGGER = logging.getLogger(__name__)
+_INFO_LOG_FILENAME = "qad_report_downloader_info.log"
+
+
+def _resolve_info_log_path(config: DownloadConfig) -> Path:
+    """Resolve where this module should write its dedicated INFO log file."""
+    options = dict(config.options or {})
+    log_path = str(options.get("log_path", "")).strip()
+    if log_path:
+        return Path(log_path)
+    return Path(config.dest_dir) / _INFO_LOG_FILENAME
+
+
+def _ensure_info_file_logging(config: DownloadConfig) -> Path:
+    """Attach a file handler to this module logger so INFO logs are always persisted."""
+    log_file = _resolve_info_log_path(config)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    target = log_file.resolve()
+    for handler in LOGGER.handlers:
+        if isinstance(handler, logging.FileHandler):
+            try:
+                if Path(handler.baseFilename).resolve() == target:
+                    LOGGER.setLevel(logging.INFO)
+                    return log_file
+            except Exception:
+                continue
+
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    LOGGER.addHandler(file_handler)
+    LOGGER.setLevel(logging.INFO)
+    return log_file
 
 
 class QADReportDownloader(QADDownloader):
@@ -466,6 +501,9 @@ class QADReportDownloader(QADDownloader):
         t0 = time.time()
         source_options = dict(config.options or {})
         dest = self._dest_path_for(config)
+
+        info_log_path = _ensure_info_file_logging(config)
+        LOGGER.info("QAD report logger file: %s", info_log_path)
 
         try:
             if not self._is_logged_in(page):

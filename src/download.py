@@ -606,6 +606,10 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
 
         resolved_dest_dir = str(src_cfg.get("dest_dir") or dest_dir)
 
+        resolved_options = dict(src_cfg.get("options", {}) or {})
+        if "log_path" not in resolved_options:
+            resolved_options["log_path"] = config["paths"]["log_path"]
+
         dl_config = DownloadConfig(
             file_key=file_key,
             dest_filename=resolved_dest_filename,
@@ -619,7 +623,7 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
             remote_path=str(src_cfg.get("remote_path", "") or ""),
             filename_pattern=str(src_cfg.get("filename_pattern", "") or ""),
             timeout_seconds=int(src_cfg.get("timeout_seconds", 120) or 120),
-            options=dict(src_cfg.get("options", {}) or {}),
+            options=resolved_options,
         )
 
         # Skip disabled non-manual sources.
