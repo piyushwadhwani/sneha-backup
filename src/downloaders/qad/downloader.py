@@ -17,6 +17,22 @@ from src.downloaders.qad.exceptions import (
 from src.utils import sha256_file
 
 LOGGER = logging.getLogger(__name__)
+LOGGER.setLevel(logging.DEBUG)
+if not LOGGER.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    LOGGER.addHandler(_h)
+
+
+_step_last_time: float = 0.0
+
+
+def _step(msg: str) -> None:
+    global _step_last_time
+    now = time.time()
+    elapsed = f" (+{now - _step_last_time:.1f}s)" if _step_last_time else ""
+    _step_last_time = now
+    print(f"[QAD {time.strftime('%H:%M:%S')}]{elapsed} {msg}", flush=True)
 
 
 class QADDownloader(BaseDownloader):
@@ -173,34 +189,38 @@ class QADDownloader(BaseDownloader):
         if not login_url:
             raise QADLoginError("QAD login URL is not configured for this session.")
 
-        if self._logged_in and self._is_logged_in(page):
-            LOGGER.info("QAD login already active.")
-            return True
-
         if self._is_logged_in(page):
             self._logged_in = True
+            _step("Already logged in — skipping login.")
             LOGGER.info("QAD login already active.")
             return True
 
+        _step(f"Navigating to QAD login URL: {login_url}")
         try:
             page.goto(str(login_url), wait_until="domcontentloaded", timeout=timeout_ms)
         except Exception as exc:
             raise QADLoginError(f"Could not open QAD login URL: {exc}") from exc
+        _step("Login page loaded.")
 
         if self._is_logged_in(page):
             self._logged_in = True
+            _step("QAD login confirmed (session still active).")
             LOGGER.info("QAD login confirmed.")
             return True
 
+        _step("Checking for SAML sign-in button...")
         if self._click_if_visible(page, self.QAD_SAML_BUTTON_SELECTOR, timeout_ms=2000):
+            _step("SAML button found — clicked. Waiting for Microsoft login page...")
             LOGGER.info("Clicking QAD SAML sign-in button.")
             page.wait_for_timeout(500)
 
+        _step("Checking for Microsoft username field...")
         if self._is_visible(
             page,
             self.MICROSOFT_USERNAME_SELECTOR,
             timeout_ms=3000,
         ):
+            _step("Username field detected — entering username and submitting.")
             LOGGER.info("Microsoft username step detected.")
             page.locator(self.MICROSOFT_USERNAME_SELECTOR).first.fill(self._get_username())
             if not self._click_if_visible(page, self.MICROSOFT_SUBMIT_SELECTOR, timeout_ms=2000):
@@ -209,14 +229,17 @@ class QADDownloader(BaseDownloader):
 
         if self._is_logged_in(page):
             self._logged_in = True
+            _step("QAD login confirmed after username step.")
             LOGGER.info("QAD login confirmed.")
             return True
 
+        _step("Checking for Microsoft password field...")
         if self._is_visible(
             page,
             self.MICROSOFT_PASSWORD_SELECTOR,
             timeout_ms=3000,
         ):
+            _step("Password field detected — entering password and submitting.")
             LOGGER.info("Microsoft password step detected.")
             page.locator(self.MICROSOFT_PASSWORD_SELECTOR).first.fill(self._get_password())
             if not self._click_if_visible(page, self.MICROSOFT_SUBMIT_SELECTOR, timeout_ms=2000):
@@ -225,6 +248,7 @@ class QADDownloader(BaseDownloader):
 
         if self._is_logged_in(page):
             self._logged_in = True
+            _step("QAD login confirmed after password step.")
             LOGGER.info("QAD login confirmed.")
             return True
 
@@ -234,16 +258,19 @@ class QADDownloader(BaseDownloader):
         except Exception:
             current_url = ""
 
+        _step(f"Checking for extra Microsoft submit step... (current URL: {current_url[:80]})")
         if (
             "microsoft" in current_url.lower()
             and not self._is_visible(page, self.MICROSOFT_USERNAME_SELECTOR, timeout_ms=1000)
             and not self._is_visible(page, self.MICROSOFT_PASSWORD_SELECTOR, timeout_ms=1000)
             and self._click_if_visible(page, self.MICROSOFT_SUBMIT_SELECTOR, timeout_ms=2000)
         ):
+            _step("Extra submit button clicked (e.g. 'Stay signed in').")
             page.wait_for_timeout(500)
 
         if self._is_logged_in(page):
             self._logged_in = True
+            _step("QAD login confirmed after extra submit step.")
             LOGGER.info("QAD login confirmed.")
             return True
 
@@ -252,6 +279,7 @@ class QADDownloader(BaseDownloader):
                 "QAD login requires MFA/manual interaction but browser is running headless."
             )
 
+        _step("MFA or manual step required — waiting for you to complete login in the browser.")
         LOGGER.info("Waiting for manual MFA/login completion.")
         print("Complete MFA/login in the browser. Waiting for QAD user menu...")
         LOGGER.info("Waiting for QAD login confirmation.")
@@ -259,6 +287,7 @@ class QADDownloader(BaseDownloader):
             raise QADLoginError("QAD login did not reach the authenticated user menu.")
 
         self._logged_in = True
+        _step("QAD login confirmed.")
         LOGGER.info("QAD login confirmed.")
         return True
 
@@ -329,6 +358,7 @@ class QADDownloader(BaseDownloader):
                 "or remove the stale lock file."
             ) from exc
 
+        _step(f"Launching {browser_channel} browser (headless={headless}, profile={profile_dir})...")
         try:
             context = playwright.chromium.launch_persistent_context(
                 user_data_dir=str(profile_dir),
@@ -347,6 +377,7 @@ class QADDownloader(BaseDownloader):
                 "Run: python -m playwright install chromium"
             ) from exc
 
+        _step("Browser context opened.")
         page = context.pages[0] if context.pages else context.new_page()
         return context, page, lock_path
 
@@ -363,6 +394,7 @@ class QADDownloader(BaseDownloader):
         dest = self._dest_path_for(config)
 
         try:
+            _step(f"Starting download for: {config.file_key}")
             if not self._is_logged_in(page):
                 self.do_login(page)
 
@@ -384,11 +416,26 @@ class QADDownloader(BaseDownloader):
 
             # Prefer a file-level export URL; otherwise use configured login/host URL.
             target_url = export_url or file_url
+            _step(
+                f"Resolved — url: {target_url or '(none)'} | "
+                f"export_btn: {export_button_selector or '(none)'} | "
+                f"download_btn: {download_button_selector or '(none)'} | "
+                f"timeout: {timeout_ms // 1000}s"
+            )
+
             if target_url:
+                _step(f"Navigating to export URL: {target_url}")
                 page.goto(str(target_url), wait_until="domcontentloaded", timeout=timeout_ms)
+                _step("Export page loaded.")
+            else:
+                _step("No target URL — skipping navigation.")
 
             if export_button_selector:
+                _step(f"Clicking export button: {export_button_selector}")
                 page.locator(str(export_button_selector)).first.click(timeout=timeout_ms)
+                _step("Export button clicked.")
+            else:
+                _step("No export button selector — skipping export click.")
 
             if not download_button_selector:
                 raise QADFileDownloadError(
@@ -396,13 +443,16 @@ class QADDownloader(BaseDownloader):
                     "Set options.download_button_selector or qad_settings.download_button_selector."
                 )
 
+            _step(f"Clicking download button and waiting for file: {download_button_selector}")
             with page.expect_download(timeout=timeout_ms) as download_info:
                 page.locator(str(download_button_selector)).first.click(timeout=timeout_ms)
             download = download_info.value
 
             suggested_name = download.suggested_filename or config.dest_filename
+            _step(f"Download started: {suggested_name}")
             temp_download_path = download_dir / f"tmp-{int(time.time() * 1000)}-{suggested_name}"
             download.save_as(str(temp_download_path))
+            _step(f"Download saved to temp path: {temp_download_path}")
 
             if not temp_download_path.exists() or temp_download_path.stat().st_size <= 0:
                 raise QADFileDownloadError(
@@ -413,6 +463,7 @@ class QADDownloader(BaseDownloader):
             if dest.exists():
                 dest.unlink()
             shutil.move(str(temp_download_path), str(dest))
+            _step(f"File moved to destination: {dest}")
 
             if not dest.exists() or dest.stat().st_size <= 0:
                 raise QADFileDownloadError(
@@ -421,6 +472,7 @@ class QADDownloader(BaseDownloader):
 
             size = dest.stat().st_size
             sha = sha256_file(str(dest))
+            _step(f"File validated: {size:,} bytes.")
 
             return DownloadResult(
                 file_key=config.file_key,
@@ -466,6 +518,7 @@ class QADDownloader(BaseDownloader):
         reference = configs[0]
         runner = cls(reference)
 
+        _step(f"Starting QAD batch download for {len(configs)} file(s).")
         LOGGER.info("Starting QAD batch download for %s files.", len(configs))
         LOGGER.info("Launching one QAD browser session.")
 
@@ -489,6 +542,7 @@ class QADDownloader(BaseDownloader):
                         for cfg in configs
                     ]
 
+                total = len(configs)
                 for index, cfg in enumerate(configs):
                     if page is None or context is None:
                         session_error = "QAD browser session is unavailable."
@@ -501,11 +555,14 @@ class QADDownloader(BaseDownloader):
                         if hasattr(context, "pages") and not context.pages:
                             raise QADSessionError("QAD browser context has no active pages.")
 
+                        _step(f"File {index + 1}/{total}: {cfg.file_key}")
                         LOGGER.info("Downloading QAD file: %s", cfg.file_key)
                         result = runner._download_one_file(page, cfg, qad_settings)
                         if result.status == "downloaded":
+                            _step(f"  -> downloaded ({result.size_bytes:,} bytes, {result.duration_seconds}s)")
                             LOGGER.info("Download complete: %s", cfg.file_key)
                         else:
+                            _step(f"  -> FAILED: {result.error}")
                             LOGGER.error("Download failed: %s", cfg.file_key)
                         results.append(result)
                     except QADSessionError as exc:
@@ -523,6 +580,7 @@ class QADDownloader(BaseDownloader):
                         break
 
         finally:
+            _step("Closing QAD browser session.")
             LOGGER.info("Closing QAD browser session.")
             if context is not None:
                 try:
@@ -535,6 +593,8 @@ class QADDownloader(BaseDownloader):
                 except Exception:
                     pass
 
+        ok = sum(1 for r in results if r.status == "downloaded")
+        _step(f"Batch complete: {ok}/{len(results)} file(s) downloaded successfully.")
         return results
 
     def download(self) -> DownloadResult:
