@@ -395,14 +395,15 @@ class QADDownloader(BaseDownloader):
 
         try:
             _step(f"Starting download for: {config.file_key}")
-            LOGGER.debug("[%s] Checking login state before download.", config.file_key)
+            LOGGER.info("[%s] Starting download attempt.", config.file_key)
+            LOGGER.info("[%s] Checking login state before download.", config.file_key)
             if not self._is_logged_in(page):
-                LOGGER.debug("[%s] Not logged in — triggering login.", config.file_key)
+                LOGGER.info("[%s] Not logged in; triggering login.", config.file_key)
                 self.do_login(page)
             else:
-                LOGGER.debug("[%s] Already logged in.", config.file_key)
+                LOGGER.info("[%s] Login already active.", config.file_key)
 
-            LOGGER.debug("[%s] Resolving URLs and selectors from config.", config.file_key)
+            LOGGER.info("[%s] Resolving URLs and selectors from config.", config.file_key)
             file_url = resolve_qad_url(
                 source_host=config.host,
                 source_options=source_options,
@@ -435,23 +436,27 @@ class QADDownloader(BaseDownloader):
 
             if target_url:
                 _step(f"Navigating to export URL: {target_url}")
-                LOGGER.debug("[%s] page.goto(%r, wait_until='domcontentloaded', timeout=%d)", config.file_key, target_url, timeout_ms)
+                LOGGER.info(
+                    "[%s] Navigating to export URL: %s",
+                    config.file_key,
+                    target_url,
+                )
                 page.goto(str(target_url), wait_until="domcontentloaded", timeout=timeout_ms)
                 _step("Export page loaded.")
-                LOGGER.debug("[%s] Export page ready. Current URL: %s", config.file_key, page.url)
+                LOGGER.info("[%s] Export page loaded.", config.file_key)
             else:
                 _step("No target URL — skipping navigation.")
-                LOGGER.debug("[%s] No target URL configured.", config.file_key)
+                LOGGER.info("[%s] No target URL configured; skipping navigation.", config.file_key)
 
             if export_button_selector:
                 _step(f"Clicking export button: {export_button_selector}")
-                LOGGER.debug("[%s] Clicking export button selector: %r", config.file_key, export_button_selector)
+                LOGGER.info("[%s] Clicking export button.", config.file_key)
                 page.locator(str(export_button_selector)).first.click(timeout=timeout_ms)
                 _step("Export button clicked.")
-                LOGGER.debug("[%s] Export button click complete.", config.file_key)
+                LOGGER.info("[%s] Export button click complete.", config.file_key)
             else:
                 _step("No export button selector — skipping export click.")
-                LOGGER.debug("[%s] No export_button_selector configured.", config.file_key)
+                LOGGER.info("[%s] No export button selector configured; skipping click.", config.file_key)
 
             if not download_button_selector:
                 raise QADFileDownloadError(
@@ -460,16 +465,16 @@ class QADDownloader(BaseDownloader):
                 )
 
             _step(f"Clicking download button and waiting for file: {download_button_selector}")
-            LOGGER.debug("[%s] Opening expect_download context, then clicking: %r", config.file_key, download_button_selector)
+            LOGGER.info("[%s] Waiting for browser download to start.", config.file_key)
             with page.expect_download(timeout=timeout_ms) as download_info:
                 page.locator(str(download_button_selector)).first.click(timeout=timeout_ms)
             download = download_info.value
 
             suggested_name = download.suggested_filename or config.dest_filename
             _step(f"Download received: {suggested_name}")
-            LOGGER.debug("[%s] Browser download object received. suggested_filename=%r", config.file_key, download.suggested_filename)
+            LOGGER.info("[%s] Browser download started: %s", config.file_key, suggested_name)
             temp_download_path = download_dir / f"tmp-{int(time.time() * 1000)}-{suggested_name}"
-            LOGGER.debug("[%s] Saving download to temp path: %s", config.file_key, temp_download_path)
+            LOGGER.info("[%s] Saving download to temp path.", config.file_key)
             download.save_as(str(temp_download_path))
             _step(f"Download saved to temp path: {temp_download_path}")
 
@@ -477,11 +482,11 @@ class QADDownloader(BaseDownloader):
                 raise QADFileDownloadError(
                     "QAD download did not produce a non-empty file. Verify selectors/export behavior."
                 )
-            LOGGER.debug("[%s] Temp file size: %d bytes.", config.file_key, temp_download_path.stat().st_size)
+            LOGGER.info("[%s] Downloaded file saved to temp path successfully.", config.file_key)
 
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
-                LOGGER.debug("[%s] Removing existing destination file: %s", config.file_key, dest)
+                LOGGER.info("[%s] Replacing existing destination file.", config.file_key)
                 dest.unlink()
             shutil.move(str(temp_download_path), str(dest))
             _step(f"File moved to destination: {dest}")
@@ -494,6 +499,7 @@ class QADDownloader(BaseDownloader):
             size = dest.stat().st_size
             sha = sha256_file(str(dest))
             _step(f"File validated: {size:,} bytes.")
+            LOGGER.info("[%s] Download completed successfully (%d bytes).", config.file_key, size)
             LOGGER.debug("[%s] sha256=%s", config.file_key, sha)
 
             return DownloadResult(
