@@ -5,18 +5,19 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Debug test_download",
+            "name": "Debug download backlog_hsiocan",
             "type": "debugpy",
             "request": "launch",
             "python": "${workspaceFolder}/.venv/Scripts/python.exe",
-            "program": "${workspaceFolder}/src/test_download.py",
+            "program": "${workspaceFolder}/src/download.py",
             "console": "integratedTerminal",
             "args": [
                 "--month",
-                "2026-01",
-                "--file",
-                "revenue"
+                "2026-04",
+                "--qad-report",
+                "backlog_hsiocan"
             ]
         }
     ]
 }
+
