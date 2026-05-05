@@ -18,7 +18,7 @@ from src.download_contracts import (
     DownloadResult,
     DownloadSummary,
 )
-from src.downloaders.qad import QADDownloader
+from src.downloaders.qad import QADDownloader, QADReportDownloader
 
 
 class ManualDownloader(BaseDownloader):
@@ -495,6 +495,7 @@ class EmailDownloader(BaseDownloader):
 DOWNLOADER_REGISTRY = {
     "manual": ManualDownloader,
     "qad_playwright": QADDownloader,
+    "qad_report": QADReportDownloader,
     "sftp": SFTPDownloader,
     "http": HTTPDownloader,
     "sharepoint": SharePointDownloader,
@@ -568,26 +569,40 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
         "gl_transactions": config["paths"]["gl_filename"],
     }
 
-    target_files = files if files else list(file_map.keys())
+    # Include any extra file keys defined in Download Sources (e.g. qad_report rows)
+    download_sources = config.get("download_sources", {})
+    extra_keys = [k for k in download_sources if k not in file_map]
+    all_known_keys = list(file_map.keys()) + extra_keys
+
+    target_files = files if files else all_known_keys
 
     ordered_keys: list[str] = []
     results_by_key: dict[str, DownloadResult] = {}
     non_qad_configs: list[DownloadConfig] = []
     qad_configs: list[DownloadConfig] = []
+    qad_report_configs: list[DownloadConfig] = []
 
     for file_key in target_files:
-        if file_key not in file_map:
+        if file_key not in file_map and file_key not in download_sources:
             logger.warning("Unknown file key '%s'. Skipping.", file_key)
             continue
 
         ordered_keys.append(file_key)
 
-        src_cfg = config.get("download_sources", {}).get(file_key, {})
+        src_cfg = download_sources.get(file_key, {})
+
+        # dest_filename: use file_map for the 3 known keys; otherwise read from source config
+        if file_key in file_map:
+            resolved_dest_filename = file_map[file_key]
+        else:
+            resolved_dest_filename = str(src_cfg.get("dest_filename") or f"{file_key}.xlsx")
+
+        resolved_dest_dir = str(src_cfg.get("dest_dir") or dest_dir)
 
         dl_config = DownloadConfig(
             file_key=file_key,
-            dest_filename=file_map[file_key],
-            dest_dir=dest_dir,
+            dest_filename=resolved_dest_filename,
+            dest_dir=resolved_dest_dir,
             source_type=str(src_cfg.get("source_type", "manual") or "manual"),
             enabled=bool(src_cfg.get("enabled", False)),
             host=str(src_cfg.get("host", "") or ""),
@@ -609,10 +624,10 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
             )
             skipped = DownloadResult(
                 file_key=file_key,
-                dest_filename=file_map[file_key],
+                dest_filename=resolved_dest_filename,
                 status="skipped_disabled",
                 source_type=dl_config.source_type,
-                dest_path=os.path.join(dest_dir, file_map[file_key]),
+                dest_path=os.path.join(resolved_dest_dir, resolved_dest_filename),
                 size_bytes=None,
                 sha256=None,
                 duration_seconds=0,
@@ -624,6 +639,8 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
 
         if dl_config.source_type == "qad_playwright":
             qad_configs.append(dl_config)
+        elif dl_config.source_type == "qad_report":
+            qad_report_configs.append(dl_config)
         else:
             non_qad_configs.append(dl_config)
 
@@ -654,6 +671,16 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
         logger.info("[QAD] Processing %s files in one shared browser session.", len(qad_configs))
         qad_results = QADDownloader.download_many(qad_configs, month=month)
         for result in qad_results:
+            results_by_key[result.file_key] = result
+            _log_result(logger, result)
+
+    if qad_report_configs:
+        logger.info(
+            "[QAD Report] Processing %s report downloads in one shared browser session.",
+            len(qad_report_configs),
+        )
+        qad_report_results = QADReportDownloader.download_many(qad_report_configs, month=month)
+        for result in qad_report_results:
             results_by_key[result.file_key] = result
             _log_result(logger, result)
 

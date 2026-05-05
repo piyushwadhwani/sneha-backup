@@ -142,9 +142,22 @@ def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
             worksheet.cell(row=row, column=3).value
         )
 
+    _empty_source: dict[str, object] = {
+        "source_type": "manual",
+        "enabled": False,
+        "host": "",
+        "port": None,
+        "username": "",
+        "password_env": "",
+        "remote_path": "",
+        "filename_pattern": "",
+        "timeout_seconds": 120,
+        "options": {},
+    }
+
     for file_key, parsed in grouped.items():
         if file_key not in defaults:
-            continue
+            defaults[file_key] = dict(_empty_source)
         base = defaults[file_key]
         base["source_type"] = parsed.get("source_type", str(base["source_type"])) or "manual"
         base["enabled"] = _to_bool(parsed.get("enabled", "false"))
@@ -161,6 +174,11 @@ def _load_download_sources(workbook) -> dict[str, dict[str, object]]:
             for setting, value in parsed.items()
             if setting.startswith("options.") and setting.split(".", 1)[1].strip()
         }
+        # dest_filename / dest_dir are used by extra file keys (e.g. qad_report rows)
+        if "dest_filename" in parsed:
+            base["dest_filename"] = parsed["dest_filename"]
+        if "dest_dir" in parsed:
+            base["dest_dir"] = parsed["dest_dir"]
 
     return defaults
 
