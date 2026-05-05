@@ -1,0 +1,167 @@
+You are refactoring an existing QAD Playwright automation project into the QADDownload framework.
+
+Context:
+I have three standalone scripts:
+- main_backlog.py
+- main_gl_transaction.py
+- main_revenue.py
+
+They currently contain duplicated Playwright logic for:
+- launching a browser
+- logging into QAD / Microsoft SAML
+- switching QAD domains
+- opening a QAD browse URL
+- applying filters
+- exporting data
+- polling the QAD inbox
+- downloading the generated Excel file
+
+I also have an existing QADDownload framework implemented around:
+- QADDownloader in src/downloaders/qad/downloader.py
+- QAD exception classes in src/downloaders/qad/exceptions.py
+- shared QAD settings resolution in src/downloaders/qad/settings.py
+
+Your task:
+Convert the `main_*.py` scripts into the QADDownload framework style.
+
+Important framework requirements:
+1. Do not keep standalone `main()` automation scripts as the primary implementation.
+2. Reuse the existing `QADDownloader.download_many()` shared-session pattern.
+3. Keep one browser session for multiple QAD downloads.
+4. Use `DownloadConfig` and `DownloadResult`.
+5. Move reusable QAD UI actions into reusable methods/modules instead of duplicating them.
+6. Keep QAD-specific failures using:
+   - QADSessionError
+   - QADLoginError
+   - QADFileDownloadError
+7. Use environment variables for credentials. Do not hardcode passwords.
+8. Use settings from `qad_settings` / config options wherever possible.
+9. Preserve the business behavior of all three scripts.
+
+Current behavior to preserve:
+- Backlog download:
+  - Domains:
+    - HSIOUSA, 6011 -> filename prefix HSIOUSA_BACKLOG
+    - HSIOCAN, 6978 -> filename prefix HSIOCAN_BACKLOG
+  - Navigate to backlog URL from settings.
+  - Apply advanced search filter:
+    - Field: Ext Backlog Val(USD)
+    - Operator: does not equal
+    - Value: 0
+    - Numeric: true
+  - Export and poll inbox for the generated file.
+
+- GL Transaction download:
+  - Domains:
+    - HSIOUSA, 6011 -> filename prefix HSIOUSA_GL_TRANSACTIONS
+    - HSIOCAN, 6978 -> filename prefix HSIOCAN_GL_TRANSACTIONS
+  - Navigate to GL transaction URL from settings.
+  - Clear existing search filters.
+  - Apply advanced search filter:
+    - Field: GL Cal Yr/GL Pd
+    - Operator: range
+    - Value1: current/reporting YYYYMM
+    - Value2: same YYYYMM
+    - Numeric: true
+  - Export as Excel (.xlsx).
+  - Poll inbox for the generated file.
+
+- Revenue download:
+  - Domains:
+    - HSIOCFC, 7177 -> filename prefix HSIOCFC_REVENUE
+    - HSIOCHN, 7045 -> filename prefix HSIOCHN_REVENUE
+    - HSIOIN, BU7136 -> filename prefix HSIOIN_REVENUE
+    - HSIOVTNM, U7199 -> filename prefix HSIOVTNM_REVENUE
+  - Navigate to revenue URL from settings.
+  - Apply advanced search filter:
+    - Field: INV_YYYYMM
+    - Operator: equals
+    - Value: current/reporting YYYYMM
+  - Export and poll inbox for the generated file.
+
+Refactoring design:
+Create a report-oriented QAD downloader implementation, for example:
+
+- src/downloaders/qad/report_downloader.py
+  - class QADReportDownloader(QADDownloader)
+  - reusable methods:
+    - close_inbox_if_open(page)
+    - wait_qad_shell_ready(page)
+    - go_to_domain(page, domain_name)
+    - open_inbox(page)
+    - poll_inbox_for_download(page, filename, output_dir, ...)
+    - get_export_frame(page, timeout_ms)
+    - wait_clickable(locator)
+    - select_kendo_option(dropdown, option_text)
+    - get_row(container, seq)
+    - get_field_dropdown(row, seq)
+    - get_operator_dropdown(row, seq)
+    - get_value1_input(row, seq)
+    - get_value2_input(row, seq)
+    - fill_value_inputs(row, seq, value1, value2, operator, numeric=False)
+    - apply_filters(container, filters)
+    - export_data(page, filename, excel=True)
+
+Then implement report-specific logic using configuration, not hardcoded branching everywhere:
+- report_type: backlog | gl_transaction | revenue
+- report_url option:
+  - backlog_url
+  - gl_transaction_url
+  - revenue_url
+- domain
+- filename_prefix
+- filters
+- export_file_type
+- page_loading_timeout_seconds
+- export_wait_timeout_seconds
+- inbox_poll_minutes
+
+Suggested flow inside `_download_one_file()`:
+1. Ensure login using existing `do_login(page)`.
+2. Read `report_type`, `domain`, `report_url`, `filename_prefix`, and filter config from `DownloadConfig.options`.
+3. Build `run_id` once per batch or from config/month.
+4. Switch domain using `go_to_domain(page, domain)`.
+5. Navigate to the report URL.
+6. Wait for the report page / advanced search popup / quick search controls.
+7. Apply configured filters.
+8. Export using the expected filename.
+9. Open inbox.
+10. Poll inbox for a matching generated file.
+11. Move/copy the downloaded file to `config.dest_dir / config.dest_filename`.
+12. Return `DownloadResult` with file size and SHA256.
+13. On failure, return a failed `DownloadResult` using the existing framework pattern.
+
+Also update or create config examples:
+- Add source rows for each report/domain combination.
+- Each source row should include:
+  - source_type = qad_playwright or qad_report
+  - file_key
+  - host or login_url
+  - dest_dir
+  - dest_filename
+  - password_env = QAD_PASSWORD
+  - options.report_type
+  - options.domain
+  - options.report_url or options.report_url_key
+  - options.filename_prefix
+  - options.filters as JSON or structured config
+  - options.page_loading_timeout_seconds
+  - options.export_wait_timeout_seconds
+  - options.inbox_poll_minutes
+
+Acceptance criteria:
+- No hardcoded password remains.
+- Login/session handling stays centralized in `QADDownloader`.
+- Browser launches once per batch.
+- Domain switching is reusable.
+- Export/inbox polling is reusable.
+- Backlog, GL Transaction, and Revenue behavior is preserved.
+- Each failed report returns a failed `DownloadResult` without crashing the whole batch unless the browser session becomes unusable.
+- Code should be clean, typed, and easy to extend for future QAD reports.
+
+Please produce:
+1. The proposed file/module structure.
+2. The refactored Python code.
+3. Any changes needed in settings/config.
+4. A migration note mapping each old `main_*.py` script to the new config-driven report rows.
+5. A short test plan for validating each report type.
