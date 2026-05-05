@@ -10,39 +10,63 @@ from __future__ import annotations
 import logging
 import time
 
-from playwright.sync_api import Locator, Page
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from playwright.sync_api import expect
+from playwright.sync_api import Locator, Page, expect
 
 from src.downloaders.qad.exceptions import QADFileDownloadError
 from src.downloaders.qad.timeouts import QADTimeouts
 
 LOGGER = logging.getLogger(__name__)
 
-# Combined CSS selector for all known QAD/Kendo loading overlays.
-_LOADING_MASK = (
-    ".k-loading-mask, .q-loading, .q-busy-indicator, .k-loading-image"
-)
+# Top-level loading overlays only.
+# .k-loading-image is intentionally excluded: it is always a child of
+# .k-loading-mask, so a selector that includes both matches parent + child
+# simultaneously, which violates Playwright strict mode (resolved to N elements).
+_LOADING_OVERLAY = ".k-loading-mask, .q-loading, .q-busy-indicator"
+
+# Loading mask scoped to the main browse data grid.
+# Scoping prevents unrelated page-level spinners from interfering and
+# ensures the selector resolves to exactly one element inside the grid.
+_GRID_LOADING_MASK = "#kGrid_BrowseDataGrid .k-loading-mask"
 
 # Default CSS selectors used to count grid data rows.
 _DEFAULT_GRID_SELECTORS: list[str] = ["tr.k-master-row"]
 
 
 # ---------------------------------------------------------------------------
-# Loading-mask wait
+# Loading-mask waits
 # ---------------------------------------------------------------------------
 
 def wait_no_qad_loading(page: Page, timeout: int) -> None:
     """
     Block until all visible QAD/Kendo loading overlays have disappeared.
 
-    Silently ignores a timeout — callers that need stricter behaviour should
-    check the result themselves.
+    Uses expect().to_have_count(0) with :visible so multiple simultaneous
+    overlays are handled without strict-mode violations. Silently ignores
+    a timeout — callers that need stricter behaviour should check the result
+    themselves.
     """
     try:
-        page.locator(_LOADING_MASK).wait_for(state="hidden", timeout=timeout)
-    except PlaywrightTimeoutError:
-        LOGGER.debug("wait_no_qad_loading: loading mask still present after %dms", timeout)
+        expect(
+            page.locator(f"{_LOADING_OVERLAY}:visible")
+        ).to_have_count(0, timeout=timeout)
+    except AssertionError:
+        LOGGER.debug("wait_no_qad_loading: overlay still visible after %dms", timeout)
+
+
+def wait_for_grid_ready(page: Page, timeout: int) -> None:
+    """
+    Wait for the BrowseDataGrid loading mask specifically to disappear.
+
+    Scoping to #kGrid_BrowseDataGrid isolates the grid's own loading mask
+    from unrelated page-level spinners and eliminates strict-mode violations.
+    Silently ignores a timeout.
+    """
+    try:
+        expect(
+            page.locator(f"{_GRID_LOADING_MASK}:visible")
+        ).to_have_count(0, timeout=timeout)
+    except AssertionError:
+        LOGGER.debug("wait_for_grid_ready: grid mask still visible after %dms", timeout)
 
 
 # ---------------------------------------------------------------------------
