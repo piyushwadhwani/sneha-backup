@@ -26,7 +26,7 @@ class QADDownloader(BaseDownloader):
     MICROSOFT_PASSWORD_SELECTOR = "input#i0118, input[name='passwd']"
     MICROSOFT_SUBMIT_SELECTOR = "input#idSIButton9"
     QAD_LOGGED_IN_SELECTOR = (
-        "li#kMenuUserInfo_mn_active, [data-id='userMenuItem'], [data-id='logoutMenuItem']"
+        "#kMenuWebShell"
     )
 
     def __init__(self, config: DownloadConfig):
