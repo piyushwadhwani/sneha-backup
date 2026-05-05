@@ -548,9 +548,8 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
     Args:
         month: YYYY-MM
         config: loaded from config_loader.load_settings()
-        files: optional list of file keys to download
-               e.g. ["revenue", "order_backlog"]
-               If None, download all three files.
+        files: optional list of file keys to download.
+            If None, download enabled download source keys only.
 
     Returns DownloadSummary with results for each file.
     """
@@ -574,7 +573,15 @@ def run_download(month: str, config: dict, files: list[str] | None = None) -> Do
     extra_keys = [k for k in download_sources if k not in file_map]
     all_known_keys = list(file_map.keys()) + extra_keys
 
-    target_files = files if files else all_known_keys
+    if files:
+        target_files = files
+    else:
+        # Default behavior: only process enabled download source entries.
+        target_files = [
+            file_key
+            for file_key in all_known_keys
+            if bool((download_sources.get(file_key) or {}).get("enabled", False))
+        ]
 
     ordered_keys: list[str] = []
     results_by_key: dict[str, DownloadResult] = {}
@@ -785,15 +792,51 @@ if __name__ == "__main__":
     parser.add_argument(
         "--file",
         nargs="+",
-        choices=["revenue", "order_backlog", "gl_transactions"],
-        help="Download specific files only. Default: all three.",
+        help=(
+            "Download specific file key(s) only, e.g. revenue order_backlog "
+            "or any custom key from Download Sources."
+        ),
+    )
+    parser.add_argument(
+        "--qad-report",
+        "--qad_report",
+        dest="qad_report",
+        help=(
+            "Download exactly one qad_report by file key from Download Sources. "
+            "Cannot be combined with --file."
+        ),
     )
     args = parser.parse_args()
 
     config = load_settings()
+    selected_files = args.file
+
+    if args.qad_report:
+        if args.file:
+            parser.error("Use either --file or --qad-report, not both.")
+
+        download_sources = config.get("download_sources", {})
+        src_cfg = download_sources.get(args.qad_report)
+
+        if src_cfg is None:
+            available_reports = sorted(
+                key for key, cfg in download_sources.items() if str(cfg.get("source_type", "")) == "qad_report"
+            )
+            available_msg = ", ".join(available_reports) if available_reports else "none"
+            parser.error(
+                f"Unknown qad_report key '{args.qad_report}'. Available qad_report keys: {available_msg}."
+            )
+
+        if str(src_cfg.get("source_type", "")) != "qad_report":
+            parser.error(
+                f"File key '{args.qad_report}' is source_type='{src_cfg.get('source_type')}', not 'qad_report'."
+            )
+
+        selected_files = [args.qad_report]
+
     patch_download_month_paths(config, args.month)
 
-    summary = run_download(args.month, config, files=args.file)
+    summary = run_download(args.month, config, files=selected_files)
 
     print(f"\n  Overall status: {summary.overall_status}")
     if summary.overall_status == "all_manual":
