@@ -95,6 +95,13 @@ class QADReportDownloader(QADDownloader):
         )
         page.locator("#workspaceListDropdown").wait_for(state="visible", timeout=30000)
 
+    def wait_for_grid_ready(self, page: Page, timeout_ms: int = 30000) -> None:
+        """Wait for the browse grid to finish loading."""
+        page.locator(".k-loading-mask, .q-loading, .q-busy-indicator").wait_for(
+            state="hidden", timeout=timeout_ms
+        )
+        LOGGER.debug("Browse grid ready")
+
     def go_to_domain(self, page: Page, domain_name: str) -> None:
         self.close_inbox_if_open(page)
         self.wait_qad_shell_ready(page)
@@ -487,6 +494,14 @@ class QADReportDownloader(QADDownloader):
             wait_sec = max(post_search_wait_ms / 1000, 5)
             LOGGER.info("Waiting %.0fs for %s search results", wait_sec, report_type)
             page.wait_for_timeout(int(wait_sec * 1000))
+        
+        try:
+            self.wait_for_grid_ready(page, timeout_ms=post_search_wait_ms)
+        except PlaywrightTimeoutError:
+            LOGGER.warning(
+                "Grid ready indicator timed out after %dms; proceeding",
+                post_search_wait_ms,
+            )
 
     # ------------------------------------------------------------------
     # Core download implementation
