@@ -17,6 +17,20 @@
                 "--qad-report",
                 "backlog_hsiocan"
             ]
+        },
+        {
+            "name": "Debug download itemcost_hsiochn",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "itemcost_hsiochn"
+            ]
         }
     ]
 }
