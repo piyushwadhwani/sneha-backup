@@ -5,7 +5,7 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Debug download backlog_hsiocan",
+            "name": "backlog_hsiocan",
             "type": "debugpy",
             "request": "launch",
             "python": "${workspaceFolder}/.venv/Scripts/python.exe",
@@ -19,7 +19,7 @@
             ]
         },
         {
-            "name": "Debug download itemcost_hsiochn",
+            "name": "itemcost_hsiochn",
             "type": "debugpy",
             "request": "launch",
             "python": "${workspaceFolder}/.venv/Scripts/python.exe",

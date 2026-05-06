@@ -115,10 +115,34 @@ _GL_TRANSACTION_SPEC = QADReportSpec(
     excel_export=True,
 )
 
+
+_ITEM_COST_SPEC = QADReportSpec(
+    report_type="item_cost",
+    url_option_key="item_cost_url",
+    page_anchor_selector="#browseAdvanceSearchPopup",
+    domains=[
+        # QADReportDomain("HSIOUSA, 6011", "HSIOUSA_GL_TRANSACTIONS"),
+        # QADReportDomain("HSIOCAN, 6978", "HSIOCAN_GL_TRANSACTIONS"),
+    ],
+    clear_filters=True,
+    filters=[
+        # QADFilter(
+        #     field_name="Cost Set",
+        #     operator="range",
+        #     value1="{report_month}",
+        #     value2="{report_month}",
+        #     numeric=True,
+        # ),
+    ],
+    excel_export=True,
+)
+
+
 _BUILT_IN_SPECS: dict[str, QADReportSpec] = {
     "revenue":        _REVENUE_SPEC,
     "backlog":        _BACKLOG_SPEC,
     "gl_transaction": _GL_TRANSACTION_SPEC,
+    "item_cost": _ITEM_COST_SPEC
 }
 
 
@@ -147,7 +171,7 @@ def resolve_report_spec(
     report_type = options.get("report_type", "").strip()
     if not report_type:
         raise QADFileDownloadError(
-            "options.report_type is required (revenue | backlog | gl_transaction)."
+            "options.report_type is required (revenue | backlog | gl_transaction| item_cost)."
         )
 
     base = _BUILT_IN_SPECS.get(report_type)
