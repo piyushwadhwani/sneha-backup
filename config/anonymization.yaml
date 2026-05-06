@@ -1,0 +1,27 @@
+masking:
+  customer_prefix: "CUSTOMER"
+  user_prefix: "USER"
+  invoice_prefix: "INV"
+  order_prefix: "SO"
+  item_prefix: "ITEM"
+  location_prefix: "LOC"
+  costset_prefix: "COSTSET"
+  id_width: 4
+  order_id_width: 6
+
+numeric:
+  qty_min: 10
+  qty_max: 5000
+  price_usd_min: 0.10
+  price_usd_max: 500.00
+  cost_ratio_min: 0.50
+  cost_ratio_max: 0.90
+  decimal_places: 2
+  fx_rate: 1.35
+
+output:
+  base_dir: "data/anonymized_raw_temp"
+  overwrite: false
+  filename_prefix: "anonymized_"
+
+log_dir: "logs/anonymize"

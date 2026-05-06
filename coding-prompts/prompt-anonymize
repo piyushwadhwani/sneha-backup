@@ -1,0 +1,236 @@
+Create a standalone Data Anonymization package that is completely separate from the main application codebase.
+
+Objective:
+Build a reusable anonymization module that processes invoice, order, customer, and cost-set data files and generates anonymized output files for non-production usage such as testing, analytics, demos, and development.
+
+Architecture Requirements:
+1. Create a completely separate package/module for anonymization.
+2. Add a separate menu option named:
+   “Data Anonymization”
+3. The anonymization module must NOT be part of the main business workflow.
+4. The anonymization logic must NOT modify the original source files.
+5. Generate new anonymized output files only.
+6. Maintain original file structure, column order, delimiters, and data types wherever possible.
+7. Make the anonymization reusable and configuration-driven.
+
+Output Path Requirements:
+- Store all anonymized files under:
+
+  data/anonymized_raw_temp/<month>/
+
+- <month> must be dynamically generated in YYYYMM format.
+- Example:
+  data/anonymized_raw_temp/202501/
+  data/anonymized_raw_temp/202502/
+
+Output Filename Format:
+- anonymized_<original_filename>
+
+Example:
+- data/anonymized_raw_temp/202501/anonymized_invoice_data.csv
+
+Additional Output Rules:
+- Automatically create folders if they do not exist.
+- Do not overwrite existing files unless overwrite=true flag is enabled.
+- Log the final output path after processing.
+
+--------------------------------------------------
+INVOICE / ORDER DATA ANONYMIZATION
+--------------------------------------------------
+
+Columns to anonymize:
+- EndCust
+- Bill To
+- Customer Name
+- Customer PO
+- Sales Order
+- Invoice Number
+- ShipTo
+- ShipToCust
+- Shipto Country
+- ShipTo City
+- User ID
+- Remarks
+- Customer Item
+- Item Number
+- PN_NoHyphen
+- EMT Supplier
+- EMT_SUPPLIER2
+
+Columns to preserve:
+- INV_YYYYMM
+- Inv Date
+- ORD_YYYYMM
+- Ord Date
+- Cust Type
+- Order Line
+- Line
+- Ord_Type
+- PC
+- PG
+- Item Group
+- Description
+- Site
+- EMT Type
+- Item Added
+- Design Group
+- Exch Rates
+- Domain
+- Currency(Original)
+
+Numeric value anonymization:
+Convert the following numeric columns into sensible synthetic values:
+
+- Qty Invoiced
+- Ext Inv Val(USD)
+- Price(USD)
+- Std Cost(USD)
+- EXT GM(USD)
+- Ext Inv Val(OriginalCurrency)
+- Price(OriginalCurrency)
+- Std Cost(OriginalCurrency)
+- EXT GM(OriginalCurrency)
+
+Numeric conversion rules:
+- Do not retain original numeric values.
+- Generate realistic synthetic business values.
+- Preserve realistic relationships between fields.
+- Ensure:
+
+  Ext Inv Val = Qty Invoiced × Price
+
+- Ensure:
+
+  EXT GM = Ext Inv Val − Std Cost total
+
+- Preserve consistency between USD and OriginalCurrency values.
+- Preserve decimals, precision, and numeric formatting.
+- Avoid negative values unless source values were negative.
+- Keep anonymization deterministic so the same source row always maps consistently.
+- Do not expose internal mappings or formulas in outputs.
+
+--------------------------------------------------
+COST SET DATA ANONYMIZATION
+--------------------------------------------------
+
+Support anonymization for cost-set files with these columns:
+
+- Cost Set
+- Cost Set Type
+- Item
+- Description 1
+- Site
+- Cost Total
+- Cost Update
+- Material TL
+- Labor TL
+- Burden TL
+- Overhead TL
+- Subcontract TL
+- Material LL
+- Labor LL
+- Burden LL
+- Overhead LL
+- Subcontract LL
+
+Fields to anonymize:
+- Cost Set
+- Item
+- Description 1
+- Site
+
+Numeric cost fields to convert into synthetic values:
+- Cost Total
+- Material TL
+- Labor TL
+- Burden TL
+- Overhead TL
+- Subcontract TL
+- Material LL
+- Labor LL
+- Burden LL
+- Overhead LL
+- Subcontract LL
+
+Cost anonymization rules:
+- Replace original cost values with realistic synthetic values.
+- Preserve numeric formatting and decimal precision.
+- Keep Cost Total internally consistent with component cost fields.
+- Preserve Cost Set Type and Cost Update unless flagged as sensitive.
+- Maintain original column structure and order.
+
+--------------------------------------------------
+GENERAL ANONYMIZATION RULES
+--------------------------------------------------
+
+- Replace customer names with deterministic fake IDs such as:
+  CUSTOMER_0001
+
+- Replace users with:
+  USER_0001
+
+- Replace invoices/orders with:
+  INV_000001
+  SO_000001
+
+- Replace locations with generalized or synthetic locations.
+- Use deterministic anonymization so identical input values always map consistently.
+- Store mappings internally only if necessary.
+- Never expose mappings in outputs.
+
+--------------------------------------------------
+CONFIGURATION REQUIREMENTS
+--------------------------------------------------
+
+Create:
+1. Separate anonymization package/module
+2. Separate menu entry
+3. Configurable anonymization settings file
+4. Reusable anonymization service
+5. Mapping strategy utilities
+6. Batch processing support
+7. Logging framework
+8. Error handling framework
+9. Unit tests
+
+--------------------------------------------------
+ERROR HANDLING
+--------------------------------------------------
+
+Handle:
+- Missing columns
+- Invalid file formats
+- Empty files
+- Corrupt rows
+- Invalid numeric values
+- Encoding issues
+
+--------------------------------------------------
+LOGGING REQUIREMENTS
+--------------------------------------------------
+
+Log:
+- Source filename
+- Row count processed
+- Columns anonymized
+- Output filename
+- Output path
+- Processing duration
+- Error details
+- Processing status
+
+--------------------------------------------------
+DELIVERABLES
+--------------------------------------------------
+
+Provide:
+- Fully separated anonymization package
+- Separate UI/menu integration
+- Config-driven anonymization engine
+- Deterministic masking utilities
+- Numeric synthetic data generator
+- Batch file processing
+- Sample input/output examples
+- Unit tests
+- Documentation
+- Deployment instructions

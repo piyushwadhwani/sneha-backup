@@ -280,6 +280,9 @@ def _print_menu() -> None:
     print("  9. Change month")
     print("  10. Exit")
     print()
+    print(Fore.CYAN + "  --- Tools ---" + Style.RESET_ALL)
+    print("  11. Data Anonymization    (generate anonymized output files)")
+    print()
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +514,85 @@ def _menu_open_output(config: dict) -> None:
         print(Fore.RED + f"Could not open folder: {exc}")
 
 
+def _menu_anonymize(config: dict) -> None:
+    """Launch the Data Anonymization tool (completely separate from the pipeline)."""
+    month_yyyymm = config["month"].replace("-", "")  # YYYY-MM -> YYYYMM
+    raw_temp_dir = config["paths"].get("raw_temp_month_dir", "")
+    raw_dir = config["paths"].get("raw_month_dir", "")
+
+    print()
+    print(Fore.CYAN + "  Data Anonymization" + Style.RESET_ALL)
+    print("  Generates anonymized copies of source files for non-production use.")
+    print(f"  Output will be written to: data/anonymized_raw_temp/{month_yyyymm}/")
+    print()
+    print(f"  1. Anonymize files from raw_temp  ({raw_temp_dir})")
+    print(f"  2. Anonymize files from raw        ({raw_dir})")
+    print("  3. Enter custom source path")
+    print("  4. Back")
+
+    choice = input("\n  Select source (1-4): ").strip()
+    if choice == "4":
+        return
+    if choice == "1":
+        source_dir = raw_temp_dir
+    elif choice == "2":
+        source_dir = raw_dir
+    elif choice == "3":
+        source_dir = input("  Enter source directory path: ").strip()
+    else:
+        print(Fore.YELLOW + "  Invalid choice.")
+        return
+
+    if not source_dir:
+        print(Fore.YELLOW + "  No source directory specified.")
+        return
+
+    overwrite_ans = input("  Overwrite existing anonymized files? (yes/no) [no]: ").strip().lower()
+    overwrite = overwrite_ans == "yes"
+
+    print()
+    try:
+        # Import lazily — anonymize package is completely independent
+        import sys as _sys
+        from pathlib import Path as _Path
+        _repo_root = str(_Path(__file__).resolve().parent.parent)
+        if _repo_root not in _sys.path:
+            _sys.path.insert(0, _repo_root)
+
+        from anonymize.config import AnonymizationConfig
+        from anonymize.engine import AnonymizationEngine
+        from anonymize.utils.logger import setup_anonymize_logger
+
+        anon_config = AnonymizationConfig.default()
+        anon_config.output.overwrite = overwrite
+
+        logger = setup_anonymize_logger(anon_config.log_dir, month_yyyymm)
+        engine = AnonymizationEngine(anon_config, logger)
+        summary = engine.run(_Path(source_dir), month_yyyymm)
+
+        if summary.overall_status == "no_files":
+            print(Fore.YELLOW + f"  No files found in: {source_dir}")
+        else:
+            print()
+            if summary.overall_status == "complete":
+                print(Fore.GREEN + f"  Anonymization complete.")
+            elif summary.overall_status == "partial":
+                print(Fore.YELLOW + f"  Anonymization partial ({len(summary.failed)} file(s) failed).")
+            else:
+                print(Fore.RED + f"  Anonymization failed.")
+
+            print(Fore.GREEN + f"  Output: {summary.output_dir}")
+            print(f"  {len(summary.succeeded)} success  {len(summary.failed)} failed  {len(summary.skipped)} skipped")
+
+    except ImportError as exc:
+        print(Fore.RED + f"  Could not load anonymization package: {exc}")
+        print(Fore.RED + "  Ensure the anonymize/ package exists at the project root.")
+    except Exception as exc:
+        print(Fore.RED + f"  Anonymization error: {exc}")
+
+    input("\n  Press Enter to return to menu.")
+
+
 def _menu_change_month(config: dict) -> None:
     settings = "config/settings.xlsx"
     print(f"Opening {settings}. Change the Report Month and save, then press Enter.")
@@ -554,7 +636,7 @@ def _cmd_menu() -> None:
         _print_menu()
 
         try:
-            choice = input("Enter choice (1-10): ").strip()
+            choice = input("Enter choice (1-11): ").strip()
         except (KeyboardInterrupt, EOFError):
             print()
             break
@@ -579,8 +661,10 @@ def _cmd_menu() -> None:
             _menu_change_month(config)
         elif choice == "10":
             break
+        elif choice == "11":
+            _menu_anonymize(config)
         else:
-            print(Fore.YELLOW + "Invalid choice. Enter a number from 1 to 10.")
+            print(Fore.YELLOW + "Invalid choice. Enter a number from 1 to 11.")
 
 
 @cli.command(name="download")
@@ -845,6 +929,52 @@ def _cmd_config_show(settings_file: str) -> None:
         sys.exit(1)
 
 
+@cli.command(name="anonymize")
+@click.option("--month", required=False, help="Month in YYYY-MM format (defaults to config month).")
+@click.option("--source", required=False, help="Source directory. Defaults to raw_temp for the month.")
+@click.option("--overwrite", is_flag=True, default=False, help="Overwrite existing anonymized files.")
+def _cmd_anonymize(month: "str | None", source: "str | None", overwrite: bool) -> None:
+    """Generate anonymized copies of source files for non-production use."""
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _repo_root = str(_Path(__file__).resolve().parent.parent)
+    if _repo_root not in _sys.path:
+        _sys.path.insert(0, _repo_root)
+
+    try:
+        from anonymize.config import AnonymizationConfig
+        from anonymize.engine import AnonymizationEngine
+        from anonymize.utils.logger import setup_anonymize_logger
+    except ImportError as exc:
+        print(Fore.RED + f"Error: could not import anonymize package — {exc}")
+        sys.exit(1)
+
+    try:
+        config = load_settings()
+    except ConfigError as exc:
+        print(Fore.RED + f"Config error: {exc}")
+        sys.exit(1)
+
+    effective_month = month or config["month"]
+    month_yyyymm = effective_month.replace("-", "")
+    source_dir = _Path(source) if source else _Path(config["paths"]["raw_temp_month_dir"])
+
+    anon_config = AnonymizationConfig.default()
+    anon_config.output.overwrite = overwrite
+
+    logger = setup_anonymize_logger(anon_config.log_dir, month_yyyymm)
+    engine = AnonymizationEngine(anon_config, logger)
+    summary = engine.run(source_dir, month_yyyymm)
+
+    click.echo(f"\nStatus : {summary.overall_status}")
+    click.echo(f"Output : {summary.output_dir}")
+    click.echo(f"Files  : {len(summary.succeeded)} success  {len(summary.failed)} failed  {len(summary.skipped)} skipped")
+
+    if summary.failed:
+        sys.exit(1)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -881,6 +1011,7 @@ def main(argv: "list[str] | None" = None) -> int:
         "status",
         "menu",
         "config",
+        "anonymize",
     }
     if not args or args[0] not in known_commands:
         args = ["menu"] + [a for a in args if a not in {"--help", "-h"}]
