@@ -187,7 +187,16 @@ def resolve_report_spec(
     clear_filters = _parse_bool(options.get("clear_filters"), base.clear_filters)
     excel_export = _parse_bool(options.get("excel_export"), base.excel_export)
 
-    # Substitute {report_month} placeholder.
+    # Filters: use options.filters (JSON from settings.xlsx) when present,
+    # falling back to the built-in spec filters.  This allows per-row filter
+    # configuration without touching Python code.
+    raw_filters_json = options.get("filters", "").strip()
+    if raw_filters_json:
+        source_filters = _parse_filters_json(raw_filters_json)
+    else:
+        source_filters = base.filters
+
+    # Substitute {report_month} placeholder in all filter values.
     yyyymm = (month or "").replace("-", "")[:6]
     resolved_filters = [
         QADFilter(
@@ -197,7 +206,7 @@ def resolve_report_spec(
             value2=f.value2.replace("{report_month}", yyyymm) if yyyymm else f.value2,
             numeric=f.numeric,
         )
-        for f in base.filters
+        for f in source_filters
     ]
 
     return QADReportSpec(
@@ -209,6 +218,54 @@ def resolve_report_spec(
         clear_filters=clear_filters,
         excel_export=excel_export,
     )
+
+
+def _parse_filters_json(raw: str) -> list[QADFilter]:
+    """
+    Parse a JSON filter array from settings.xlsx into QADFilter objects.
+
+    Expected format (value of options.filters in Download Sources sheet):
+      [{"field_name": "Cost Set", "operator": "equals", "value1": "STD",
+        "value2": "", "numeric": false}]
+
+    Unknown keys are ignored. Missing keys fall back to QADFilter defaults.
+    Raises QADFileDownloadError if the JSON is malformed.
+    """
+    import json
+
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise QADFileDownloadError(
+            f"options.filters is not valid JSON: {exc}\nValue: {raw!r}"
+        ) from exc
+
+    if not isinstance(items, list):
+        raise QADFileDownloadError(
+            "options.filters must be a JSON array, e.g. [{...}, {...}]"
+        )
+
+    filters: list[QADFilter] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise QADFileDownloadError(
+                f"options.filters[{i}] must be an object with field_name, operator, etc."
+            )
+        field_name = str(item.get("field_name", "")).strip()
+        if not field_name:
+            raise QADFileDownloadError(
+                f"options.filters[{i}] is missing 'field_name'."
+            )
+        filters.append(
+            QADFilter(
+                field_name=field_name,
+                operator=str(item.get("operator", "equals")).strip(),
+                value1=str(item.get("value1", "")).strip(),
+                value2=str(item.get("value2", "")).strip(),
+                numeric=bool(item.get("numeric", False)),
+            )
+        )
+    return filters
 
 
 def _parse_bool(value: Optional[str], default: bool) -> bool:

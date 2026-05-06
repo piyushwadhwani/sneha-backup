@@ -285,40 +285,60 @@ def _print_error(exc: Exception) -> None:
     print(Fore.RED + f"\nError: {exc}")
 
 
+def _item_cost_keys(config: dict) -> list[str]:
+    """Return all enabled download-source keys whose report_type is item_cost."""
+    sources = config.get("download_sources", {})
+    return [
+        k for k, v in sources.items()
+        if (v.get("options") or {}).get("report_type") == "item_cost"
+    ]
+
+
 def _menu_download(config: dict) -> None:
     from src.download import run_download
 
     month = config["month"]
+    item_cost_keys = _item_cost_keys(config)
+
     print()
     print("  Download options")
     print("  1. All files")
     print("  2. Revenue only")
     print("  3. Order backlog only")
     print("  4. GL transactions only")
-    print("  5. Run download test script")
-    print("  6. Back")
+    print(f"  5. Item cost only  ({len(item_cost_keys)} source(s) configured)")
+    print("  6. Run download test script")
+    print("  7. Back")
 
-    choice = input("\n  Select download option (1-6): ").strip()
+    choice = input("\n  Select download option (1-7): ").strip()
     file_selection = {
         "1": None,
         "2": ["revenue"],
         "3": ["order_backlog"],
         "4": ["gl_transactions"],
+        "5": item_cost_keys if item_cost_keys else [],
     }
 
-    if choice == "6":
+    if choice == "7":
         return
 
-    if choice == "5":
+    if choice == "5" and not item_cost_keys:
+        print(Fore.YELLOW + "No item_cost sources configured in Download Sources sheet.")
+        input("\n  Press Enter to return to menu.")
+        return
+
+    if choice == "6":
         test_choice = input(
-            "  Test target (all/revenue/order_backlog/gl_transactions): "
+            "  Test target (all/revenue/order_backlog/gl_transactions/item_cost): "
         ).strip().lower()
-        test_files = {
+        test_files_map = {
             "all": [],
             "revenue": ["revenue"],
             "order_backlog": ["order_backlog"],
             "gl_transactions": ["gl_transactions"],
-        }.get(test_choice)
+            "item_cost": item_cost_keys,
+        }
+        test_files = test_files_map.get(test_choice)
         if test_files is None:
             print(Fore.YELLOW + "Invalid test target. Returning to menu.")
             input("\n  Press Enter to return to menu.")
@@ -564,11 +584,14 @@ def _cmd_menu() -> None:
     "--file",
     "files",
     multiple=True,
-    type=click.Choice(["revenue", "order_backlog", "gl_transactions"]),
-    help="Download specific files only. Repeat for multiple.",
+    help=(
+        "Download specific source key(s) only. Repeat for multiple. "
+        "Use any key from the Download Sources sheet, e.g. --file revenue "
+        "--file itemcost_hsiochn. Omit to download all enabled sources."
+    ),
 )
 def _cmd_download(month: str | None, files: tuple[str, ...]) -> None:
-    """Download QAD raw files from configured sources into raw_temp."""
+    """Download raw files from configured sources into raw_temp."""
     from src.download import patch_download_month_paths, run_download
 
     try:
