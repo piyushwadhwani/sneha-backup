@@ -19,6 +19,76 @@
             ]
         },
         {
+            "name": "backlog_hsiousa",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "backlog_hsiousa"
+            ]
+        },
+                {
+            "name": "revenue_hsiousa",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "revenue_hsiousa"
+            ]
+        },
+        {
+            "name": "revenue_hsiocan",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "revenue_hsiocan"
+            ]
+        },
+        {
+            "name": "revenue_hsiochn",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "revenue_hsiochn"
+            ]
+        },
+        {
+            "name": "revenue_hsiocfc",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "revenue_hsiocfc"
+            ]
+        },
+        {
             "name": "itemcost_hsiochn",
             "type": "debugpy",
             "request": "launch",
