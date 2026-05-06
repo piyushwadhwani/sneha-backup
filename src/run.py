@@ -22,9 +22,14 @@ if __package__ in {None, ""}:
     from src.promote import PromoteError, run_promote
     from src.report import run_report
     from src.snapshot import SnapshotExistsError, run_snapshot
-    from src.transform import run_transform
     from src.utils import format_table, list_finalized_months, setup_logger
     from src.validate import ValidationFailedError, ValidationRunner
+    
+    # Try SQLMesh first; fall back to transform.py if needed
+    try:
+        from src.run_sqlmesh import run_sqlmesh_transform as run_transform
+    except ImportError:
+        from src.transform import run_transform
 else:
     from .config_loader import ConfigError, load_settings
     from .export import run_export
@@ -33,9 +38,14 @@ else:
     from .promote import PromoteError, run_promote
     from .report import run_report
     from .snapshot import SnapshotExistsError, run_snapshot
-    from .transform import run_transform
     from .utils import format_table, list_finalized_months, setup_logger
     from .validate import ValidationFailedError, ValidationRunner
+    
+    # Try SQLMesh first; fall back to transform.py if needed
+    try:
+        from .run_sqlmesh import run_sqlmesh_transform as run_transform
+    except ImportError:
+        from .transform import run_transform
 
 init(autoreset=True)
 

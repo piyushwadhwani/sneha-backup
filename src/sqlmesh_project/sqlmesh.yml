@@ -1,0 +1,24 @@
+project: reporting_automation
+description: "Monthly reporting ETL with versioned SQL models"
+
+model_defaults:
+  dialect: duckdb
+  materialization: table
+  on_destructive_change: allow
+  storage_format: parquet
+
+environments:
+  dev:
+    this: dev_models
+    console: true
+  staging:
+    this: staging_models
+  prod:
+    this: prod_models
+
+default_environment: dev
+
+variables:
+  report_month: "2025-01"
+  fx_rate: 1.35
+  excel_data_sheet: "Sheet1"
