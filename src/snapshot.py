@@ -30,6 +30,10 @@ REQUIRED_MAPPING_FILES = [
     "site_mapping.xlsx",
 ]
 
+OPTIONAL_MAPPING_FILES = [
+    "ItemGroupMapping.xlsx",
+]
+
 
 def _resolve_mappings_current(config: dict) -> Path:
     paths = config["paths"]
@@ -51,6 +55,8 @@ def _row_count(workbook_path: Path) -> int:
     workbook = load_workbook(workbook_path, read_only=True, data_only=True)
     try:
         worksheet = workbook.active
+        if worksheet is None:
+            return 0
         return max(worksheet.max_row - 1, 0)
     finally:
         workbook.close()
@@ -114,7 +120,12 @@ def run_snapshot(month: str, config: dict) -> dict:
     snapshot_timestamp = datetime.now().isoformat(timespec="seconds")
     files_meta: dict[str, dict[str, int | str]] = {}
 
-    for file_name in REQUIRED_MAPPING_FILES:
+    files_to_snapshot = list(REQUIRED_MAPPING_FILES)
+    for file_name in OPTIONAL_MAPPING_FILES:
+        if (src_dir / file_name).is_file():
+            files_to_snapshot.append(file_name)
+
+    for file_name in files_to_snapshot:
         source_path = src_dir / file_name
         destination_path = snap_dir / file_name
         shutil.copy2(source_path, destination_path)

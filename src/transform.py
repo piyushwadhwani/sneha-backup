@@ -19,6 +19,67 @@ else:
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def _quote_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def _sanitize_column_name(name: str) -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9]+", "_", str(name).strip().lower())
+    sanitized = re.sub(r"_+", "_", sanitized).strip("_")
+    if not sanitized:
+        sanitized = "col"
+    if sanitized[0].isdigit():
+        sanitized = f"col_{sanitized}"
+    return sanitized
+
+
+def _table_columns(con: duckdb.DuckDBPyConnection, table_name: str) -> list[str]:
+    rows = con.execute(f"PRAGMA table_info({_sql_literal(table_name)})").fetchall()
+    return [str(row[1]) for row in rows]
+
+
+def _create_sanitized_view(
+    con: duckdb.DuckDBPyConnection,
+    source_view: str,
+    target_view: str,
+) -> dict[str, str]:
+    columns = _table_columns(con, source_view)
+    aliases: list[str] = []
+    used: dict[str, int] = {}
+    col_map: dict[str, str] = {}
+
+    for original in columns:
+        base = _sanitize_column_name(original)
+        suffix = used.get(base, 0)
+        alias = base if suffix == 0 else f"{base}_{suffix + 1}"
+        used[base] = suffix + 1
+        aliases.append(f"{_quote_identifier(original)} AS {_quote_identifier(alias)}")
+        col_map[original] = alias
+
+    con.execute(f"DROP VIEW IF EXISTS {_safe_identifier(target_view)}")
+    con.execute(
+        f"CREATE VIEW {_safe_identifier(target_view)} AS SELECT {', '.join(aliases)} "
+        f"FROM {_safe_identifier(source_view)}"
+    )
+    return col_map
+
+
+def _first_existing_column(columns: list[str], candidates: tuple[str, ...]) -> str | None:
+    index = {name.lower(): name for name in columns}
+    for candidate in candidates:
+        hit = index.get(candidate.lower())
+        if hit:
+            return hit
+    return None
+
+
+def _trimmed_column_expr(columns: list[str], candidates: tuple[str, ...], default: str = "NULL") -> str:
+    col = _first_existing_column(columns, candidates)
+    if col is None:
+        return default
+    return f"NULLIF(TRIM(CAST({_quote_identifier(col)} AS VARCHAR)), '')"
+
+
 @dataclass
 class TransformResult:
     con: object
@@ -40,7 +101,11 @@ def _safe_identifier(value: str) -> str:
 
 
 def _register_table(result: TransformResult, con: duckdb.DuckDBPyConnection, table_name: str) -> None:
-    count = con.execute(f"SELECT COUNT(*) FROM {_safe_identifier(table_name)}").fetchone()[0] or 0
+    count = _fetch_scalar(
+        con,
+        f"SELECT COUNT(*) FROM {_safe_identifier(table_name)}",
+        default=0,
+    ) or 0
     if table_name not in result.table_names:
         result.table_names.append(table_name)
     result.row_counts[table_name] = int(count)
@@ -51,15 +116,29 @@ def _register_view(result: TransformResult, view_name: str) -> None:
         result.view_names.append(view_name)
 
 
+def _fetch_scalar(
+    con: duckdb.DuckDBPyConnection,
+    query: str,
+    params: list[Any] | None = None,
+    default: Any = None,
+) -> Any:
+    row = con.execute(query, params or []).fetchone()
+    if not row:
+        return default
+    return row[0]
+
+
 def _table_has_column(con: duckdb.DuckDBPyConnection, table_name: str, column_name: str) -> bool:
     rows = con.execute(f"PRAGMA table_info({_sql_literal(table_name)})").fetchall()
     return any(row[1] == column_name for row in rows)
 
 
 def _coalesce_sum(con: duckdb.DuckDBPyConnection, table_name: str, column_name: str) -> float:
-    value = con.execute(
-        f"SELECT COALESCE(SUM({_safe_identifier(column_name)}), 0) FROM {_safe_identifier(table_name)}"
-    ).fetchone()[0]
+    value = _fetch_scalar(
+        con,
+        f"SELECT COALESCE(SUM({_safe_identifier(column_name)}), 0) FROM {_safe_identifier(table_name)}",
+        default=0,
+    )
     return float(value or 0)
 
 
@@ -70,13 +149,16 @@ def _collect_unmapped_warnings(con: duckdb.DuckDBPyConnection, result: Transform
         ("curated_gl", "account_code"),
     ]
     for table_name, sample_col in checks:
-        count = con.execute(
-            f"SELECT COUNT(*) FROM {_safe_identifier(table_name)} WHERE mapping_status = 'UNMAPPED'"
-        ).fetchone()[0]
+        count = _fetch_scalar(
+            con,
+            f"SELECT COUNT(*) FROM {_safe_identifier(table_name)} WHERE mapping_status = 'UNMAPPED'",
+            default=0,
+        )
         if not count:
             continue
 
-        sample = con.execute(
+        sample = _fetch_scalar(
+            con,
             f"""
             SELECT STRING_AGG(CAST({_safe_identifier(sample_col)} AS VARCHAR), ', ')
             FROM (
@@ -86,8 +168,9 @@ def _collect_unmapped_warnings(con: duckdb.DuckDBPyConnection, result: Transform
               ORDER BY {_safe_identifier(sample_col)}
               LIMIT 5
             ) t
-            """
-        ).fetchone()[0]
+            """,
+            default="",
+        )
 
         sample_suffix = f" Sample keys: {sample}." if sample else ""
         result.warnings.append(
@@ -112,10 +195,12 @@ def build_cumulative_tables(
         safe_table_name = _safe_identifier(table_name)
         curated_table = f"curated_{safe_table_name}"
 
-        exists = con.execute(
+        exists = _fetch_scalar(
+            con,
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
             [curated_table],
-        ).fetchone()[0]
+            default=0,
+        )
         if not exists:
             result.warnings.append(f"Cumulative skipped for '{table_name}': table not found.")
             continue
@@ -252,11 +337,29 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
     raw_gl_path = str(Path(paths["raw_gl_path"]).resolve())
 
     snap_dir = Path(paths["snapshot_dir"]).resolve()
+    item_group_path = snap_dir / "ItemGroupMapping.xlsx"
+
+    if not item_group_path.exists():
+        current_map = Path(paths.get("mappings_current", "")) if paths.get("mappings_current") else None
+        if current_map:
+            candidate = current_map / "ItemGroupMapping.xlsx"
+            if candidate.exists():
+                item_group_path = candidate
 
     print("Stage 1: Loading raw files and mapping snapshots as views")
+    con.execute("DROP VIEW IF EXISTS raw_revenue_source")
+    con.execute("DROP VIEW IF EXISTS raw_backlog_source")
+    con.execute("DROP VIEW IF EXISTS raw_gl_source")
     con.execute("DROP VIEW IF EXISTS raw_revenue")
     con.execute("DROP VIEW IF EXISTS raw_backlog")
     con.execute("DROP VIEW IF EXISTS raw_gl")
+    con.execute("DROP VIEW IF EXISTS map_customer_source")
+    con.execute("DROP VIEW IF EXISTS map_account_source")
+    con.execute("DROP VIEW IF EXISTS map_item_source")
+    con.execute("DROP VIEW IF EXISTS map_site_source_raw")
+    con.execute("DROP VIEW IF EXISTS map_item_group_source")
+    con.execute("DROP VIEW IF EXISTS map_item_group_sanitized")
+    con.execute("DROP VIEW IF EXISTS map_item_group")
     con.execute("DROP VIEW IF EXISTS map_customer")
     con.execute("DROP VIEW IF EXISTS map_account")
     con.execute("DROP VIEW IF EXISTS map_item")
@@ -265,47 +368,99 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
 
     con.execute(
         f"""
-        CREATE VIEW raw_revenue AS
+        CREATE VIEW raw_revenue_source AS
         SELECT * FROM read_xlsx({_sql_literal(raw_revenue_path)}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
-        CREATE VIEW raw_backlog AS
+        CREATE VIEW raw_backlog_source AS
         SELECT * FROM read_xlsx({_sql_literal(raw_backlog_path)}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
-        CREATE VIEW raw_gl AS
+        CREATE VIEW raw_gl_source AS
         SELECT * FROM read_xlsx({_sql_literal(raw_gl_path)}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
 
+    _create_sanitized_view(con, "raw_revenue_source", "raw_revenue")
+    _create_sanitized_view(con, "raw_backlog_source", "raw_backlog")
+    _create_sanitized_view(con, "raw_gl_source", "raw_gl")
+
     con.execute(
         f"""
-        CREATE VIEW map_customer AS
+        CREATE VIEW map_customer_source AS
         SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'customer_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
-        CREATE VIEW map_account AS
+        CREATE VIEW map_account_source AS
         SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'account_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
-        CREATE VIEW map_item AS
+        CREATE VIEW map_item_source AS
         SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'item_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
-        CREATE VIEW map_site_source AS
+        CREATE VIEW map_site_source_raw AS
         SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'site_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
+
+    _create_sanitized_view(con, "map_customer_source", "map_customer")
+    _create_sanitized_view(con, "map_account_source", "map_account")
+    _create_sanitized_view(con, "map_item_source", "map_item")
+    _create_sanitized_view(con, "map_site_source_raw", "map_site_source")
+
+    if item_group_path.exists():
+        con.execute(
+            f"""
+            CREATE VIEW map_item_group_source AS
+            SELECT * FROM read_xlsx({_sql_literal(str(item_group_path))}, header=True, sheet={_sql_literal(excel_data_sheet)})
+            """
+        )
+        _create_sanitized_view(con, "map_item_group_source", "map_item_group_sanitized")
+        item_group_columns = _table_columns(con, "map_item_group_sanitized")
+        pc_expr = _trimmed_column_expr(item_group_columns, ("pc", "item_group", "itemgroup"))
+        pg_expr = _trimmed_column_expr(item_group_columns, ("pg",))
+        item_group_expr = _trimmed_column_expr(
+            item_group_columns,
+            ("item_group", "itemgroup", "item_group_name", "item_group_desc", "item_group_description"),
+            default=pc_expr,
+        )
+        con.execute(
+            f"""
+            CREATE VIEW map_item_group AS
+            SELECT DISTINCT
+              {pc_expr} AS pc,
+              {pg_expr} AS pg,
+              {item_group_expr} AS item_group
+            FROM map_item_group_sanitized
+            WHERE {pc_expr} IS NOT NULL
+            """
+        )
+    else:
+        result.warnings.append(
+            "ItemGroupMapping.xlsx not found in snapshot/current mappings. "
+            "PC/PG/Item_Group enrichment will use raw values only."
+        )
+        con.execute(
+            """
+            CREATE VIEW map_item_group AS
+            SELECT
+              CAST(NULL AS VARCHAR) AS pc,
+              CAST(NULL AS VARCHAR) AS pg,
+              CAST(NULL AS VARCHAR) AS item_group
+            WHERE 1 = 0
+            """
+        )
 
     site_has_reporting_currency = _table_has_column(con, "map_site_source", "reporting_currency")
     site_currency_expr = "TRIM(reporting_currency)"
@@ -332,6 +487,7 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
         "map_customer",
         "map_account",
         "map_item",
+        "map_item_group",
         "map_site",
     ]:
         _register_view(result, view_name)
@@ -341,14 +497,23 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
     con.execute("DROP TABLE IF EXISTS staged_backlog")
     con.execute("DROP TABLE IF EXISTS staged_gl")
 
+    revenue_columns = _table_columns(con, "raw_revenue")
+    pc_raw_expr = _trimmed_column_expr(revenue_columns, ("pc", "item_group", "itemgroup"))
+    item_group_raw_expr = _trimmed_column_expr(
+        revenue_columns,
+        ("item_group", "itemgroup", "item_group_name", "item_group_desc", "item_group_description"),
+        default=pc_raw_expr,
+    )
     con.execute(
-        """
+        f"""
         CREATE TABLE staged_revenue AS
         SELECT
           TRY_CAST(date AS DATE) AS date,
           TRIM(customer_code) AS customer_code,
           TRIM(item_code) AS item_code,
           TRIM(site_code) AS site_code,
+          {pc_raw_expr} AS pc_raw,
+          {item_group_raw_expr} AS item_group_raw,
           TRY_CAST(revenue_amount AS DOUBLE) AS revenue_amount,
           TRY_CAST(quantity AS INTEGER) AS quantity,
           TRIM(currency) AS currency,
@@ -413,6 +578,9 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
           c.segment AS customer_segment,
           r.item_code,
           i.item_name,
+          COALESCE(ig.pc, r.pc_raw) AS pc,
+          ig.pg AS pg,
+          COALESCE(ig.item_group, r.item_group_raw, r.pc_raw) AS item_group,
           i.product_family,
           i.product_line,
           r.site_code,
@@ -434,6 +602,7 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
         FROM staged_revenue r
         LEFT JOIN map_customer c USING (customer_code)
         LEFT JOIN map_item i USING (item_code)
+        LEFT JOIN map_item_group ig ON r.pc_raw = ig.pc
         LEFT JOIN map_site s USING (site_code)
         """
     )
