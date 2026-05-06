@@ -3,14 +3,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import shutil
 from datetime import datetime
 from pathlib import Path
 
 from openpyxl import load_workbook
 
-from config_loader import ConfigError, MONTH_PATTERN, load_settings
-from utils import ensure_dir, format_table, sha256_file
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from src.config_loader import ConfigError, MONTH_PATTERN, load_settings
+    from src.utils import ensure_dir, format_table, sha256_file
+else:
+    from .config_loader import ConfigError, MONTH_PATTERN, load_settings
+    from .utils import ensure_dir, format_table, sha256_file
 
 
 class SnapshotExistsError(Exception):
