@@ -31,6 +31,48 @@
                 "--qad-report",
                 "itemcost_hsiochn"
             ]
+        },
+        {
+            "name": "itemcost_hsiocfc",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "itemcost_hsiocfc"
+            ]
+        },
+        {
+            "name": "itemcost_hsioin",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "itemcost_hsioin"
+            ]
+        },
+                {
+            "name": "itemcost_hsiovtnn",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "itemcost_hsiovtnm"
+            ]
         }
     ]
 }
