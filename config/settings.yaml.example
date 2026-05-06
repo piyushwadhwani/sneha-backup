@@ -1,0 +1,107 @@
+# ============================================================
+# Pipeline settings — YAML format
+# ============================================================
+# Copy this file to config/settings.yaml and fill in your values.
+# The pipeline will prefer settings.yaml over settings.xlsx when both exist.
+#
+# Load with:   from src.config import load_config_from_yaml
+# Validate:    python src/run.py config validate --file config/settings.yaml
+# Inspect:     python src/run.py config show     --file config/settings.yaml
+# ============================================================
+
+
+# ── Run settings ────────────────────────────────────────────
+run:
+  month: "2026-05"          # Target reporting month (YYYY-MM)
+  title: "Monthly Financial Report"
+  company: "Acme Corp"
+  template_version: "1"     # Folder name under templates/v<N>/
+  run_version: auto         # auto = next available version; or a whole number
+
+
+# ── File locations ──────────────────────────────────────────
+file_locations:
+  raw_temp_folder:        data/raw_temp
+  raw_data_folder:        data/raw
+  qad_revenue_filename:   revenue.xlsx
+  qad_backlog_filename:   order_backlog.xlsx
+  qad_gl_filename:        gl_transactions.xlsx
+  customer_mapping:       mappings/current/customer_mapping.xlsx
+  account_mapping:        mappings/current/account_mapping.xlsx
+  item_mapping:           mappings/current/item_mapping.xlsx
+  site_mapping:           mappings/current/site_mapping.xlsx
+  output_folder:          output
+  curated_data_folder:    data/curated
+  finalized_data_folder:  data/finalized
+  ytd_start_month:        "2025-01"   # First month included in YTD calculations
+
+
+# ── Validation thresholds ───────────────────────────────────
+validation_thresholds:
+  minimum_revenue_rows:      50
+  minimum_backlog_rows:      10
+  minimum_gl_rows:           100
+  revenue_delta_warning_pct: 0.5   # Warn if revenue changes by more than 50%
+
+
+# ── Cumulative (YTD) datasets ───────────────────────────────
+cumulative_datasets:
+  revenue:
+    enabled: true
+    ytd_start: "2025-01"    # Must be finalized for all prior months
+  order_backlog:
+    enabled: false
+    ytd_start: ""           # Point-in-time only; no YTD needed
+  gl_transactions:
+    enabled: true
+    ytd_start: "2025-01"
+
+
+# ── Transform parameters ─────────────────────────────────────
+# These were previously hardcoded in transform.py.
+transform:
+  fx_rate: 1.35             # Multiplier for revenue when transaction_currency != reporting_currency
+                            # Note: this is a single rate for all currency pairs.
+                            # A proper multi-currency FX table is the recommended long-term solution.
+  excel_data_sheet: Sheet1  # Sheet name used in all raw Excel files (revenue, backlog, GL, mappings)
+
+
+# ── Download sources ─────────────────────────────────────────
+# One entry per file to download. The three built-in keys are revenue,
+# order_backlog, and gl_transactions. Add extra keys for multi-domain QAD
+# downloads (e.g. backlog_hsiousa, backlog_hsiocan).
+#
+# source_type choices:
+#   manual           — place the file manually; pipeline only reads it
+#   qad_playwright   — Playwright-based QAD browser automation
+#   sftp             — SFTP download
+#   http             — HTTP/HTTPS download
+#   network_folder   — copy from a UNC / local network path
+#
+download_sources:
+  revenue:
+    source_type: manual
+    enabled: false
+    timeout_seconds: 120
+
+  order_backlog:
+    source_type: manual
+    enabled: false
+    timeout_seconds: 120
+
+  gl_transactions:
+    source_type: manual
+    enabled: false
+    timeout_seconds: 120
+
+  # Example QAD Playwright download (uncomment and fill in):
+  # backlog_hsiousa:
+  #   source_type: qad_playwright
+  #   enabled: true
+  #   timeout_seconds: 300
+  #   options:
+  #     report_type: backlog
+  #     domain: "HSIOUSA, 6011"
+  #     filename_prefix: HSIOUSA_BACKLOG
+  #     report_url_key: backlog_url
+  #     inbox_poll_minutes: 10

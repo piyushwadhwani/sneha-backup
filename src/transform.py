@@ -235,6 +235,11 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
     config = config or load_settings()
     month = month or str(config.get("month", ""))
 
+    # Read previously-hardcoded transform parameters from config.
+    transform_cfg = config.get("transform", {})
+    fx_rate: float = float(transform_cfg.get("fx_rate", 1.35))
+    excel_data_sheet: str = str(transform_cfg.get("excel_data_sheet", "Sheet1"))
+
     con = duckdb.connect()
     result = TransformResult(con=con)
 
@@ -261,44 +266,44 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
     con.execute(
         f"""
         CREATE VIEW raw_revenue AS
-        SELECT * FROM read_xlsx({_sql_literal(raw_revenue_path)}, header=True, sheet='Sheet1')
+        SELECT * FROM read_xlsx({_sql_literal(raw_revenue_path)}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
         CREATE VIEW raw_backlog AS
-        SELECT * FROM read_xlsx({_sql_literal(raw_backlog_path)}, header=True, sheet='Sheet1')
+        SELECT * FROM read_xlsx({_sql_literal(raw_backlog_path)}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
         CREATE VIEW raw_gl AS
-        SELECT * FROM read_xlsx({_sql_literal(raw_gl_path)}, header=True, sheet='Sheet1')
+        SELECT * FROM read_xlsx({_sql_literal(raw_gl_path)}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
 
     con.execute(
         f"""
         CREATE VIEW map_customer AS
-        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'customer_mapping.xlsx'))}, header=True, sheet='Sheet1')
+        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'customer_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
         CREATE VIEW map_account AS
-        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'account_mapping.xlsx'))}, header=True, sheet='Sheet1')
+        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'account_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
         CREATE VIEW map_item AS
-        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'item_mapping.xlsx'))}, header=True, sheet='Sheet1')
+        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'item_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
     con.execute(
         f"""
         CREATE VIEW map_site_source AS
-        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'site_mapping.xlsx'))}, header=True, sheet='Sheet1')
+        SELECT * FROM read_xlsx({_sql_literal(str(snap_dir / 'site_mapping.xlsx'))}, header=True, sheet={_sql_literal(excel_data_sheet)})
         """
     )
 
@@ -397,7 +402,7 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
     con.execute("DROP TABLE IF EXISTS curated_gl")
 
     con.execute(
-        """
+        f"""
         CREATE TABLE curated_revenue AS
         SELECT
           r.date,
@@ -419,7 +424,7 @@ def run_transform(month: str | None = None, config: dict[str, Any] | None = None
           r.quantity,
           r.currency AS transaction_currency,
           CASE
-            WHEN r.currency != s.reporting_currency THEN r.revenue_amount * 1.35
+            WHEN r.currency != s.reporting_currency THEN r.revenue_amount * {fx_rate!r}
             ELSE r.revenue_amount
           END AS revenue_reporting_currency,
           DATE_TRUNC('month', r.date) AS report_month,

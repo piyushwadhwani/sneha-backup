@@ -90,9 +90,15 @@ def create_settings_excel(settings_path: Path | None = None) -> Path:
     run_settings["C6"] = "auto increments from last run"
     run_settings["A7"] = "Template Version"
     run_settings["B7"] = 1
+    run_settings["A8"] = "FX Rate (non-reporting)"
+    run_settings["B8"] = 1.35
+    run_settings["C8"] = "Multiplier for revenue when transaction currency differs from reporting currency"
+    run_settings["A9"] = "Excel Data Sheet"
+    run_settings["B9"] = "Sheet1"
+    run_settings["C9"] = "Sheet name in raw Excel files (revenue, backlog, GL, mappings)"
     run_settings.column_dimensions["A"].width = 24
     run_settings.column_dimensions["B"].width = 30
-    run_settings.column_dimensions["C"].width = 34
+    run_settings.column_dimensions["C"].width = 60
 
     file_locations = workbook.create_sheet("File Locations")
     file_locations["A1"] = "Setting"

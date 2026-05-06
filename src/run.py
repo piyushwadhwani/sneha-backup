@@ -735,6 +735,89 @@ def _cmd_status(month: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Config inspection commands
+# ---------------------------------------------------------------------------
+
+@cli.group(name="config")
+def _cmd_config_group() -> None:
+    """Inspect, validate, and debug the pipeline configuration."""
+
+
+@_cmd_config_group.command(name="validate")
+@click.option("--file", "settings_file", default="config/settings.xlsx",
+              show_default=True, help="Path to settings.xlsx or settings.yaml.")
+def _cmd_config_validate(settings_file: str) -> None:
+    """
+    Validate the pipeline configuration and report all errors.
+
+    Exits 0 if the config is valid, 1 if there are errors.
+    Use this before running the pipeline to catch configuration problems early.
+    """
+    from src.config import (
+        ConfigError as _ConfigError,
+        load_config,
+        load_config_from_yaml,
+        validate_config,
+    )
+
+    path = Path(settings_file)
+    try:
+        if path.suffix.lower() in {".yaml", ".yml"}:
+            cfg = load_config_from_yaml(path)
+        else:
+            cfg = load_config(path)
+
+        errors = validate_config(cfg)
+        if errors:
+            print(Fore.RED + f"Config has {len(errors)} error(s):")
+            for err in errors:
+                print(Fore.RED + f"  • {err}")
+            sys.exit(1)
+        else:
+            print(Fore.GREEN + f"Config is valid. Month: {cfg.month}  Version: v{cfg.run_version}")
+            print(Fore.GREEN + f"  FX rate       : {cfg.transform.fx_rate}")
+            print(Fore.GREEN + f"  Data sheet    : {cfg.transform.excel_data_sheet}")
+    except _ConfigError as exc:
+        print(Fore.RED + f"Config error: {exc}")
+        sys.exit(1)
+    except Exception as exc:
+        print(Fore.RED + f"Unexpected error: {exc}")
+        sys.exit(1)
+
+
+@_cmd_config_group.command(name="show")
+@click.option("--file", "settings_file", default="config/settings.xlsx",
+              show_default=True, help="Path to settings.xlsx or settings.yaml.")
+def _cmd_config_show(settings_file: str) -> None:
+    """
+    Print the fully resolved pipeline configuration.
+
+    Shows all paths, thresholds, transform parameters, and cumulative settings
+    as they will be used by the pipeline. Useful for debugging path issues.
+    """
+    from src.config import (
+        ConfigError as _ConfigError,
+        load_config,
+        load_config_from_yaml,
+        render_config,
+    )
+
+    path = Path(settings_file)
+    try:
+        if path.suffix.lower() in {".yaml", ".yml"}:
+            cfg = load_config_from_yaml(path)
+        else:
+            cfg = load_config(path)
+        print(render_config(cfg))
+    except _ConfigError as exc:
+        print(Fore.RED + f"Config error: {exc}")
+        sys.exit(1)
+    except Exception as exc:
+        print(Fore.RED + f"Unexpected error: {exc}")
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -769,6 +852,7 @@ def main(argv: "list[str] | None" = None) -> int:
         "rerun",
         "status",
         "menu",
+        "config",
     }
     if not args or args[0] not in known_commands:
         args = ["menu"] + [a for a in args if a not in {"--help", "-h"}]

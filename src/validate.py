@@ -14,109 +14,19 @@ from colorama import Fore, Style, init
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from src.config_loader import ConfigError, load_settings
+    from src.config import DEFAULT_SCHEMA
 else:
     from .config_loader import ConfigError, load_settings
+    from .config import DEFAULT_SCHEMA
 
 
 init(autoreset=True)
 
-
-RAW_SPECS = {
-    "revenue": {
-        "label": "revenue.xlsx",
-        "path_key": "raw_revenue_path",
-        "filename_key": "revenue_filename",
-        "expected_columns": [
-            "date",
-            "customer_code",
-            "item_code",
-            "site_code",
-            "revenue_amount",
-            "quantity",
-            "currency",
-            "order_number",
-        ],
-        "null_columns": ["date", "customer_code", "item_code", "site_code", "revenue_amount"],
-        "value_checks": [("revenue_amount", "Revenue amounts must be non-negative.")],
-        "date_columns": [("date", True)],
-        "threshold_keys": ("min_revenue_rows", "minimum_revenue_rows"),
-        "mapping_columns": {
-            "customer_code": "customer_mapping",
-            "item_code": "item_mapping",
-            "site_code": "site_mapping",
-        },
-    },
-    "order_backlog": {
-        "label": "order_backlog.xlsx",
-        "path_key": "raw_backlog_path",
-        "filename_key": "backlog_filename",
-        "expected_columns": [
-            "snapshot_date",
-            "customer_code",
-            "item_code",
-            "site_code",
-            "order_value",
-            "quantity",
-            "expected_ship_date",
-            "order_number",
-        ],
-        "null_columns": ["snapshot_date", "customer_code", "item_code", "order_value"],
-        "value_checks": [("order_value", "Order values must be non-negative.")],
-        "date_columns": [("snapshot_date", True), ("expected_ship_date", False)],
-        "threshold_keys": ("min_backlog_rows", "minimum_backlog_rows"),
-        "mapping_columns": {
-            "customer_code": "customer_mapping",
-            "item_code": "item_mapping",
-            "site_code": "site_mapping",
-        },
-    },
-    "gl": {
-        "label": "gl_transactions.xlsx",
-        "path_key": "raw_gl_path",
-        "filename_key": "gl_filename",
-        "expected_columns": [
-            "date",
-            "account_code",
-            "description",
-            "debit",
-            "credit",
-            "reference",
-            "period",
-            "journal_type",
-        ],
-        "null_columns": ["date", "account_code", "debit", "credit"],
-        "value_checks": [
-            ("debit", "GL debit values must be non-negative."),
-            ("credit", "GL credit values must be non-negative."),
-        ],
-        "date_columns": [("date", True)],
-        "threshold_keys": ("min_gl_rows", "minimum_gl_rows"),
-        "mapping_columns": {"account_code": "account_mapping"},
-    },
-}
-
-MAPPING_SPECS = {
-    "customer_mapping": {
-        "filename": "customer_mapping.xlsx",
-        "code_column": "customer_code",
-        "expected_columns": ["customer_code", "customer_name", "region", "segment"],
-    },
-    "account_mapping": {
-        "filename": "account_mapping.xlsx",
-        "code_column": "account_code",
-        "expected_columns": ["account_code", "account_name", "category"],
-    },
-    "item_mapping": {
-        "filename": "item_mapping.xlsx",
-        "code_column": "item_code",
-        "expected_columns": ["item_code", "item_name", "product_family"],
-    },
-    "site_mapping": {
-        "filename": "site_mapping.xlsx",
-        "code_column": "site_code",
-        "expected_columns": ["site_code", "site_name", "region", "country"],
-    },
-}
+# RAW_SPECS and MAPPING_SPECS are derived from the single source of truth in
+# src/config.py (DEFAULT_SCHEMA). Do not add column definitions here — edit
+# DEFAULT_SCHEMA in config.py instead.
+RAW_SPECS = DEFAULT_SCHEMA.raw_specs()
+MAPPING_SPECS = DEFAULT_SCHEMA.mapping_specs()
 
 
 @dataclass
