@@ -195,6 +195,29 @@ These rules exist because downstream code depends on specific interfaces.  Break
 
 ---
 
+## E2E Integration Test
+
+`tools/run_e2e_pipeline_test.py` runs a full local smoke test of the pipeline:
+- Executes every stage (promote → snapshot → validate → prepare → sqlmesh → export → report → manifest)
+- Download is **skipped by default** (requires MFA / browser automation)
+- Does not duplicate business logic — calls existing `src/` functions directly
+- Returns exit code `0` on pass, `1` on failure
+
+Quick usage:
+```bash
+python tools/run_e2e_pipeline_test.py --verbose
+python tools/run_e2e_pipeline_test.py --dry-run     # no files modified
+```
+
+Full guide: `docs/e2e-integration-test.md`
+
+Pytest integration:
+```bash
+RUN_E2E_PIPELINE_TEST=1 pytest tests/integration/ -m integration -v
+```
+
+---
+
 ## Coding Style
 
 - All new Python code uses `from __future__ import annotations`.
