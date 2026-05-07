@@ -1,15 +1,20 @@
--- config:
---   kind: table
+-- Staging model: map_customer
+-- Loads the customer mapping from the month-snapshot parquet.
+-- Keyed on customer_code; exposes name, region, segment.
+--
+-- Required variable: PREPARED_CUSTOMER_MAPPING_PATH
+
+MODEL (
+  name reporting_automation.map_customer,
+  kind FULL,
+  dialect duckdb,
+  description 'Customer mapping: code -> name, region, segment'
+);
 
 SELECT DISTINCT
-  TRIM(customer_code) AS customer_code,
-  TRIM(customer_name) AS customer_name,
-  TRIM(region) AS customer_region,
-  TRIM(segment) AS customer_segment,
-  CAST(NULL AS DECIMAL(5, 2)) AS mapping_fx_rate
-FROM read_xlsx(
-  '{{ env_var("SNAPSHOT_DIR") }}/customer_mapping.xlsx',
-  header=True,
-  sheet='{{ var("excel_data_sheet") }}'
-)
-WHERE TRIM(customer_code) IS NOT NULL
+  NULLIF(TRIM(customer_code),    '') AS customer_code,
+  NULLIF(TRIM(customer_name),    '') AS customer_name,
+  NULLIF(TRIM(region),           '') AS customer_region,
+  NULLIF(TRIM(segment),          '') AS customer_segment
+FROM read_parquet(@PREPARED_CUSTOMER_MAPPING_PATH)
+WHERE NULLIF(TRIM(customer_code), '') IS NOT NULL

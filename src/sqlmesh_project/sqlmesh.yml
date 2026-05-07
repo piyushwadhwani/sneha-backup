@@ -1,24 +1,50 @@
 project: reporting_automation
-description: "Monthly reporting ETL with versioned SQL models"
+description: "Monthly reporting ETL — SQLMesh/DuckDB/Polars pipeline"
 
+# ---------------------------------------------------------------------------
+# Default gateway: DuckDB (file path overridden programmatically per month)
+# When running sqlmesh CLI directly, uses this fallback db.
+# run_sqlmesh.py always overrides database via Config() injection.
+# ---------------------------------------------------------------------------
+gateways:
+  default:
+    connection:
+      type: duckdb
+      database: ../../data/transform/sqlmesh.db
+      extensions:
+        - name: excel
+        - name: spatial
+
+default_gateway: default
+
+# ---------------------------------------------------------------------------
+# Model-level defaults
+# ---------------------------------------------------------------------------
 model_defaults:
   dialect: duckdb
-  materialization: table
-  on_destructive_change: allow
-  storage_format: parquet
+  kind: FULL
+  start: "2020-01-01"
 
-environments:
-  dev:
-    this: dev_models
-    console: true
-  staging:
-    this: staging_models
-  prod:
-    this: prod_models
+# ---------------------------------------------------------------------------
+# Default target environment
+# ---------------------------------------------------------------------------
+default_target_environment: prod
 
-default_environment: dev
-
+# ---------------------------------------------------------------------------
+# Variables — all overridden at runtime by run_sqlmesh.py
+# These defaults exist only for manual CLI usage / development.
+# ---------------------------------------------------------------------------
 variables:
   report_month: "2025-01"
   fx_rate: 1.35
-  excel_data_sheet: "Sheet1"
+  EXCEL_DATA_SHEET: "Sheet1"
+  PREPARED_REVENUE_PATH: "../../data/prepared/2025/01/revenue.parquet"
+  PREPARED_BACKLOG_PATH: "../../data/prepared/2025/01/backlog.parquet"
+  PREPARED_GL_PATH: "../../data/prepared/2025/01/gl_transactions.parquet"
+  PREPARED_CUSTOMER_MAPPING_PATH: "../../data/prepared/2025/01/customer_mapping.parquet"
+  PREPARED_ACCOUNT_MAPPING_PATH: "../../data/prepared/2025/01/account_mapping.parquet"
+  PREPARED_ITEM_MAPPING_PATH: "../../data/prepared/2025/01/item_mapping.parquet"
+  PREPARED_SITE_MAPPING_PATH: "../../data/prepared/2025/01/site_mapping.parquet"
+  PREPARED_ITEM_GROUP_MAPPING_PATH: "../../data/prepared/2025/01/item_group_mapping.parquet"
+  HSIOCFC_REVENUE_PATH: "../../data/prepared/2025/01/hsiocfc_revenue.parquet"
+  HSIOCHN_REVENUE_PATH: "../../data/prepared/2025/01/hsiochn_revenue.parquet"

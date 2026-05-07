@@ -1,0 +1,126 @@
+You are working inside an existing Python reporting automation project.
+
+Goal:
+Clean up the codebase by removing unused, duplicate, obsolete, or confusing code while preserving the existing working pipeline behavior.
+
+Important:
+Do not redesign the project.
+Do not rewrite the whole application.
+Do not change the user-facing workflow unless absolutely necessary.
+Preserve src/run.py as the main entry point.
+Preserve the SQLMesh + DuckDB + Polars direction.
+Preserve monthly folder conventions, mapping snapshots, validation, transformation, export, report generation, and manifest creation.
+
+Before making changes:
+1. Inspect the repository structure.
+2. Read:
+   - README.md
+   - requirements.txt or pyproject.toml
+   - src/run.py
+   - src/run_sqlmesh.py
+   - src/transform.py
+   - src/export.py
+   - src/report.py
+   - src/validate.py
+   - src/config_loader.py
+   - src/snapshot.py
+   - src/promote.py
+   - src/sqlmesh_project/sqlmesh.yml
+   - src/sqlmesh_project/models/
+   - docs/design-decisions.md if present
+   - docs/llm-agent-brief.md if present
+3. Identify the current working execution path from launch to final output.
+4. Identify which files/functions are actively used.
+5. Identify code that appears unused, duplicated, obsolete, experimental, or superseded.
+
+Cleanup rules:
+- Remove code only when you are confident it is unused or obsolete.
+- If unsure, keep the code and add a TODO comment or document it in a cleanup report.
+- Do not remove compatibility logic unless it is clearly no longer needed.
+- Do not remove validation, snapshot, promote, export, or manifest logic.
+- Do not remove SQLMesh models that are part of the current transformation flow.
+- Do not remove fallback logic unless tests or code inspection prove it is safe.
+- Do not change business logic unless fixing an obvious bug.
+- Do not invent new architecture.
+- Do not introduce new frameworks.
+- Do not rename public/user-facing commands unless all references are updated.
+
+Specific cleanup tasks:
+1. Remove unused imports.
+2. Remove unused helper functions.
+3. Remove duplicate transformation logic if SQLMesh is now the source of truth.
+4. Remove old prototype scripts that are not referenced anywhere.
+5. Remove dead comments and misleading comments.
+6. Remove temporary debug prints, but keep useful logging.
+7. Consolidate duplicate constants or path-building logic.
+8. Remove unused dependencies from requirements.txt or pyproject.toml.
+9. Remove generated/cache files from the repo if present, such as:
+   - __pycache__/
+   - .pytest_cache/
+   - .sqlmesh/cache/
+   - temporary output files
+   - local DuckDB database files, unless intentionally tracked
+10. Ensure .gitignore includes generated files and local runtime outputs.
+11. Update imports after removing files.
+12. Update README or docs if the cleanup changes how the project is run.
+
+Preserve these concepts:
+- src/run.py remains the main CLI.
+- src/run_sqlmesh.py remains the SQLMesh adapter if currently used.
+- config/settings.xlsx remains the source of report configuration if currently used.
+- data/raw_temp/YYYY/MM/ is the temporary source landing area.
+- data/raw/YYYY/MM/ is the approved raw source area.
+- mappings/current/ stores current mappings.
+- mappings/snapshots/YYYY/MM/ stores monthly mapping snapshots.
+- SQLMesh models remain under src/sqlmesh_project/models/.
+- Final outputs remain under output/YYYY/MM/vN/ or existing configured output paths.
+
+Analysis expectations:
+Create a short cleanup plan before editing:
+- current execution path
+- files that appear actively used
+- files that appear unused
+- proposed removals
+- risky areas to avoid
+
+Then implement the cleanup in small safe steps.
+
+Verification:
+After cleanup, run available checks, such as:
+- python -m compileall src
+- pytest, if tests exist
+- the project’s normal dry-run/help command, if available
+- SQLMesh validation/plan command, if safe and configured
+- import checks for main modules
+
+If a command cannot be run because files/config/data are missing, document that clearly.
+
+Deliverables:
+1. Cleaned codebase.
+2. Updated .gitignore if needed.
+3. Updated requirements.txt or pyproject.toml if needed.
+4. Updated README/docs if needed.
+5. A cleanup report at docs/cleanup-report.md.
+
+docs/cleanup-report.md should include:
+- summary of cleanup
+- files removed
+- files modified
+- dependencies removed
+- unused code kept because of uncertainty
+- verification commands run
+- verification results
+- assumptions
+- remaining TODOs
+
+Final response format:
+Provide:
+1. Summary of cleanup.
+2. Files removed.
+3. Files modified.
+4. Dependencies removed or kept.
+5. Verification performed.
+6. Anything intentionally left untouched.
+7. Remaining TODOs.
+
+Be conservative. Prefer a safe cleanup over an aggressive cleanup.

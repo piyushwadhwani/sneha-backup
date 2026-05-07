@@ -1,69 +1,62 @@
 -- Staging model: HSIOCFC_REVENUE
--- Reads the raw HSIOCFC_REVENUE.xlsx file from raw_temp for the given month.
--- All columns are kept as-is (all_varchar=True prevents type coercion errors).
--- PC, PG and Item Group are preserved as raw strings for downstream enrichment.
+-- Reads the prepared HSIOCFC_REVENUE parquet (produced by prepare_data.py).
+-- All columns already normalised by Polars; this model preserves them verbatim
+-- for downstream enrichment.
 --
--- Required env vars:
---   HSIOCFC_REVENUE_PATH  — absolute path to HSIOCFC_REVENUE.xlsx
---   EXCEL_DATA_SHEET      — sheet name (default: Sheet1)
+-- Required variable: HSIOCFC_REVENUE_PATH
 
 MODEL (
   name reporting_automation.stg_hsiocfc_revenue,
   kind FULL,
   dialect duckdb,
-  description 'Raw HSIOCFC_REVENUE staged with sanitised PC/PG/Item Group columns'
+  description 'Raw HSIOCFC_REVENUE staged from prepared parquet'
 );
 
 SELECT
-  NULLIF(TRIM(CAST("INV_YYYYMM"                       AS VARCHAR)), '') AS inv_yyyymm,
-  NULLIF(TRIM(CAST("Inv Date"                          AS VARCHAR)), '') AS inv_date,
-  NULLIF(TRIM(CAST("ORD_YYYYMM"                        AS VARCHAR)), '') AS ord_yyyymm,
-  NULLIF(TRIM(CAST("Ord Date"                          AS VARCHAR)), '') AS ord_date,
-  NULLIF(TRIM(CAST("EndCust"                           AS VARCHAR)), '') AS end_cust,
-  NULLIF(TRIM(CAST("Bill To"                           AS VARCHAR)), '') AS bill_to,
-  NULLIF(TRIM(CAST("Customer Name"                     AS VARCHAR)), '') AS customer_name,
-  NULLIF(TRIM(CAST("Cust Type"                         AS VARCHAR)), '') AS cust_type,
-  NULLIF(TRIM(CAST("Order Line"                        AS VARCHAR)), '') AS order_line,
-  NULLIF(TRIM(CAST("Sales Order"                       AS VARCHAR)), '') AS sales_order,
-  NULLIF(TRIM(CAST("Line"                              AS VARCHAR)), '') AS line,
-  NULLIF(TRIM(CAST("Customer PO"                       AS VARCHAR)), '') AS customer_po,
-  NULLIF(TRIM(CAST("Ord_Type"                          AS VARCHAR)), '') AS ord_type,
-  NULLIF(TRIM(CAST("Invoice Number"                    AS VARCHAR)), '') AS invoice_number,
-  NULLIF(TRIM(CAST("PC"                                AS VARCHAR)), '') AS pc,
-  NULLIF(TRIM(CAST("PG"                                AS VARCHAR)), '') AS pg,
-  NULLIF(TRIM(CAST("Item Group"                        AS VARCHAR)), '') AS item_group,
-  NULLIF(TRIM(CAST("Item Number"                       AS VARCHAR)), '') AS item_number,
-  NULLIF(TRIM(CAST("PN_NoHyphen"                       AS VARCHAR)), '') AS pn_no_hyphen,
-  NULLIF(TRIM(CAST("Customer Item"                     AS VARCHAR)), '') AS customer_item,
-  NULLIF(TRIM(CAST("Qty Invoiced"                      AS VARCHAR)), '') AS qty_invoiced,
-  NULLIF(TRIM(CAST("Ext Inv Val(USD)"                  AS VARCHAR)), '') AS ext_inv_val_usd,
-  NULLIF(TRIM(CAST("ShipTo"                            AS VARCHAR)), '') AS ship_to,
-  NULLIF(TRIM(CAST("ShipToCust"                        AS VARCHAR)), '') AS ship_to_cust,
-  NULLIF(TRIM(CAST("Shipto Country"                    AS VARCHAR)), '') AS ship_to_country,
-  NULLIF(TRIM(CAST("ShipTo City"                       AS VARCHAR)), '') AS ship_to_city,
-  NULLIF(TRIM(CAST("Price(USD)"                        AS VARCHAR)), '') AS price_usd,
-  NULLIF(TRIM(CAST("Std Cost(USD)"                     AS VARCHAR)), '') AS std_cost_usd,
-  NULLIF(TRIM(CAST("EXT GM(USD)"                       AS VARCHAR)), '') AS ext_gm_usd,
-  NULLIF(TRIM(CAST("Ext Inv Val(OriginalCurrency)"     AS VARCHAR)), '') AS ext_inv_val_orig,
-  NULLIF(TRIM(CAST("Price(OriginalCurrency)"           AS VARCHAR)), '') AS price_orig,
-  NULLIF(TRIM(CAST("Std Cost(OriginalCurrency)"        AS VARCHAR)), '') AS std_cost_orig,
-  NULLIF(TRIM(CAST("EXT GM(OriginalCurrency)"          AS VARCHAR)), '') AS ext_gm_orig,
-  NULLIF(TRIM(CAST("Description"                       AS VARCHAR)), '') AS description,
-  NULLIF(TRIM(CAST("Site"                              AS VARCHAR)), '') AS site,
-  NULLIF(TRIM(CAST("EMT Supplier"                      AS VARCHAR)), '') AS emt_supplier,
-  NULLIF(TRIM(CAST("EMT_SUPPLIER2"                     AS VARCHAR)), '') AS emt_supplier2,
-  NULLIF(TRIM(CAST("EMT Type"                          AS VARCHAR)), '') AS emt_type,
-  NULLIF(TRIM(CAST("User ID"                           AS VARCHAR)), '') AS user_id,
-  NULLIF(TRIM(CAST("Item Added"                        AS VARCHAR)), '') AS item_added,
-  NULLIF(TRIM(CAST("Design Group"                      AS VARCHAR)), '') AS design_group,
-  NULLIF(TRIM(CAST("Remarks"                           AS VARCHAR)), '') AS remarks,
-  NULLIF(TRIM(CAST("Exch Rates"                        AS VARCHAR)), '') AS exch_rates,
-  NULLIF(TRIM(CAST("Domain"                            AS VARCHAR)), '') AS domain,
-  NULLIF(TRIM(CAST("Currency(Original)"               AS VARCHAR)), '') AS currency_original,
-  'HSIOCFC_REVENUE'                                                       AS source_file
-FROM read_xlsx(
-  @HSIOCFC_REVENUE_PATH,
-  header = True,
-  sheet  = @EXCEL_DATA_SHEET,
-  all_varchar = True
-)
+  NULLIF(TRIM(inv_yyyymm),       '') AS inv_yyyymm,
+  NULLIF(TRIM(inv_date),         '') AS inv_date,
+  NULLIF(TRIM(ord_yyyymm),       '') AS ord_yyyymm,
+  NULLIF(TRIM(ord_date),         '') AS ord_date,
+  NULLIF(TRIM(end_cust),         '') AS end_cust,
+  NULLIF(TRIM(bill_to),          '') AS bill_to,
+  NULLIF(TRIM(customer_name),    '') AS customer_name,
+  NULLIF(TRIM(cust_type),        '') AS cust_type,
+  NULLIF(TRIM(order_line),       '') AS order_line,
+  NULLIF(TRIM(sales_order),      '') AS sales_order,
+  NULLIF(TRIM(line),             '') AS line,
+  NULLIF(TRIM(customer_po),      '') AS customer_po,
+  NULLIF(TRIM(ord_type),         '') AS ord_type,
+  NULLIF(TRIM(invoice_number),   '') AS invoice_number,
+  NULLIF(TRIM(pc),               '') AS pc,
+  NULLIF(TRIM(pg),               '') AS pg,
+  NULLIF(TRIM(item_group),       '') AS item_group,
+  NULLIF(TRIM(item_number),      '') AS item_number,
+  NULLIF(TRIM(pn_no_hyphen),     '') AS pn_no_hyphen,
+  NULLIF(TRIM(customer_item),    '') AS customer_item,
+  NULLIF(TRIM(qty_invoiced),     '') AS qty_invoiced,
+  NULLIF(TRIM(ext_inv_val_usd),  '') AS ext_inv_val_usd,
+  NULLIF(TRIM(ship_to),          '') AS ship_to,
+  NULLIF(TRIM(ship_to_cust),     '') AS ship_to_cust,
+  NULLIF(TRIM(ship_to_country),  '') AS ship_to_country,
+  NULLIF(TRIM(ship_to_city),     '') AS ship_to_city,
+  NULLIF(TRIM(price_usd),        '') AS price_usd,
+  NULLIF(TRIM(std_cost_usd),     '') AS std_cost_usd,
+  NULLIF(TRIM(ext_gm_usd),       '') AS ext_gm_usd,
+  NULLIF(TRIM(ext_inv_val_orig), '') AS ext_inv_val_orig,
+  NULLIF(TRIM(price_orig),       '') AS price_orig,
+  NULLIF(TRIM(std_cost_orig),    '') AS std_cost_orig,
+  NULLIF(TRIM(ext_gm_orig),      '') AS ext_gm_orig,
+  NULLIF(TRIM(description),      '') AS description,
+  NULLIF(TRIM(site),             '') AS site,
+  NULLIF(TRIM(emt_supplier),     '') AS emt_supplier,
+  NULLIF(TRIM(emt_supplier2),    '') AS emt_supplier2,
+  NULLIF(TRIM(emt_type),         '') AS emt_type,
+  NULLIF(TRIM(user_id),          '') AS user_id,
+  NULLIF(TRIM(item_added),       '') AS item_added,
+  NULLIF(TRIM(design_group),     '') AS design_group,
+  NULLIF(TRIM(remarks),          '') AS remarks,
+  NULLIF(TRIM(exch_rates),       '') AS exch_rates,
+  NULLIF(TRIM(domain),           '') AS domain,
+  NULLIF(TRIM(currency_original),'') AS currency_original,
+  'HSIOCFC_REVENUE'                  AS source_file
+FROM read_parquet(@HSIOCFC_REVENUE_PATH)

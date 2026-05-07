@@ -1,27 +1,25 @@
--- config:
---   kind: table
---   columns:
---     order_value:
---       type: decimal(15, 2)
---       checks:
---         - sql: "col >= 0"
---     snapshot_date:
---       type: date
---       checks:
---         - not_null
+-- Staging model: stg_backlog
+-- Reads prepared order-backlog parquet (produced by prepare_data.py).
+-- Casts types; removes blank/null rows that lack key fields.
+--
+-- Required variable: PREPARED_BACKLOG_PATH
+
+MODEL (
+  name reporting_automation.stg_backlog,
+  kind FULL,
+  dialect duckdb,
+  description 'Staged backlog: typed and cleaned from prepared parquet'
+);
 
 SELECT
-  NULLIF(TRIM(CAST(snapshot_date AS VARCHAR)), '') AS snapshot_date,
-  NULLIF(TRIM(CAST(customer_code AS VARCHAR)), '') AS customer_code,
-  NULLIF(TRIM(CAST(item_code AS VARCHAR)), '') AS item_code,
-  NULLIF(TRIM(CAST(site_code AS VARCHAR)), '') AS site_code,
-  NULLIF(TRIM(CAST(order_number AS VARCHAR)), '') AS order_number,
-  CAST(order_value AS DECIMAL(15, 2)) AS order_value,
-  CAST(quantity AS DECIMAL(15, 4)) AS quantity,
-  CAST(expected_ship_date AS DATE) AS expected_ship_date
-FROM read_xlsx(
-  '{{ env_var("RAW_BACKLOG_PATH") }}',
-  header=True,
-  sheet='{{ var("excel_data_sheet") }}'
-)
-WHERE CAST(order_value AS DECIMAL(15, 2)) > 0
+  TRY_CAST(snapshot_date     AS DATE)           AS snapshot_date,
+  NULLIF(TRIM(customer_code), '')                AS customer_code,
+  NULLIF(TRIM(item_code),     '')                AS item_code,
+  NULLIF(TRIM(site_code),     '')                AS site_code,
+  NULLIF(TRIM(order_number),  '')                AS order_number,
+  TRY_CAST(order_value        AS DECIMAL(15,2))  AS order_value,
+  TRY_CAST(quantity           AS DECIMAL(15,4))  AS quantity,
+  TRY_CAST(expected_ship_date AS DATE)           AS expected_ship_date
+FROM read_parquet(@PREPARED_BACKLOG_PATH)
+WHERE TRY_CAST(order_value AS DECIMAL(15,2)) > 0
+  AND TRY_CAST(snapshot_date AS DATE) IS NOT NULL

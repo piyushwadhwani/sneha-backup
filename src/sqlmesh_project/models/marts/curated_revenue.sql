@@ -1,13 +1,22 @@
--- config:
---   kind: table
---   materialization: table
---   audits:
---     - assert_not_null:
---         columns: [order_number, date, customer_code, revenue_amount]
+-- Mart model: curated_revenue
+-- Final business-ready revenue table for the reporting month.
+-- Includes all enriched attributes, FX conversion, and fiscal date parts.
+-- This is the stable export surface — column names must not change without
+-- updating export.py and the Excel report template.
+--
+-- Required variable: report_month  (YYYY-MM format)
+
+MODEL (
+  name reporting_automation.curated_revenue,
+  kind FULL,
+  dialect duckdb,
+  description 'Final curated revenue for the reporting month'
+);
 
 SELECT
-  '{{ var("report_month") }}' AS report_month,
+  CAST(@report_month AS VARCHAR)                    AS report_month,
   r.date,
+  r.order_number,
   r.customer_code,
   r.customer_name,
   r.customer_segment,
@@ -20,13 +29,15 @@ SELECT
   r.site_name,
   r.site_region,
   r.site_country,
-  r.order_number,
+  r.reporting_currency,
   r.revenue_amount,
   r.revenue_reporting_currency,
   r.quantity,
-  r.currency,
-  r.reporting_currency,
+  r.transaction_currency                            AS currency,
+  EXTRACT(QUARTER FROM r.date)::INTEGER             AS fiscal_quarter,
+  EXTRACT(YEAR    FROM r.date)::INTEGER             AS fiscal_year,
   r.mapping_status,
-  CURRENT_TIMESTAMP AS loaded_at
-FROM {{ ref('revenue_enriched') }} r
-WHERE DATE_TRUNC('month', r.date) = DATE_TRUNC('month', CAST('{{ var("report_month") }}-01' AS DATE))
+  CURRENT_TIMESTAMP                                 AS loaded_at
+FROM reporting_automation.revenue_enriched r
+WHERE DATE_TRUNC('month', r.date)
+    = DATE_TRUNC('month', CAST(@report_month || '-01' AS DATE))
