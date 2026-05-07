@@ -88,9 +88,27 @@ marts/
   item_group_qc.sql          ← revenue_item_group_enriched  (QC)
 ```
 
----
+## About `src/transform.py`
 
-## Non-Negotiable Rules
+`transform.py` is a **deprecated library module** — not a pipeline step.
+
+It is kept because `run_sqlmesh.py` imports shared utilities from it:
+- `TransformResult` (dataclass used everywhere)
+- `build_cumulative_tables` (YTD logic)
+- `_register_table`, `_register_view`, `_fetch_scalar`
+- `_coalesce_sum`, `_collect_unmapped_warnings`
+- `_sql_literal`, `_safe_identifier`, `_IDENTIFIER_RE`
+
+The legacy `run_transform()` function inside it **has been removed**.  A stub exists
+only to give a clear error if someone calls it directly (which no normal path does).
+
+`run.py` has a fallback: `from src.transform import run_transform` — this is only
+reached if `sqlmesh` fails to import.  In that case, `run_transform` raises `RuntimeError`
+with a message directing the user to install requirements.
+
+**Do not** add transformation logic to `transform.py`.  Use SQLMesh models instead.
+
+---
 
 These rules exist because downstream code depends on specific interfaces.  Breaking them will break the pipeline.
 

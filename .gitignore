@@ -1,19 +1,42 @@
 .venv/
 __pycache__/
 *.pyc
+*.pyo
 .DS_Store
+
+# Pipeline runtime data (generated each run)
 data/raw_temp/
 data/raw/
 data/curated/
 data/curated_readable/
 data/finalized/
+data/prepared/
+data/transform/
+data/anonymized_raw_temp/
 output/
 logs/
+
+# Config generated files
 config/pipeline.yaml
+
+# Browser automation runtime artifacts
 runtime/
 .runtime/
 **/chrome-profile/
 runtime/browser-profiles/
 .runtime/browser-profiles/
+
+# Credentials and local environment
 .env
 .env.*
+
+# SQLMesh state cache
+.sqlmesh/
+
+# DuckDB database files
+*.db
+*.duckdb
+
+# Test caches
+.pytest_cache/
+.coverage
