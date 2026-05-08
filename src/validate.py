@@ -161,29 +161,81 @@ class ValidationRunner:
         self._emit(check_name, "ERROR", detail)
 
     def _check_raw_file_existence_and_loads(self) -> None:
-        for dataset_name, spec in RAW_SPECS.items():
-            if dataset_name not in self._enabled_datasets:
+        raw_dir = Path(self.paths["raw_month_dir"])
+        sources = self.config.get("download_sources", {})
+
+        # Build a map: dataset_key -> [dest_filename, ...] for enabled sources.
+        # Falls back to the legacy single-file path key when no multi-source
+        # entries are configured.
+        dataset_source_files: dict[str, list[str]] = {k: [] for k in self._enabled_datasets}
+        for src_key, src_val in sources.items():
+            if not src_val.get("enabled"):
                 continue
+            dest = src_val.get("dest_filename", "")
+            if not dest:
+                continue
+            sk = src_key.lower()
+            if "revenue" in sk and "revenue" in self._enabled_datasets:
+                dataset_source_files.setdefault("revenue", []).append(dest)
+            if ("backlog" in sk) and "order_backlog" in self._enabled_datasets:
+                dataset_source_files.setdefault("order_backlog", []).append(dest)
+            if (sk.startswith("gl") or "gl_" in sk) and "gl" in self._enabled_datasets:
+                dataset_source_files.setdefault("gl", []).append(dest)
+
+        for dataset_name in self._enabled_datasets:
+            spec = RAW_SPECS[dataset_name]
+            filenames = dataset_source_files.get(dataset_name, [])
             check_name = spec["label"]
-            path = Path(self.paths[spec["path_key"]])
-            if not path.exists():
-                detail = "missing file"
-                message = (
-                    f"{path.name} is missing. Download the source workbook and run promote to copy it into "
-                    f"{path.parent.as_posix()}."
-                )
-                self._emit_error(check_name, message, detail, message)
-                continue
-            try:
-                frame = pd.read_excel(path)
-            except Exception as exc:  # pragma: no cover - defensive around engine/parser failures
-                message = f"Failed to load {path.name}: {exc}"
-                self._emit_error(check_name, message, "unreadable", message)
+
+            # Legacy fallback: no multi-source entries → use the config path key
+            if not filenames:
+                path = Path(self.paths.get(spec["path_key"], ""))
+                if not path.exists():
+                    message = (
+                        f"{path.name} is missing. Run promote to copy it into "
+                        f"{path.parent.as_posix()}."
+                    )
+                    self._emit_error(check_name, message, "missing file", message)
+                    continue
+                try:
+                    frame = pd.read_excel(path)
+                except Exception as exc:
+                    self._emit_error(check_name, f"Failed to load {path.name}: {exc}", "unreadable")
+                    continue
+                self.raw_frames[dataset_name] = frame
+                self.row_counts[dataset_name] = len(frame)
+                self._emit_pass(check_name, f"{len(frame)} rows")
                 continue
 
-            self.raw_frames[dataset_name] = frame
-            self.row_counts[dataset_name] = len(frame)
-            self._emit_pass(check_name, f"{len(frame)} rows")
+            # Multi-source: check each promoted file, load and concatenate
+            frames: list[pd.DataFrame] = []
+            missing: list[str] = []
+            for fname in filenames:
+                fpath = raw_dir / fname
+                if not fpath.exists():
+                    missing.append(fname)
+                    continue
+                try:
+                    frames.append(pd.read_excel(fpath))
+                except Exception as exc:
+                    self._emit_error(check_name, f"Failed to load {fname}: {exc}", "unreadable")
+
+            if missing:
+                message = (
+                    f"{len(missing)} source file(s) missing in {raw_dir.as_posix()}: "
+                    f"{', '.join(missing)}. Run promote or download the missing files."
+                )
+                self._emit_error(check_name, message, f"missing {len(missing)} file(s)", message)
+                continue
+
+            if not frames:
+                continue
+
+            combined = pd.concat(frames, ignore_index=True)
+            self.raw_frames[dataset_name] = combined
+            self.row_counts[dataset_name] = len(combined)
+            src_detail = f"{len(combined)} rows ({len(frames)} file(s))"
+            self._emit_pass(check_name, src_detail)
 
     def _check_raw_columns(self) -> None:
         for dataset_name, spec in RAW_SPECS.items():
