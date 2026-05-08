@@ -162,24 +162,40 @@ def resolve_test_context(config: dict, verbose: bool) -> dict:
 
 
 def check_raw_data_available(config: dict, month: str) -> None:
-    """Raise if raw_temp source data is missing — non-fatal, descriptive error."""
+    """
+    Verify that source data exists for the report month.
+
+    Accepts either state:
+      - raw_temp has files (original QAD export names, pre-promote), OR
+      - raw has promoted files (post-promote, ready for transform).
+
+    The promote step renames QAD files (e.g. HSIOUSA_REVENUE.xlsx) into the
+    normalized names (revenue.xlsx). Both states mean data is ready.
+    """
     paths = config["paths"]
     raw_temp = Path(paths["raw_temp_month_dir"])
-    filenames = [
-        paths.get("revenue_filename", ""),
-        paths.get("backlog_filename", ""),
-        paths.get("gl_filename", ""),
-    ]
-    # Count how many required files exist
-    found = [raw_temp / f for f in filenames if f and (raw_temp / f).exists()]
-    if not raw_temp.exists() or not found:
-        raise FileNotFoundError(
-            f"No raw test data found for report month {month}.\n"
-            f"Expected files in: {raw_temp}\n"
-            f"Files checked: {filenames}\n"
-            "Place the monthly QAD export files there, or run with --include-download "
-            "if automated download is supported."
-        )
+    raw_dir = Path(paths["raw_month_dir"])
+
+    # Check 1: promoted files already in raw/
+    raw_path_keys = ("raw_revenue_path", "raw_backlog_path", "raw_gl_path")
+    promoted_files = [Path(paths[k]) for k in raw_path_keys if paths.get(k)]
+    promoted_found = [p for p in promoted_files if p.exists()]
+    if promoted_found:
+        return  # promote already ran — data is ready
+
+    # Check 2: any source files in raw_temp/ (will be promoted in next step)
+    raw_temp_files = list(raw_temp.glob("*")) if raw_temp.exists() else []
+    raw_temp_files = [p for p in raw_temp_files if p.is_file()]
+    if raw_temp_files:
+        return  # pre-promote files present — promote step will handle them
+
+    raise FileNotFoundError(
+        f"No raw source data found for report month {month}.\n"
+        f"Checked for promoted files in : {raw_dir}\n"
+        f"Checked for source files in   : {raw_temp}\n"
+        "Place the monthly QAD export files in the raw_temp directory, "
+        "or run with --include-download if automated download is supported."
+    )
 
 
 def maybe_download(config: dict, include_download: bool, verbose: bool) -> str:

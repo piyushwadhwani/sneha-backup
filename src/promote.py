@@ -40,15 +40,34 @@ def _row_count_xlsx(path: Path) -> int:
         wb.close()
 
 
-def run_promote(month: str, config: dict, force: bool = False) -> PromoteResult:
+def _enabled_filenames(config: dict) -> list[str]:
+    """
+    Return the dest_filename for every enabled download source in settings.xlsx.
+    Falls back to the legacy revenue/backlog/gl path keys only if no enabled
+    sources with a dest_filename are configured.
+    """
+    sources = config.get("download_sources", {})
+    names = [
+        v["dest_filename"]
+        for v in sources.values()
+        if v.get("enabled") and v.get("dest_filename")
+    ]
+    if names:
+        return names
+    # Legacy fallback for manual-only setups
     paths = config["paths"]
-    src_dir = Path(paths["raw_temp_month_dir"])
-    dst_dir = Path(paths["raw_month_dir"])
-    filenames = [
+    return [
         paths["revenue_filename"],
         paths["backlog_filename"],
         paths["gl_filename"],
     ]
+
+
+def run_promote(month: str, config: dict, force: bool = False) -> PromoteResult:
+    paths = config["paths"]
+    src_dir = Path(paths["raw_temp_month_dir"])
+    dst_dir = Path(paths["raw_month_dir"])
+    filenames = _enabled_filenames(config)
 
     # STEP 2: Validate source
     if not src_dir.exists():
