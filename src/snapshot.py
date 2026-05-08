@@ -23,16 +23,23 @@ class SnapshotExistsError(Exception):
     pass
 
 
-REQUIRED_MAPPING_FILES = [
+# All known mapping files, in preferred snapshot order.
+# A file is "enabled" if it physically exists in mappings/current/.
+# Missing files produce a warning, not an error, so the pipeline can run
+# during development when not all mappings are ready yet.
+ALL_MAPPING_FILES = [
     "customer_mapping.xlsx",
     "account_mapping.xlsx",
     "item_mapping.xlsx",
     "site_mapping.xlsx",
+    "ItemGroupMapping.xlsx",
+    "BillToExclude.xlsx",
+    "CustTypeMapping.xlsx",
 ]
 
-OPTIONAL_MAPPING_FILES = [
-    "ItemGroupMapping.xlsx",
-]
+# Legacy aliases kept for backward compatibility
+REQUIRED_MAPPING_FILES = ALL_MAPPING_FILES  # no longer strictly required
+OPTIONAL_MAPPING_FILES: list[str] = []
 
 
 def _resolve_mappings_current(config: dict) -> Path:
@@ -110,20 +117,24 @@ def run_snapshot(month: str, config: dict) -> dict:
         if overwrite != "yes":
             raise SnapshotExistsError(f"Snapshot already exists for {month}.")
 
-    missing_files = [name for name in REQUIRED_MAPPING_FILES if not (src_dir / name).is_file()]
-    if missing_files:
+    # Only snapshot files that actually exist; warn about missing ones.
+    files_to_snapshot = [name for name in ALL_MAPPING_FILES if (src_dir / name).is_file()]
+    missing_files = [name for name in ALL_MAPPING_FILES if not (src_dir / name).is_file()]
+
+    if not files_to_snapshot:
         raise FileNotFoundError(
-            f"Missing mapping files in {src_dir}: {', '.join(missing_files)}"
+            f"No mapping files found in {src_dir}. "
+            "Add at least one mapping file (e.g. customer_mapping.xlsx) before snapshotting."
+        )
+    if missing_files:
+        print(
+            f"Warning: {len(missing_files)} mapping file(s) not found and will be skipped: "
+            + ", ".join(missing_files)
         )
 
     ensure_dir(str(snap_dir))
     snapshot_timestamp = datetime.now().isoformat(timespec="seconds")
     files_meta: dict[str, dict[str, int | str]] = {}
-
-    files_to_snapshot = list(REQUIRED_MAPPING_FILES)
-    for file_name in OPTIONAL_MAPPING_FILES:
-        if (src_dir / file_name).is_file():
-            files_to_snapshot.append(file_name)
 
     for file_name in files_to_snapshot:
         source_path = src_dir / file_name

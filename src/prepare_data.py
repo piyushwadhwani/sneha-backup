@@ -273,11 +273,15 @@ def prepare(month: str, config: dict) -> PrepareResult:
         ("item_mapping",     "item_mapping.xlsx"),
         ("site_mapping",     "site_mapping.xlsx"),
     ]:
+        # Treat as optional if the file doesn't exist — allows running the
+        # pipeline during development when not all mappings are ready yet.
+        src_path = _snap_path(filename)
+        is_present = src_path.exists()
         _prepare_one(
             pl, mapping_key,
-            _snap_path(filename),
+            src_path,
             prepared_dir / f"{mapping_key}.parquet",
-            sheet, result, required=True,
+            sheet, result, required=is_present,
         )
 
     # ItemGroupMapping is optional

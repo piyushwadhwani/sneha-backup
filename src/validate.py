@@ -52,6 +52,38 @@ class ValidationFailedError(Exception):
         self.report = report
 
 
+def _enabled_dataset_keys(config: dict) -> set[str]:
+    """
+    Return the set of raw dataset keys (matching RAW_SPECS keys: 'revenue',
+    'order_backlog', 'gl') whose download source is enabled in settings.xlsx.
+
+    A dataset is considered enabled if ANY of its download sources has
+    enabled=True, OR if no download_sources are configured at all (legacy /
+    manual-only setups where everything is assumed present).
+    """
+    sources = config.get("download_sources", {})
+    if not sources:
+        return set(RAW_SPECS.keys())  # legacy: validate everything
+
+    # Map source keys to dataset keys by their report_type or key prefix.
+    # Keys in download_sources that share a dataset are grouped by the
+    # leading word before the first underscore (revenue_, backlog_, gl_).
+    # The legacy manual sources use exact names: 'revenue', 'order_backlog', 'gl_transactions'.
+    enabled: set[str] = set()
+    for src_key, src_val in sources.items():
+        if not src_val.get("enabled"):
+            continue
+        # Map source key → dataset key
+        sk = src_key.lower()
+        if sk.startswith("revenue") or "revenue" in sk:
+            enabled.add("revenue")
+        if sk.startswith("backlog") or "backlog" in sk or sk == "order_backlog":
+            enabled.add("order_backlog")
+        if sk.startswith("gl") or "gl_" in sk or sk == "gl_transactions":
+            enabled.add("gl")
+    return enabled
+
+
 class ValidationRunner:
     def __init__(self, month: str, config: dict):
         self.month = _require_month(month)
@@ -69,6 +101,9 @@ class ValidationRunner:
 
         self.raw_frames: dict[str, pd.DataFrame] = {}
         self.mapping_frames: dict[str, pd.DataFrame] = {}
+
+        # Only validate datasets whose download sources are enabled in settings
+        self._enabled_datasets = _enabled_dataset_keys(config)
 
     def build_report(self) -> ValidationReport:
         return ValidationReport(
@@ -127,6 +162,8 @@ class ValidationRunner:
 
     def _check_raw_file_existence_and_loads(self) -> None:
         for dataset_name, spec in RAW_SPECS.items():
+            if dataset_name not in self._enabled_datasets:
+                continue
             check_name = spec["label"]
             path = Path(self.paths[spec["path_key"]])
             if not path.exists():
@@ -310,21 +347,23 @@ class ValidationRunner:
             self.row_counts[mapping_name] = len(frame)
 
         if missing_files:
+            # Missing mapping files are warnings during development — the pipeline
+            # continues without them (referential integrity checks are skipped for
+            # any mapping whose frame is None).
             message = (
-                f"Mapping snapshot is incomplete. Missing files: {', '.join(missing_files)}. "
-                "Run promote after confirming mappings/current contains the latest mapping workbooks."
+                f"Mapping snapshot is incomplete ({len(missing_files)} file(s) missing: "
+                f"{', '.join(missing_files)}). Checks that depend on these mappings will be skipped."
             )
-            self._emit_error(check_name, message, f"missing {len(missing_files)} file(s)", message)
-            return
+            self._emit_warn(check_name, message, f"missing {len(missing_files)} file(s)", message)
 
-        if len(self.mapping_frames) != len(MAPPING_SPECS):
-            if not any(error.check_name == check_name for error in self.errors):
-                message = "One or more mapping snapshots could not be loaded."
-                self._emit_error(check_name, message, "unreadable", message)
+        if not self.mapping_frames:
+            message = "No mapping files could be loaded from the snapshot."
+            self._emit_error(check_name, message, "no mappings", message)
             return
 
         total_rows = sum(len(frame) for frame in self.mapping_frames.values())
-        self._emit_pass(check_name, f"{total_rows} rows")
+        loaded = len(self.mapping_frames)
+        self._emit_pass(check_name, f"{loaded} file(s), {total_rows} rows") if not missing_files else None
 
     def _check_mapping_columns(self) -> None:
         for mapping_name, spec in MAPPING_SPECS.items():
