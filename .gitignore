@@ -40,3 +40,4 @@ runtime/browser-profiles/
 # Test caches
 .pytest_cache/
 .coverage
+code.zip
