@@ -17,3 +17,4 @@ faker>=24.0.0
 # requests>=2.31.0
 # office365-rest-python-client>=2.5.0
 # imaplib2>=3.6
+fastexcel
