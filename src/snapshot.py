@@ -100,6 +100,22 @@ def _set_read_only_recursive(snap_dir: Path) -> None:
             print(f"Warning: failed to set read-only permissions on {path}: {exc}")
 
 
+def _set_writable_recursive(snap_dir: Path) -> None:
+    """Restore write permissions on a read-only snapshot directory before overwriting."""
+    if os.name == "nt":
+        return
+    if not snap_dir.exists():
+        return
+
+    paths = [snap_dir]
+    paths.extend(sorted(snap_dir.rglob("*")))
+    for path in paths:
+        try:
+            path.chmod(0o755)
+        except OSError as exc:
+            print(f"Warning: failed to restore write permissions on {path}: {exc}")
+
+
 def run_snapshot(month: str, config: dict) -> dict:
     if not MONTH_PATTERN.fullmatch(month):
         raise ConfigError("Month must use YYYY-MM format.")
@@ -133,6 +149,7 @@ def run_snapshot(month: str, config: dict) -> dict:
         )
 
     ensure_dir(str(snap_dir))
+    _set_writable_recursive(snap_dir)  # restore write permissions if previously locked
     snapshot_timestamp = datetime.now().isoformat(timespec="seconds")
     files_meta: dict[str, dict[str, int | str]] = {}
 
