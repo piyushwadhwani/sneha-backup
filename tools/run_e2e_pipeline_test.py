@@ -292,9 +292,10 @@ def run_prepare_step(config: dict, month: str, verbose: bool) -> str:
     if verbose:
         for w in result.warnings:
             log.info(f"    [prepare] WARN: {w}")
-    files_ok = len(result.prepared_files)
+    files_ok = len(result.files_written)
+    files_skipped = len(result.files_skipped)
     files_warn = len(result.warnings)
-    return f"prepared={files_ok} files  warnings={files_warn}"
+    return f"prepared={files_ok} files  skipped={files_skipped}  warnings={files_warn}"
 
 
 def run_sqlmesh_transformations(config: dict, month: str, verbose: bool) -> Any:
