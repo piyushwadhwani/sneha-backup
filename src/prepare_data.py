@@ -73,6 +73,16 @@ def _normalise_columns(pl, frame: Any) -> Any:
     return frame
 
 
+def _write_empty_parquet(
+    pl,
+    out_path: Path,
+    columns: list[str],
+) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    empty = pl.DataFrame({c: pl.Series(name=c, values=[], dtype=pl.Utf8) for c in columns})
+    empty.write_parquet(str(out_path))
+
+
 def _read_tabular(pl, source_path: Path, sheet: str) -> Any:
     suffix = source_path.suffix.lower()
     if suffix == ".csv":
@@ -236,6 +246,47 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
         required=bool(raw_sources["gl"]),
     )
 
+    # Keep SQLMesh staging robust when optional files are absent.
+    if "backlog" not in result.files_written:
+        backlog_path = prepared_dir / "backlog.parquet"
+        _write_empty_parquet(
+            pl,
+            backlog_path,
+            [
+                "snapshot_date",
+                "customer_code",
+                "item_code",
+                "site_code",
+                "order_number",
+                "order_value",
+                "quantity",
+                "expected_ship_date",
+            ],
+        )
+        result.files_written["backlog"] = str(backlog_path)
+        result.warnings.append("backlog source missing; wrote empty backlog.parquet placeholder")
+        result.files_skipped.pop("backlog", None)
+
+    if "gl_transactions" not in result.files_written:
+        gl_path = prepared_dir / "gl_transactions.parquet"
+        _write_empty_parquet(
+            pl,
+            gl_path,
+            [
+                "date",
+                "account_code",
+                "description",
+                "debit",
+                "credit",
+                "reference",
+                "period",
+                "journal_type",
+            ],
+        )
+        result.files_written["gl_transactions"] = str(gl_path)
+        result.warnings.append("gl source missing; wrote empty gl_transactions.parquet placeholder")
+        result.files_skipped.pop("gl_transactions", None)
+
     snap_dir = Path(paths["snapshot_dir"])
 
     def _mapping_path(path_key: str) -> Path | None:
@@ -267,6 +318,17 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
             continue
         _prepare_one(pl, mapping_key, src, prepared_dir / out_name, sheet, result, required=False)
 
+    if "site_mapping" not in result.files_written:
+        site_path = prepared_dir / "site_mapping.parquet"
+        _write_empty_parquet(
+            pl,
+            site_path,
+            ["site_code", "site_name", "region", "country", "reporting_currency", "currency"],
+        )
+        result.files_written["site_mapping"] = str(site_path)
+        result.warnings.append("site mapping missing; wrote empty site_mapping.parquet placeholder")
+        result.files_skipped.pop("site_mapping", None)
+
     mappings_current = Path(paths.get("mappings_current", "mappings/current"))
     item_group_name = "ItemGroupMapping.xlsx"
     item_group_src = (snap_dir / item_group_name) if (snap_dir / item_group_name).exists() else (mappings_current / item_group_name)
@@ -279,6 +341,13 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
         result=result,
         required=False,
     )
+
+    item_group_out = prepared_dir / "item_group_mapping.parquet"
+    if item_group_out.exists():
+        item_group_frame = pl.read_parquet(str(item_group_out))
+        if "item_group" not in item_group_frame.columns and "itemgroup" in item_group_frame.columns:
+            item_group_frame = item_group_frame.rename({"itemgroup": "item_group"})
+            item_group_frame.write_parquet(str(item_group_out))
 
     def _find_optional_raw(stem: str) -> Path:
         for ext in (".xlsx", ".csv"):

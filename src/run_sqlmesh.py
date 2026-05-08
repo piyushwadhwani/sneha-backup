@@ -75,6 +75,11 @@ logger = logging.getLogger(__name__)
 # Schema name SQLMesh uses when materialising models named "reporting_automation.*"
 _SM_SCHEMA = "reporting_automation"
 
+# Avoid collision with DuckDB catalog name derived from sqlmesh.db.
+# SQLMesh defaults state schema to "sqlmesh", which becomes ambiguous when the
+# attached catalog is also named "sqlmesh".
+_SM_STATE_SCHEMA = "sqlmesh_state"
+
 # Tables that export.py expects to find in the connection
 _CURATED_TABLES = ["curated_revenue", "curated_backlog", "curated_gl"]
 
@@ -145,7 +150,8 @@ def _run_sqlmesh_plan(
     sm_config = Config(
         gateways={
             "default": GatewayConfig(
-                connection=DuckDBConnectionConfig(database=db_path)
+                connection=DuckDBConnectionConfig(database=db_path),
+                state_schema=_SM_STATE_SCHEMA,
             )
         },
         variables=variables,

@@ -12,14 +12,14 @@ MODEL (
 );
 
 SELECT DISTINCT
-  NULLIF(TRIM(site_code),             '') AS site_code,
-  NULLIF(TRIM(site_name),             '') AS site_name,
-  NULLIF(TRIM(region),                '') AS site_region,
-  NULLIF(TRIM(country),               '') AS site_country,
+  NULLIF(TRIM(CAST(site_code AS VARCHAR)), '') AS site_code,
+  NULLIF(TRIM(CAST(site_name AS VARCHAR)), '') AS site_name,
+  NULLIF(TRIM(CAST(region AS VARCHAR)),    '') AS site_region,
+  NULLIF(TRIM(CAST(country AS VARCHAR)),   '') AS site_country,
   COALESCE(
-    NULLIF(TRIM(reporting_currency),  ''),
-    NULLIF(TRIM(currency),            ''),
+    NULLIF(TRIM(CAST(reporting_currency AS VARCHAR)), ''),
+    NULLIF(TRIM(CAST(currency AS VARCHAR)),           ''),
     'USD'
   )                                        AS reporting_currency
 FROM read_parquet(@PREPARED_SITE_MAPPING_PATH)
-WHERE NULLIF(TRIM(site_code), '') IS NOT NULL
+WHERE NULLIF(TRIM(CAST(site_code AS VARCHAR)), '') IS NOT NULL

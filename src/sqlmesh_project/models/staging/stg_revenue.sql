@@ -13,14 +13,20 @@ MODEL (
 );
 
 SELECT
-  TRY_CAST(date         AS DATE)           AS date,
-  NULLIF(TRIM(customer_code), '')          AS customer_code,
-  NULLIF(TRIM(item_code),     '')          AS item_code,
-  NULLIF(TRIM(site_code),     '')          AS site_code,
-  NULLIF(TRIM(order_number),  '')          AS order_number,
-  TRY_CAST(revenue_amount AS DECIMAL(15,2)) AS revenue_amount,
-  TRY_CAST(quantity       AS DECIMAL(15,4)) AS quantity,
-  NULLIF(TRIM(currency),      '')          AS currency
+  TRY_CAST(inv_date AS DATE)                                    AS date,
+  NULLIF(TRIM(CAST(bill_to AS VARCHAR)), '')                    AS customer_code,
+  NULLIF(TRIM(CAST(item_number AS VARCHAR)), '')                AS item_code,
+  NULLIF(TRIM(CAST(site AS VARCHAR)), '')                       AS site_code,
+  NULLIF(TRIM(CAST(sales_order AS VARCHAR)), '')                AS order_number,
+  COALESCE(
+    TRY_CAST(ext_inv_val_originalcurrency AS DECIMAL(15,2)),
+    TRY_CAST(ext_inv_val_usd AS DECIMAL(15,2))
+  )                                                              AS revenue_amount,
+  TRY_CAST(qty_invoiced AS DECIMAL(15,4))                        AS quantity,
+  COALESCE(NULLIF(TRIM(CAST(currency_original AS VARCHAR)), ''), 'USD') AS currency
 FROM read_parquet(@PREPARED_REVENUE_PATH)
-WHERE TRY_CAST(revenue_amount AS DECIMAL(15,2)) > 0
-  AND TRY_CAST(date AS DATE) IS NOT NULL
+WHERE COALESCE(
+    TRY_CAST(ext_inv_val_originalcurrency AS DECIMAL(15,2)),
+    TRY_CAST(ext_inv_val_usd AS DECIMAL(15,2))
+  ) > 0
+  AND TRY_CAST(inv_date AS DATE) IS NOT NULL

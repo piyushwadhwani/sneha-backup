@@ -236,24 +236,57 @@ def build_cumulative_tables(
             )
 
         elif table_name == "gl_transactions":
-            con.execute(
-                f"""
-                CREATE OR REPLACE VIEW ytd_gl_by_category AS
-                SELECT
-                  category,
-                  subcategory,
-                  report_month,
-                  SUM(debit) AS total_debit,
-                  SUM(credit) AS total_credit,
-                  SUM(net_amount) AS net_amount,
-                  SUM(SUM(net_amount)) OVER (
-                    PARTITION BY category, subcategory ORDER BY report_month
-                  ) AS cumulative_net
-                FROM {_safe_identifier(cumulative_table)}
-                GROUP BY category, subcategory, report_month
-                ORDER BY category, subcategory, report_month
-                """
+            has_subcategory = bool(
+                _fetch_scalar(
+                    con,
+                    """
+                    SELECT COUNT(*)
+                    FROM information_schema.columns
+                    WHERE table_name = ? AND column_name = 'subcategory'
+                    """,
+                    [cumulative_table],
+                    default=0,
+                )
             )
+
+            if has_subcategory:
+                con.execute(
+                    f"""
+                    CREATE OR REPLACE VIEW ytd_gl_by_category AS
+                    SELECT
+                      category,
+                      subcategory,
+                      report_month,
+                      SUM(debit) AS total_debit,
+                      SUM(credit) AS total_credit,
+                      SUM(net_amount) AS net_amount,
+                      SUM(SUM(net_amount)) OVER (
+                        PARTITION BY category, subcategory ORDER BY report_month
+                      ) AS cumulative_net
+                    FROM {_safe_identifier(cumulative_table)}
+                    GROUP BY category, subcategory, report_month
+                    ORDER BY category, subcategory, report_month
+                    """
+                )
+            else:
+                con.execute(
+                    f"""
+                    CREATE OR REPLACE VIEW ytd_gl_by_category AS
+                    SELECT
+                      category,
+                      CAST(NULL AS VARCHAR) AS subcategory,
+                      report_month,
+                      SUM(debit) AS total_debit,
+                      SUM(credit) AS total_credit,
+                      SUM(net_amount) AS net_amount,
+                      SUM(SUM(net_amount)) OVER (
+                        PARTITION BY category ORDER BY report_month
+                      ) AS cumulative_net
+                    FROM {_safe_identifier(cumulative_table)}
+                    GROUP BY category, report_month
+                    ORDER BY category, report_month
+                    """
+                )
             _register_view(result, "ytd_gl_by_category")
 
 
