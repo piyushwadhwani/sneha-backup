@@ -414,31 +414,22 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
             item_group_frame = item_group_frame.rename({"itemgroup": "item_group"})
             item_group_frame.write_parquet(str(item_group_out))
 
-    def _find_optional_raw(stem: str) -> Path:
-        for ext in (".xlsx", ".csv"):
-            p = raw_dir / f"{stem}{ext}"
-            if p.exists():
-                return p
-        return raw_dir / f"{stem}.xlsx"
-
-    _prepare_one(
-        pl,
-        logical_name="hsiocfc_revenue",
-        source_path=_find_optional_raw("HSIOCFC_REVENUE"),
-        out_path=prepared_dir / "hsiocfc_revenue.parquet",
-        sheet=sheet,
-        result=result,
-        required=False,
-    )
-    _prepare_one(
-        pl,
-        logical_name="hsiochn_revenue",
-        source_path=_find_optional_raw("HSIOCHN_REVENUE"),
-        out_path=prepared_dir / "hsiochn_revenue.parquet",
-        sheet=sheet,
-        result=result,
-        required=False,
-    )
+    for source_key, source_cfg in (config.get("download_sources") or {}).items():
+        if not source_cfg.get("enabled"):
+            continue
+        dest_filename = source_cfg.get("dest_filename")
+        if not dest_filename:
+            continue
+        stem = Path(str(dest_filename)).stem.lower()
+        _prepare_one(
+            pl,
+            logical_name=stem,
+            source_path=raw_dir / str(dest_filename),
+            out_path=prepared_dir / f"{stem}.parquet",
+            sheet=sheet,
+            result=result,
+            required=False,
+        )
 
     logger.info(
         "Preparation complete: %d files written, %d skipped, %d warnings",
