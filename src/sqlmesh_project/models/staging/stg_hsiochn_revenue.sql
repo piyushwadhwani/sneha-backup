@@ -2,7 +2,7 @@
 -- Reads the prepared HSIOCHN_REVENUE parquet (produced by prepare_data.py).
 -- Identical column layout to stg_hsiocfc_revenue — same schema is intentional.
 --
--- Required variable: HSIOCHN_REVENUE_PATH
+-- Path resolved via @prepared_path macro from report_month or PREPARED_DATA_DIR
 
 MODEL (
   name reporting_automation.stg_hsiochn_revenue,
@@ -58,4 +58,4 @@ SELECT
   NULLIF(TRIM(CAST(domain AS VARCHAR)),                      '') AS domain,
   NULLIF(TRIM(CAST(currency_original AS VARCHAR)),           '') AS currency_original,
   'HSIOCHN_REVENUE'                  AS source_file
-FROM read_parquet(@HSIOCHN_REVENUE_PATH)
+FROM read_parquet(@prepared_path('hsiochn_revenue.parquet'))

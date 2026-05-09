@@ -2,7 +2,7 @@
 -- Reads prepared order-backlog parquet (produced by prepare_data.py).
 -- Casts types; removes blank/null rows that lack key fields.
 --
--- Required variable: PREPARED_BACKLOG_PATH
+-- Path resolved via @prepared_path macro from report_month or PREPARED_DATA_DIR
 
 MODEL (
   name reporting_automation.stg_backlog,
@@ -20,6 +20,6 @@ SELECT
   TRY_CAST(order_value        AS DECIMAL(15,2))  AS order_value,
   TRY_CAST(quantity           AS DECIMAL(15,4))  AS quantity,
   TRY_CAST(expected_ship_date AS DATE)           AS expected_ship_date
-FROM read_parquet(@PREPARED_BACKLOG_PATH)
+FROM read_parquet(@prepared_path('backlog.parquet'))
 WHERE TRY_CAST(order_value AS DECIMAL(15,2)) > 0
   AND TRY_CAST(snapshot_date AS DATE) IS NOT NULL

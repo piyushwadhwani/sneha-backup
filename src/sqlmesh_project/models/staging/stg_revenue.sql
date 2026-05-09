@@ -3,7 +3,7 @@
 -- Column names are already normalised by Polars; this model only casts types
 -- and removes blanks. No business joins here.
 --
--- Required variable: PREPARED_REVENUE_PATH
+-- Path resolved via @prepared_path macro from report_month or PREPARED_DATA_DIR
 
 MODEL (
   name reporting_automation.stg_revenue,
@@ -31,7 +31,7 @@ SELECT
     NULLIF(TRIM(CAST(domain        AS VARCHAR)), ''),
     NULLIF(TRIM(CAST(source_domain AS VARCHAR)), '')
   )                                                              AS domain
-FROM read_parquet(@PREPARED_REVENUE_PATH)
+FROM read_parquet(@prepared_path('revenue.parquet'))
 WHERE COALESCE(
     TRY_CAST(ext_inv_val_originalcurrency AS DECIMAL(15,2)),
     TRY_CAST(ext_inv_val_usd AS DECIMAL(15,2))

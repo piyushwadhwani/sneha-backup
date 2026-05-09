@@ -2,7 +2,7 @@
 -- Loads the site mapping from the month-snapshot parquet.
 -- Keyed on site_code; exposes name, region, country, reporting_currency.
 --
--- Required variable: PREPARED_SITE_MAPPING_PATH
+-- Path resolved via @prepared_path macro from report_month or PREPARED_DATA_DIR
 
 MODEL (
   name reporting_automation.map_site,
@@ -21,5 +21,5 @@ SELECT DISTINCT
     NULLIF(TRIM(CAST(currency AS VARCHAR)),           ''),
     'USD'
   )                                        AS reporting_currency
-FROM read_parquet(@PREPARED_SITE_MAPPING_PATH)
+FROM read_parquet(@prepared_path('site_mapping.parquet'))
 WHERE NULLIF(TRIM(CAST(site_code AS VARCHAR)), '') IS NOT NULL

@@ -6,7 +6,7 @@
 -- Source traceability columns (source_key, source_file, source_domain, domain)
 -- are stamped by prepare_data.py before the parquet is written.
 --
--- Required variable: PREPARED_REVENUE_PATH
+-- Path resolved via @prepared_path macro from report_month or PREPARED_DATA_DIR
 
 MODEL (
   name reporting_automation.stg_revenue_qad_all_domains,
@@ -67,4 +67,4 @@ SELECT
     NULLIF(TRIM(CAST(domain        AS VARCHAR)), ''),
     NULLIF(TRIM(CAST(source_domain AS VARCHAR)), '')
   )                                                           AS domain
-FROM read_parquet(@PREPARED_REVENUE_PATH)
+FROM read_parquet(@prepared_path('revenue.parquet'))

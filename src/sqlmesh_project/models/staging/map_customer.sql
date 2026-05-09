@@ -16,5 +16,5 @@ SELECT DISTINCT
   NULLIF(TRIM(customer_name),    '') AS customer_name,
   NULLIF(TRIM(region),           '') AS customer_region,
   NULLIF(TRIM(segment),          '') AS customer_segment
-FROM read_parquet(@PREPARED_CUSTOMER_MAPPING_PATH)
+FROM read_parquet(@prepared_path('customer_mapping.parquet'))
 WHERE NULLIF(TRIM(customer_code), '') IS NOT NULL

@@ -3,7 +3,7 @@
 -- All columns already normalised by Polars; this model preserves them verbatim
 -- for downstream enrichment.
 --
--- Required variable: HSIOCFC_REVENUE_PATH
+-- Path resolved via @prepared_path macro from report_month or PREPARED_DATA_DIR
 
 MODEL (
   name reporting_automation.stg_hsiocfc_revenue,
@@ -59,4 +59,4 @@ SELECT
   NULLIF(TRIM(CAST(domain AS VARCHAR)),                      '') AS domain,
   NULLIF(TRIM(CAST(currency_original AS VARCHAR)),           '') AS currency_original,
   'HSIOCFC_REVENUE'                  AS source_file
-FROM read_parquet(@HSIOCFC_REVENUE_PATH)
+FROM read_parquet(@prepared_path('hsiocfc_revenue.parquet'))

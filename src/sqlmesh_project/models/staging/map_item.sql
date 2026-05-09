@@ -2,7 +2,7 @@
 -- Loads the item mapping from the month-snapshot parquet.
 -- Keyed on item_code; exposes name, product_family, product_line.
 --
--- Required variable: PREPARED_ITEM_MAPPING_PATH
+-- Path resolved via @prepared_path macro from report_month or PREPARED_DATA_DIR
 
 MODEL (
   name reporting_automation.map_item,
@@ -16,5 +16,5 @@ SELECT DISTINCT
   NULLIF(TRIM(item_name),       '') AS item_name,
   NULLIF(TRIM(product_family),  '') AS product_family,
   NULLIF(TRIM(product_line),    '') AS product_line
-FROM read_parquet(@PREPARED_ITEM_MAPPING_PATH)
+FROM read_parquet(@prepared_path('item_mapping.parquet'))
 WHERE NULLIF(TRIM(item_code), '') IS NOT NULL

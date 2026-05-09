@@ -130,7 +130,7 @@
                 "itemcost_hsioin"
             ]
         },
-                {
+        {
             "name": "itemcost_hsiovtnn",
             "type": "debugpy",
             "request": "launch",
@@ -142,6 +142,18 @@
                 "2026-04",
                 "--qad-report",
                 "itemcost_hsiovtnm"
+            ]
+        },
+        {
+            "name": "prepare_data",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/prepare_data.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
             ]
         }
     ]

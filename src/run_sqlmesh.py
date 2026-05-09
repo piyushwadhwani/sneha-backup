@@ -107,27 +107,12 @@ def _sqlmesh_available() -> bool:
 def _build_sm_variables(month: str, config: dict, prepared_dir: Path) -> dict[str, Any]:
     """Build the SQLMesh variable dict from the pipeline config."""
     transform_cfg = config.get("transform", {})
-
-    def _prep(name: str) -> str:
-        return str((prepared_dir / name).resolve())
-
     return {
-        "report_month":                      month,
-        "fx_rate":                           float(transform_cfg.get("fx_rate", 1.35)),
-        "EXCEL_DATA_SHEET":                  str(transform_cfg.get("excel_data_sheet", "Sheet1")),
-        # Raw source parquets
-        "PREPARED_REVENUE_PATH":             _prep("revenue.parquet"),
-        "PREPARED_BACKLOG_PATH":             _prep("backlog.parquet"),
-        "PREPARED_GL_PATH":                  _prep("gl_transactions.parquet"),
-        # Mapping parquets
-        "PREPARED_CUSTOMER_MAPPING_PATH":    _prep("customer_mapping.parquet"),
-        "PREPARED_ACCOUNT_MAPPING_PATH":     _prep("account_mapping.parquet"),
-        "PREPARED_ITEM_MAPPING_PATH":        _prep("item_mapping.parquet"),
-        "PREPARED_SITE_MAPPING_PATH":        _prep("site_mapping.parquet"),
-        "PREPARED_ITEM_GROUP_MAPPING_PATH":  _prep("item_group_mapping.parquet"),
-        # Optional HSIO revenue files
-        "HSIOCFC_REVENUE_PATH":              _prep("hsiocfc_revenue.parquet"),
-        "HSIOCHN_REVENUE_PATH":              _prep("hsiochn_revenue.parquet"),
+        "report_month":       month,
+        "fx_rate":            float(transform_cfg.get("fx_rate", 1.35)),
+        "EXCEL_DATA_SHEET":   str(transform_cfg.get("excel_data_sheet", "Sheet1")),
+        # Absolute base dir used by the @prepared_path macro in staging models
+        "PREPARED_DATA_DIR":  str(prepared_dir.resolve()),
     }
 
 
