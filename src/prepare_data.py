@@ -96,10 +96,15 @@ def _read_tabular(pl, source_path: Path, sheet: str) -> Any:
     if suffix == ".csv":
         return pl.read_csv(source_path)
     if suffix in {".xlsx", ".xls"}:
+        def _first_if_dict(result: Any) -> Any:
+            if isinstance(result, dict):
+                return next(iter(result.values()))
+            return result
         try:
-            return pl.read_excel(source_path, sheet_name=sheet)
+            return _first_if_dict(pl.read_excel(source_path, sheet_name=sheet))
         except Exception:
-            return pl.read_excel(source_path, sheet_id=0)
+            # sheet_id=1 is the first sheet in Polars 1.x (0 returns all sheets as dict)
+            return _first_if_dict(pl.read_excel(source_path, sheet_id=1))
     raise ValueError(f"Unsupported source format: {source_path}")
 
 
