@@ -138,7 +138,7 @@ def _infer_source_domain(source_key: str, dest_filename: str) -> str:
 
 
 def _enabled_raw_sources(config: dict[str, Any], raw_dir: Path) -> dict[str, list[_RawSourceInfo]]:
-    grouped: dict[str, list[_RawSourceInfo]] = {"revenue": [], "backlog": [], "gl": []}
+    grouped: dict[str, list[_RawSourceInfo]] = {"revenue": [], "backlog": [], "gl": [],"item":[]}
     sources = config.get("download_sources") or {}
 
     for source_key, source_cfg in sources.items():
@@ -297,6 +297,15 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
         logical_name="gl_transactions",
         sources=raw_sources["gl"],
         out_path=prepared_dir / "gl_transactions.parquet",
+        sheet=sheet,
+        result=result,
+        required=bool(raw_sources["gl"]),
+    )
+    _prepare_many(
+        pl,
+        logical_name="item_cost",
+        sources=raw_sources["gl"],
+        out_path=prepared_dir / "item_cost.parquet",
         sheet=sheet,
         result=result,
         required=bool(raw_sources["gl"]),

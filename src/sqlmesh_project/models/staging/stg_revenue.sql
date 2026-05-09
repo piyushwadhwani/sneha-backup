@@ -12,28 +12,38 @@ MODEL (
   description 'Staged revenue: typed and cleaned from prepared parquet'
 );
 
+MODEL (
+  name reporting_automation.stg_revenue_qad_all_domains,
+  kind FULL,
+  dialect duckdb,
+  description 'Clean QAD revenue detail across all domains with CHN/CFC item group correction'
+);
+
 SELECT
-  TRY_CAST(inv_date AS DATE)                                    AS date,
-  NULLIF(TRIM(CAST(bill_to AS VARCHAR)), '')                    AS customer_code,
-  NULLIF(TRIM(CAST(item_number AS VARCHAR)), '')                AS item_code,
-  NULLIF(TRIM(CAST(site AS VARCHAR)), '')                       AS site_code,
-  NULLIF(TRIM(CAST(sales_order AS VARCHAR)), '')                AS order_number,
-  COALESCE(
-    TRY_CAST(ext_inv_val_originalcurrency AS DECIMAL(15,2)),
-    TRY_CAST(ext_inv_val_usd AS DECIMAL(15,2))
-  )                                                              AS revenue_amount,
-  TRY_CAST(qty_invoiced AS DECIMAL(15,4))                        AS quantity,
-  COALESCE(NULLIF(TRIM(CAST(currency_original AS VARCHAR)), ''), 'USD') AS currency,
-  NULLIF(TRIM(CAST(source_key    AS VARCHAR)), '')               AS source_key,
-  NULLIF(TRIM(CAST(source_file   AS VARCHAR)), '')               AS source_file,
-  NULLIF(TRIM(CAST(source_domain AS VARCHAR)), '')               AS source_domain,
-  COALESCE(
-    NULLIF(TRIM(CAST(domain        AS VARCHAR)), ''),
-    NULLIF(TRIM(CAST(source_domain AS VARCHAR)), '')
-  )                                                              AS domain
-FROM read_parquet(@prepared_path('revenue.parquet'))
-WHERE COALESCE(
-    TRY_CAST(ext_inv_val_originalcurrency AS DECIMAL(15,2)),
-    TRY_CAST(ext_inv_val_usd AS DECIMAL(15,2))
-  ) > 0
-  AND TRY_CAST(inv_date AS DATE) IS NOT NULL
+  r.* EXCLUDE (pg, item_group),
+
+  r.pg AS pg_original,
+  r.item_group AS item_group_original,
+
+  CASE
+    WHEN r.source_domain IN ('HSIOCHN', 'HSIOCFC')
+      THEN COALESCE(m.pg_mapped, r.pg)
+    ELSE r.pg
+  END AS pg,
+
+  CASE
+    WHEN r.source_domain IN ('HSIOCHN', 'HSIOCFC')
+      THEN COALESCE(m.item_group_mapped, r.item_group)
+    ELSE r.item_group
+  END AS item_group,
+
+  CASE
+    WHEN r.source_domain NOT IN ('HSIOCHN', 'HSIOCFC') THEN 'NOT_REQUIRED'
+    WHEN r.pc IS NULL THEN 'NO_PC'
+    WHEN m.pc IS NOT NULL THEN 'MAPPED'
+    ELSE 'UNMAPPED'
+  END AS item_group_mapping_status
+
+FROM reporting_automation.stg_revenue_qad_all_domains_raw r
+LEFT JOIN reporting_automation.map_item_group m
+  ON UPPER(TRIM(r.pc)) = UPPER(TRIM(m.pc));
