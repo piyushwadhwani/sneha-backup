@@ -27,7 +27,6 @@ import shutil
 import time
 from datetime import date, datetime
 from pathlib import Path
-import traceback
 
 from playwright.sync_api import Page
 
@@ -200,18 +199,9 @@ class QADReportDownloader(QADDownloader):
             go_to_domain(page, domain, timeouts)
 
         LOGGER.info("Opening report URL: %s", report_url)
-        context = page.context
-        context.tracing.start(    screenshots=True,    snapshots=True,    sources=True)
         page.goto(report_url, wait_until="domcontentloaded", timeout=timeouts.page_load)
-        try:
-        
-            wait_page_anchor(page, spec.page_anchor_selector, timeouts)
-            wait_no_qad_loading(page, timeouts.page_load)
-        except Exception as e:
-                context.tracing.stop(path="trace.zip")
-                LOGGER.error("Error in wait_no_qad_loading: %s", e)
-                traceback.print_exc()
-                pass
+        wait_page_anchor(page, spec.page_anchor_selector, timeouts)
+        wait_no_qad_loading(page, timeouts.page_load)
 
         if spec.clear_filters:
             clear_filters_if_available(page, timeouts)

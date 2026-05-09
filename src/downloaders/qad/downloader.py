@@ -106,8 +106,9 @@ class QADDownloader(BaseDownloader):
     def _dest_path_for(config: DownloadConfig) -> Path:
         return Path(config.dest_dir) / config.dest_filename
 
-    @staticmethod
+    @classmethod
     def _failed_result(
+        cls,
         config: DownloadConfig,
         t0: float,
         error: str,
@@ -117,8 +118,8 @@ class QADDownloader(BaseDownloader):
             file_key=config.file_key,
             dest_filename=config.dest_filename,
             status="failed",
-            source_type=QADDownloader.source_type,
-            dest_path=str(QADDownloader._dest_path_for(config)),
+            source_type=cls.source_type,
+            dest_path=str(cls._dest_path_for(config)),
             size_bytes=None,
             sha256=None,
             duration_seconds=round(time.time() - t0, 3),
