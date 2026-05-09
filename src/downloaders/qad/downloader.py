@@ -4,6 +4,7 @@ from datetime import date
 import logging
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +26,38 @@ if not LOGGER.handlers:
 
 
 _step_last_time: float = 0.0
+
+
+def _prompt_app_token(timeout_seconds: int = 15) -> str | None:
+    """Prompt on the console for an MFA app token. Returns the token or None if timeout/empty."""
+    print(
+        f"\n[QAD] Enter your authenticator app token and press Enter"
+        f" (or wait {timeout_seconds}s to skip and use normal flow): ",
+        end="",
+        flush=True,
+    )
+    result: list[str | None] = [None]
+
+    def _read() -> None:
+        try:
+            value = input().strip()
+            result[0] = value if value else None
+        except Exception:
+            result[0] = None
+
+    t = threading.Thread(target=_read, daemon=True)
+    t.start()
+    t.join(timeout=timeout_seconds)
+
+    if t.is_alive():
+        print("\n[QAD] No token entered — continuing with normal login flow.", flush=True)
+        return None
+
+    if result[0]:
+        print("[QAD] Token received — will use verification code MFA flow.", flush=True)
+    else:
+        print("[QAD] No token entered — continuing with normal login flow.", flush=True)
+    return result[0]
 
 
 def _step(msg: str) -> None:
@@ -51,6 +84,7 @@ class QADDownloader(BaseDownloader):
         self._session_defaults: dict[str, str | int | bool | Path | None] = {}
         self._login_config: DownloadConfig = config
         self._qad_settings: dict[str, str] = {}
+        self._app_token: str | None = None
 
     def _option(self, name: str, default: str | None = None) -> str | None:
         """Read a setting from the source-row options dict."""
@@ -244,7 +278,40 @@ class QADDownloader(BaseDownloader):
             page.locator(self.MICROSOFT_PASSWORD_SELECTOR).first.fill(self._get_password())
             if not self._click_if_visible(page, self.MICROSOFT_SUBMIT_SELECTOR, timeout_ms=2000):
                 raise QADLoginError("Microsoft password step did not expose the submit button.")
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(1000)
+
+            if self._app_token:
+                _step("App token provided — clicking 'Sign in another way'...")
+                if not self._click_if_visible(page, "#signInAnotherWay", timeout_ms=5000):
+                    raise QADLoginError(
+                        "Could not find 'Sign in another way' link. "
+                        "MFA prompt may not have appeared."
+                    )
+                page.wait_for_timeout(1000)
+
+                _step("Clicking 'Use a verification code'...")
+                try:
+                    page.locator(
+                        "div[data-bind='text: display']",
+                        has_text="Use a verification code",
+                    ).first.click(timeout=5000)
+                except Exception as exc:
+                    raise QADLoginError(
+                        f"Could not click 'Use a verification code': {exc}"
+                    ) from exc
+                page.wait_for_timeout(1000)
+
+                _step("Entering verification code...")
+                OTC_SELECTOR = "input#idTxtBx_SAOTCC_OTC"
+                if not self._is_visible(page, OTC_SELECTOR, timeout_ms=5000):
+                    raise QADLoginError("Verification code input field not visible.")
+                page.locator(OTC_SELECTOR).first.fill(self._app_token)
+                page.wait_for_timeout(500)
+
+                if not self._click_if_visible(page, "#idSubmit_SAOTCC_Continue", timeout_ms=3000):
+                    raise QADLoginError("Could not find 'Continue' button after verification code entry.")
+                page.wait_for_timeout(1000)
+                _step("Verification code submitted.")
 
         if self._is_logged_in(page):
             self._logged_in = True
@@ -546,6 +613,7 @@ class QADDownloader(BaseDownloader):
 
         reference = configs[0]
         runner = cls(reference)
+        runner._app_token = _prompt_app_token(timeout_seconds=15)
 
         _step(f"Starting QAD batch download for {len(configs)} file(s).")
         LOGGER.info("Starting QAD batch download for %s files.", len(configs))
