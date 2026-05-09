@@ -33,6 +33,14 @@ class PrepareResult:
     warnings: list[str] = field(default_factory=list)
 
 
+@dataclass
+class _RawSourceInfo:
+    path: Path
+    source_key: str
+    source_file: str
+    source_domain: str
+
+
 def _import_polars():
     try:
         import polars as pl
@@ -115,8 +123,17 @@ def _report_type_for_source(source_key: str, source_cfg: dict[str, Any]) -> str 
     return None
 
 
-def _enabled_raw_sources(config: dict[str, Any], raw_dir: Path) -> dict[str, list[Path]]:
-    grouped: dict[str, list[Path]] = {"revenue": [], "backlog": [], "gl": []}
+def _infer_source_domain(source_key: str, dest_filename: str) -> str:
+    """Identify the business domain from source_key or dest_filename."""
+    combined = (source_key + " " + dest_filename).upper()
+    for domain_tag in ("HSIOCAN", "HSIOUSA", "HSIOCHN", "HSIOCFC","HSIOVTNM"):
+        if domain_tag in combined:
+            return domain_tag
+    return ""
+
+
+def _enabled_raw_sources(config: dict[str, Any], raw_dir: Path) -> dict[str, list[_RawSourceInfo]]:
+    grouped: dict[str, list[_RawSourceInfo]] = {"revenue": [], "backlog": [], "gl": []}
     sources = config.get("download_sources") or {}
 
     for source_key, source_cfg in sources.items():
@@ -131,7 +148,15 @@ def _enabled_raw_sources(config: dict[str, Any], raw_dir: Path) -> dict[str, lis
         if report_type not in grouped:
             continue
 
-        grouped[report_type].append(raw_dir / str(dest_filename))
+        source_domain = _infer_source_domain(source_key, str(dest_filename))
+        grouped[report_type].append(
+            _RawSourceInfo(
+                path=raw_dir / str(dest_filename),
+                source_key=source_key,
+                source_file=str(dest_filename),
+                source_domain=source_domain,
+            )
+        )
 
     return grouped
 
@@ -139,36 +164,61 @@ def _enabled_raw_sources(config: dict[str, Any], raw_dir: Path) -> dict[str, lis
 def _prepare_many(
     pl,
     logical_name: str,
-    source_paths: list[Path],
+    sources: list[_RawSourceInfo],
     out_path: Path,
     sheet: str,
     result: PrepareResult,
     required: bool,
+    stamp_source_metadata: bool = False,
 ) -> None:
-    if not source_paths:
+    if not sources:
         result.files_skipped[logical_name] = "no enabled sources configured in settings.xlsx"
         return
 
-    missing = [p for p in source_paths if not p.exists()]
+    missing = [s for s in sources if not s.path.exists()]
     if missing:
-        missing_list = ", ".join(str(p.name) for p in missing)
+        missing_list = ", ".join(str(s.path.name) for s in missing)
         if required:
             raise FileNotFoundError(
                 f"Required source files missing for {logical_name}: {missing_list}\n"
-                f"Expected under: {source_paths[0].parent}\n"
+                f"Expected under: {sources[0].path.parent}\n"
                 "Ensure they are promoted from raw_temp before running the pipeline."
             )
         result.files_skipped[logical_name] = f"missing: {missing_list}"
         return
 
     frames: list[Any] = []
-    for p in source_paths:
-        logger.info("Preparing %-35s -> %s", str(p), str(out_path))
-        frame = _read_tabular(pl, p, sheet)
+    for src in sources:
+        logger.info("Preparing %-35s -> %s", str(src.path), str(out_path))
+        frame = _read_tabular(pl, src.path, sheet)
+        if stamp_source_metadata:
+            # Normalise per-frame so metadata columns land with clean names
+            frame = _normalise_columns(pl, frame)
+            frame = frame.with_columns([
+                pl.lit(src.source_key).alias("source_key"),
+                pl.lit(src.source_file).alias("source_file"),
+                pl.lit(src.source_domain).alias("source_domain"),
+            ])
         frames.append(frame)
 
     merged = frames[0] if len(frames) == 1 else pl.concat(frames, how="diagonal_relaxed")
-    merged = _normalise_columns(pl, merged)
+
+    if stamp_source_metadata:
+        # Fill domain from source_domain where the original domain column is absent or blank
+        if "domain" not in merged.columns:
+            merged = merged.with_columns(pl.col("source_domain").alias("domain"))
+        else:
+            merged = merged.with_columns(
+                pl.when(
+                    pl.col("domain").is_null()
+                    | (pl.col("domain").cast(pl.Utf8).str.strip_chars() == "")
+                )
+                .then(pl.col("source_domain"))
+                .otherwise(pl.col("domain"))
+                .alias("domain")
+            )
+    else:
+        merged = _normalise_columns(pl, merged)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     merged.write_parquet(str(out_path))
@@ -221,16 +271,17 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
     _prepare_many(
         pl,
         logical_name="revenue",
-        source_paths=raw_sources["revenue"],
+        sources=raw_sources["revenue"],
         out_path=prepared_dir / "revenue.parquet",
         sheet=sheet,
         result=result,
         required=bool(raw_sources["revenue"]),
+        stamp_source_metadata=True,
     )
     _prepare_many(
         pl,
         logical_name="backlog",
-        source_paths=raw_sources["backlog"],
+        sources=raw_sources["backlog"],
         out_path=prepared_dir / "backlog.parquet",
         sheet=sheet,
         result=result,
@@ -239,7 +290,7 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
     _prepare_many(
         pl,
         logical_name="gl_transactions",
-        source_paths=raw_sources["gl"],
+        sources=raw_sources["gl"],
         out_path=prepared_dir / "gl_transactions.parquet",
         sheet=sheet,
         result=result,

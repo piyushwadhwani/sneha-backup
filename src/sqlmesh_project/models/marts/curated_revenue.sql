@@ -15,6 +15,10 @@ MODEL (
 
 SELECT
   CAST(@report_month AS VARCHAR)                    AS report_month,
+  r.source_key,
+  r.source_file,
+  r.source_domain,
+  r.domain,
   r.date,
   r.order_number,
   r.customer_code,

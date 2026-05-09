@@ -23,7 +23,14 @@ SELECT
     TRY_CAST(ext_inv_val_usd AS DECIMAL(15,2))
   )                                                              AS revenue_amount,
   TRY_CAST(qty_invoiced AS DECIMAL(15,4))                        AS quantity,
-  COALESCE(NULLIF(TRIM(CAST(currency_original AS VARCHAR)), ''), 'USD') AS currency
+  COALESCE(NULLIF(TRIM(CAST(currency_original AS VARCHAR)), ''), 'USD') AS currency,
+  NULLIF(TRIM(CAST(source_key    AS VARCHAR)), '')               AS source_key,
+  NULLIF(TRIM(CAST(source_file   AS VARCHAR)), '')               AS source_file,
+  NULLIF(TRIM(CAST(source_domain AS VARCHAR)), '')               AS source_domain,
+  COALESCE(
+    NULLIF(TRIM(CAST(domain        AS VARCHAR)), ''),
+    NULLIF(TRIM(CAST(source_domain AS VARCHAR)), '')
+  )                                                              AS domain
 FROM read_parquet(@PREPARED_REVENUE_PATH)
 WHERE COALESCE(
     TRY_CAST(ext_inv_val_originalcurrency AS DECIMAL(15,2)),
