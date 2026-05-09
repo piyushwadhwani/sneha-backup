@@ -4,7 +4,6 @@ from datetime import date
 import logging
 import os
 import shutil
-import threading
 import time
 from pathlib import Path
 
@@ -28,36 +27,101 @@ if not LOGGER.handlers:
 _step_last_time: float = 0.0
 
 
-def _prompt_app_token(timeout_seconds: int = 15) -> str | None:
-    """Prompt on the console for an MFA app token. Returns the token or None if timeout/empty."""
-    print(
-        f"\n[QAD] Enter your authenticator app token and press Enter"
-        f" (or wait {timeout_seconds}s to skip and use normal flow): ",
-        end="",
-        flush=True,
-    )
-    result: list[str | None] = [None]
+def _prompt_credentials_gui(password_env: str) -> tuple[str | None, str]:
+    """
+    Show a Tkinter dialog for QAD credentials.
 
-    def _read() -> None:
-        try:
-            value = input().strip()
-            result[0] = value if value else None
-        except Exception:
-            result[0] = None
+    Returns (password_override_or_None, totp_token).
+    password_override is None when the user left the field blank and the env var is already set.
+    Raises QADLoginError if the user cancels.
+    """
+    import tkinter as tk
+    from tkinter import messagebox
 
-    t = threading.Thread(target=_read, daemon=True)
-    t.start()
-    t.join(timeout=timeout_seconds)
+    env_password_set = bool(os.environ.get(password_env, "").strip())
+    result: dict[str, object] = {"password": None, "token": None, "cancelled": False}
 
-    if t.is_alive():
-        print("\n[QAD] No token entered — continuing with normal login flow.", flush=True)
-        return None
+    root = tk.Tk()
+    root.title("QAD Login")
+    root.resizable(False, False)
+    root.lift()
+    root.attributes("-topmost", True)
 
-    if result[0]:
-        print("[QAD] Token received — will use verification code MFA flow.", flush=True)
+    pad = {"padx": 10, "pady": 4}
+
+    tk.Label(root, text="Password:", anchor="e").grid(row=0, column=0, sticky="e", **pad)
+    password_var = tk.StringVar()
+    tk.Entry(root, textvariable=password_var, show="*", width=32).grid(row=0, column=1, sticky="w", **pad)
+
+    if env_password_set:
+        pw_hint = f"Leave blank to use {password_env}"
+        pw_hint_color = "grey"
     else:
-        print("[QAD] No token entered — continuing with normal login flow.", flush=True)
-    return result[0]
+        pw_hint = f"{password_env} not set — password required"
+        pw_hint_color = "#c0392b"
+    tk.Label(root, text=pw_hint, fg=pw_hint_color, font=("TkDefaultFont", 8)).grid(
+        row=1, column=1, sticky="w", padx=10, pady=(0, 6)
+    )
+
+    tk.Label(root, text="Authenticator Token:", anchor="e").grid(row=2, column=0, sticky="e", **pad)
+    token_var = tk.StringVar()
+    token_entry = tk.Entry(root, textvariable=token_var, width=32)
+    token_entry.grid(row=2, column=1, sticky="w", **pad)
+    tk.Label(root, text="Required", fg="#c0392b", font=("TkDefaultFont", 8)).grid(
+        row=3, column=1, sticky="w", padx=10, pady=(0, 8)
+    )
+
+    btn_frame = tk.Frame(root)
+    btn_frame.grid(row=4, column=0, columnspan=2, pady=(4, 12))
+
+    ok_btn = tk.Button(btn_frame, text="OK", width=10, state="disabled")
+    ok_btn.pack(side="left", padx=8)
+    tk.Button(btn_frame, text="Cancel", width=10, command=lambda: _on_cancel()).pack(side="left", padx=8)
+
+    def _on_token_change(*_: object) -> None:
+        ok_btn.config(state="normal" if token_var.get().strip() else "disabled")
+
+    token_var.trace_add("write", _on_token_change)
+
+    def _on_ok() -> None:
+        password = password_var.get().strip() or None
+        token = token_var.get().strip()
+        if not token:
+            messagebox.showerror("Required", "Authenticator token is required.", parent=root)
+            return
+        if not env_password_set and not password:
+            messagebox.showerror(
+                "Required",
+                f"Password is required — {password_env} is not set.",
+                parent=root,
+            )
+            return
+        result["password"] = password
+        result["token"] = token
+        root.destroy()
+
+    def _on_cancel() -> None:
+        result["cancelled"] = True
+        root.destroy()
+
+    ok_btn.config(command=_on_ok)
+    root.protocol("WM_DELETE_WINDOW", _on_cancel)
+    root.bind("<Return>", lambda _: _on_ok())
+    root.bind("<Escape>", lambda _: _on_cancel())
+
+    root.update_idletasks()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+    root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+
+    token_entry.focus_set()
+    root.mainloop()
+
+    if result["cancelled"]:
+        from src.downloaders.qad.exceptions import QADLoginError
+        raise QADLoginError("QAD login cancelled by user.")
+
+    return result["password"], str(result["token"])
 
 
 def _step(msg: str) -> None:
@@ -85,6 +149,7 @@ class QADDownloader(BaseDownloader):
         self._login_config: DownloadConfig = config
         self._qad_settings: dict[str, str] = {}
         self._app_token: str | None = None
+        self._password_override: str | None = None
 
     def _option(self, name: str, default: str | None = None) -> str | None:
         """Read a setting from the source-row options dict."""
@@ -200,6 +265,9 @@ class QADDownloader(BaseDownloader):
         return username
 
     def _get_password(self) -> str:
+        if self._password_override:
+            return self._password_override
+
         from src.downloaders.qad.settings import resolve_password_env
 
         env_var = resolve_password_env(
@@ -614,7 +682,13 @@ class QADDownloader(BaseDownloader):
 
         reference = configs[0]
         runner = cls(reference)
-        runner._app_token = _prompt_app_token(timeout_seconds=15)
+
+        from src.downloaders.qad.settings import resolve_password_env
+        password_env = resolve_password_env(
+            config_password_env=reference.password_env,
+            qad_settings=qad_settings,
+        )
+        runner._password_override, runner._app_token = _prompt_credentials_gui(password_env)
 
         _step(f"Starting QAD batch download for {len(configs)} file(s).")
         LOGGER.info("Starting QAD batch download for %s files.", len(configs))
