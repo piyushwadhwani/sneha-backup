@@ -89,9 +89,10 @@ _SM_SCHEMA = "reporting_automation"
 # attached catalog is also named "sqlmesh".
 _SM_STATE_SCHEMA = "sqlmesh_state"
 
-# Tables that export.py expects to find in the connection
-#_CURATED_TABLES = ["curated_revenue", "curated_backlog", "curated_gl"]
-_CURATED_TABLES = []
+# Tables that export.py expects to find in the connection.
+# curated_revenue is the stable export surface; it now selects from mart_sqldb.
+# mart_sqldb is registered separately so tooling can query it directly.
+_CURATED_TABLES = ["curated_revenue", "mart_sqldb"]
 
 # Summary views/tables created as SQLMesh mart models
 # _SUMMARY_VIEWS = [

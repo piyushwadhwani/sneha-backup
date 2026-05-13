@@ -111,11 +111,14 @@ def _read_tabular(pl, source_path: Path, sheet: str) -> Any:
 def _report_type_for_source(source_key: str, source_cfg: dict[str, Any]) -> str | None:
     options = source_cfg.get("options") or {}
     report_type = str(options.get("report_type", "")).strip().lower()
-    if report_type in {"revenue", "backlog", "order_backlog", "gl", "gl_transactions"}:
+    if report_type in {"revenue", "backlog", "order_backlog", "gl", "gl_transactions",
+                       "item_cost", "itemcost"}:
         if report_type == "order_backlog":
             return "backlog"
         if report_type == "gl_transactions":
             return "gl"
+        if report_type == "itemcost":
+            return "item_cost"
         return report_type
 
     key = source_key.lower()
@@ -125,20 +128,22 @@ def _report_type_for_source(source_key: str, source_cfg: dict[str, Any]) -> str 
         return "backlog"
     if key.startswith("gl") or "gl_" in key or "gl_transactions" in key:
         return "gl"
+    if "itemcost" in key or "item_cost" in key:
+        return "item_cost"
     return None
 
 
 def _infer_source_domain(source_key: str, dest_filename: str) -> str:
     """Identify the business domain from source_key or dest_filename."""
     combined = (source_key + " " + dest_filename).upper()
-    for domain_tag in ("HSIOCAN", "HSIOUSA", "HSIOCHN", "HSIOCFC","HSIOVTNM"):
+    for domain_tag in ("HSIOCAN", "HSIOUSA", "HSIOCHN", "HSIOCFC", "HSIOVTNM", "HSIOIN"):
         if domain_tag in combined:
             return domain_tag
     return ""
 
 
 def _enabled_raw_sources(config: dict[str, Any], raw_dir: Path) -> dict[str, list[_RawSourceInfo]]:
-    grouped: dict[str, list[_RawSourceInfo]] = {"revenue": [], "backlog": [], "gl": [],"item":[]}
+    grouped: dict[str, list[_RawSourceInfo]] = {"revenue": [], "backlog": [], "gl": [], "item_cost": []}
     sources = config.get("download_sources") or {}
 
     for source_key, source_cfg in sources.items():
@@ -257,6 +262,134 @@ def _prepare_one(
     result.files_written[logical_name] = str(out_path)
 
 
+def _prepare_sqldb_lookups(
+    pl,
+    snap_dir: Path,
+    mappings_current: Path,
+    prepared_dir: Path,
+    result: PrepareResult,
+) -> None:
+    """Prepare SQL DB 2026 lookup tables to prepared parquet.
+
+    Resolution order for each file (mirrors ItemGroupMapping behaviour):
+      1. mappings/snapshots/YYYY/MM/<filename>  — month-specific snapshot
+      2. mappings/current/<filename>             — standing current version
+      3. empty placeholder parquet               — so SQLMesh never fails at plan time
+
+    A warning is emitted when falling back from snapshot to current.
+    """
+    # (logical_name, source_filename, output_filename, fallback_columns)
+    lookups: list[tuple[str, str, str, list[str]]] = [
+        (
+            "item_cost_lookup",
+            "item_cost_lookup.xlsx",
+            "item_cost_lookup.parquet",
+            ["warehouse_code", "item_number", "consol_usd_dm_unit",
+             "consol_usd_dl_unit", "consol_usd_burden_unit",
+             "tor_landing_unit", "tor_total_unit"],
+        ),
+        (
+            "customer_oem_lookup",
+            "customer_oem_lookup.xlsx",
+            "customer_oem_lookup.parquet",
+            ["end_cust_key", "oem_re"],
+        ),
+        (
+            "billto_customer_lookup",
+            "billto_customer_lookup.xlsx",
+            "billto_customer_lookup.parquet",
+            ["bill_to_key", "billto_cust_name_re"],
+        ),
+        (
+            "country_lookup",
+            "country_lookup.xlsx",
+            "country_lookup.parquet",
+            ["ship_to_country_key", "country_re"],
+        ),
+        (
+            "wh_cost_multiplier",
+            "wh_cost_multiplier.xlsx",
+            "wh_cost_multiplier.parquet",
+            ["emt_supplier2", "multiplier"],
+        ),
+        (
+            "wh_reporting_lookup",
+            "wh_reporting_lookup.xlsx",
+            "wh_reporting_lookup.parquet",
+            ["emt_supplier2", "wh_re"],
+        ),
+    ]
+
+    for logical_name, src_filename, out_filename, fallback_cols in lookups:
+        out_path = prepared_dir / out_filename
+
+        snap_candidate = snap_dir / src_filename
+        current_candidate = mappings_current / src_filename
+
+        if snap_candidate.exists():
+            src_path = snap_candidate
+        elif current_candidate.exists():
+            src_path = current_candidate
+            result.warnings.append(
+                f"Mapping snapshot not found for {src_filename}; "
+                f"using current mapping fallback."
+            )
+        else:
+            _write_empty_parquet(pl, out_path, fallback_cols)
+            result.files_written[logical_name] = str(out_path)
+            result.warnings.append(
+                f"{src_filename} not found in snapshot or mappings/current/; "
+                f"wrote empty placeholder for {logical_name}"
+            )
+            continue
+
+        _prepare_one(
+            pl,
+            logical_name=logical_name,
+            source_path=src_path,
+            out_path=out_path,
+            sheet="Sheet1",
+            result=result,
+            required=False,
+        )
+
+
+_ITEM_COST_FX_DEFAULTS = [
+    ("HSIOVTNM", 1.0,   "Item-cost currency is already USD"),
+    ("HSIOCHN",  0.15,  "China/CFC item-cost conversion to USD"),
+    ("HSIOCFC",  0.15,  "China/CFC item-cost conversion to USD"),
+    ("HSIOIN",   0.010, "India item-cost conversion to USD"),
+    ("DEFAULT",  1.0,   "Default fallback rate"),
+]
+
+
+def _prepare_fx_rates_lookup(pl, prepared_dir: Path, result: PrepareResult) -> None:
+    """Write map_item_cost_fx_rates.parquet from CSV or built-in defaults."""
+    out_path = prepared_dir / "map_item_cost_fx_rates.parquet"
+    csv_path = Path("data/mappings/map_item_cost_fx_rates.csv")
+
+    if csv_path.exists():
+        df = pl.read_csv(csv_path)
+        df = df.with_columns([
+            pl.col("domain").str.strip_chars().str.to_uppercase(),
+            pl.col("item_cost_fx_rate").cast(pl.Float64),
+            pl.col("currency_note").str.strip_chars(),
+        ])
+    else:
+        result.warnings.append(
+            f"FX rates CSV not found: {csv_path}; using built-in defaults for map_item_cost_fx_rates.parquet"
+        )
+        df = pl.DataFrame({
+            "domain":           [r[0] for r in _ITEM_COST_FX_DEFAULTS],
+            "item_cost_fx_rate":[r[1] for r in _ITEM_COST_FX_DEFAULTS],
+            "currency_note":    [r[2] for r in _ITEM_COST_FX_DEFAULTS],
+        })
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    df.write_parquet(str(out_path))
+    result.files_written["map_item_cost_fx_rates"] = str(out_path)
+
+
 def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
     pl = _import_polars()
 
@@ -304,11 +437,12 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
     _prepare_many(
         pl,
         logical_name="item_cost",
-        sources=raw_sources["gl"],
+        sources=raw_sources["item_cost"],
         out_path=prepared_dir / "item_cost.parquet",
         sheet=sheet,
         result=result,
-        required=bool(raw_sources["gl"]),
+        required=False,
+        stamp_source_metadata=True,
     )
 
     # Keep SQLMesh staging robust when optional files are absent.
@@ -351,6 +485,23 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
         result.files_written["gl_transactions"] = str(gl_path)
         result.warnings.append("gl source missing; wrote empty gl_transactions.parquet placeholder")
         result.files_skipped.pop("gl_transactions", None)
+
+    if "item_cost" not in result.files_written:
+        item_cost_path = prepared_dir / "item_cost.parquet"
+        _write_empty_parquet(
+            pl,
+            item_cost_path,
+            [
+                "cost_set", "cost_set_type", "item", "description_1", "site",
+                "cost_total", "cost_update",
+                "material_tl", "labor_tl", "burden_tl", "overhead_tl", "subcontract_tl",
+                "material_ll", "labor_ll", "burden_ll", "overhead_ll", "subcontract_ll",
+                "source_key", "source_file", "source_domain",
+            ],
+        )
+        result.files_written["item_cost"] = str(item_cost_path)
+        result.warnings.append("item_cost source missing; wrote empty item_cost.parquet placeholder")
+        result.files_skipped.pop("item_cost", None)
 
     snap_dir = Path(paths["snapshot_dir"])
 
@@ -430,6 +581,9 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
             result=result,
             required=False,
         )
+
+    _prepare_sqldb_lookups(pl, snap_dir, mappings_current, prepared_dir, result)
+    _prepare_fx_rates_lookup(pl, prepared_dir, result)
 
     logger.info(
         "Preparation complete: %d files written, %d skipped, %d warnings",

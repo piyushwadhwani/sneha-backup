@@ -1,0 +1,6 @@
+domain,item_cost_fx_rate,currency_note
+HSIOVTNM,1.0,Item-cost currency is already USD
+HSIOCHN,0.15,China/CFC item-cost conversion to USD
+HSIOCFC,0.15,China/CFC item-cost conversion to USD
+HSIOIN,0.010,India item-cost conversion to USD
+DEFAULT,1.0,Default fallback rate

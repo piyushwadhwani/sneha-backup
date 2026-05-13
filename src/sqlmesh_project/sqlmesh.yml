@@ -1,5 +1,4 @@
 project: reporting_automation
-description: "Monthly reporting ETL — SQLMesh/DuckDB/Polars pipeline"
 
 # ---------------------------------------------------------------------------
 # Default gateway: DuckDB (file path overridden programmatically per month)
