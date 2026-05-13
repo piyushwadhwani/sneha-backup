@@ -12,13 +12,6 @@ MODEL (
   description 'Staged revenue: typed and cleaned from prepared parquet'
 );
 
-MODEL (
-  name reporting_automation.stg_revenue_qad_all_domains,
-  kind FULL,
-  dialect duckdb,
-  description 'Clean QAD revenue detail across all domains with CHN/CFC item group correction'
-);
-
 SELECT
   r.* EXCLUDE (pg, item_group),
 
@@ -26,19 +19,19 @@ SELECT
   r.item_group AS item_group_original,
 
   CASE
-    WHEN r.source_domain IN ('HSIOCHN', 'HSIOCFC')
+    WHEN r.domain IN ('HSIOCHN', 'HSIOCFC')
       THEN COALESCE(m.pg_mapped, r.pg)
     ELSE r.pg
   END AS pg,
 
   CASE
-    WHEN r.source_domain IN ('HSIOCHN', 'HSIOCFC')
+    WHEN r.domain IN ('HSIOCHN', 'HSIOCFC')
       THEN COALESCE(m.item_group_mapped, r.item_group)
     ELSE r.item_group
   END AS item_group,
 
   CASE
-    WHEN r.source_domain NOT IN ('HSIOCHN', 'HSIOCFC') THEN 'NOT_REQUIRED'
+    WHEN r.domain NOT IN ('HSIOCHN', 'HSIOCFC') THEN 'NOT_REQUIRED'
     WHEN r.pc IS NULL THEN 'NO_PC'
     WHEN m.pc IS NOT NULL THEN 'MAPPED'
     ELSE 'UNMAPPED'

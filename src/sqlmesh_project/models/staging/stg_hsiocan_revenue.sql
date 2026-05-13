@@ -57,5 +57,5 @@ SELECT
   NULLIF(TRIM(CAST(exch_rates AS VARCHAR)),                  '') AS exch_rates,
   NULLIF(TRIM(CAST(domain AS VARCHAR)),                      '') AS domain,
   NULLIF(TRIM(CAST(currency_original AS VARCHAR)),           '') AS currency_original,
-  'HSIOCHN_REVENUE'                  AS source_file
+  'HSIOCAN_REVENUE'                  AS source_file
 FROM read_parquet(@prepared_path('hsiocan_revenue.parquet'))
