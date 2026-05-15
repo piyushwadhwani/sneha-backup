@@ -4,32 +4,55 @@ This document describes the end-to-end monthly reporting pipeline: every step, w
 
 ---
 
-## Architecture at a Glance
+## Target Architecture
 
 ```
 QAD / manual source
         │
         ▼
-  raw_temp/YYYY/MM/          ← downloaded raw Excel files
+  raw_temp/YYYY/MM/              ← downloaded raw Excel files
         │  (promote)
         ▼
-  raw/YYYY/MM/               ← approved source-of-truth files
+  raw/YYYY/MM/                   ← approved source-of-truth files
         │  (prepare_data)
         ▼
-  prepared/YYYY/MM/          ← normalised Parquet (Polars)
-        │  (SQLMesh + DuckDB)
-        ▼
-  transform/YYYY/MM/sqlmesh.db   ← SQLMesh-managed transform database
-        │  (export)
-        ▼
-  curated/YYYY/MM/vN/        ← curated Parquet + CSV
-        │  (validate + report)
-        ▼
-  output/YYYY/MM/vN/         ← Excel report + manifest JSON
-        │  (finalize)
-        ▼
-  finalized/YYYY/MM/         ← locked YTD snapshot
+  prepared/YYYY/MM/              ← normalised Parquet (Polars)
+        │
+        ├──────────────────────────────────────────┐
+        │  (optional dev path)                     │
+        ▼                                          ▼
+  data/dev/reporting_dev.duckdb      data/transform/YYYY/MM/sqlmesh.db
+  (manual SQL sandbox / DBeaver)     (SQLMesh-managed production DB)
+        │                                          │
+        │  (iterate SQL → SQLMesh models)          │
+        └──────────────────────────────────────────┘
+                                                   │  (export)
+                                                   ▼
+                                     curated/YYYY/MM/vN/    ← Parquet + CSV
+                                                   │  (validate + report)
+                                                   ▼
+                                     output/YYYY/MM/vN/     ← Excel report + manifest
+                                                   │  (finalize)
+                                                   ▼
+                                     finalized/YYYY/MM/     ← locked YTD snapshot
 ```
+
+See [database_development_workflow.md](database_development_workflow.md) for detail on the dev vs. production database separation.
+
+---
+
+## Configuration Files
+
+| File | Purpose |
+|------|---------|
+| `config/settings.xlsx` | Primary config workbook; edit the **Run Settings** sheet to set month, FX rate, template version, run version |
+| `config/settings.yaml` | Developer-friendly YAML alternative; auto-detected when present, takes priority over `.xlsx` |
+| `config/pipeline.yaml` | Auto-generated mirror of the resolved config; written by `config_loader.py` on every load |
+| `src/config.py` | Config system: `PipelineConfig` dataclass, `DEFAULT_SCHEMA` column registry, path derivation logic |
+| `src/sqlmesh_project/config.yaml` | SQLMesh project config; database path and variables are overridden at runtime by `run_sqlmesh.py` |
+
+**Month format:** `YYYY-MM` (e.g. `2026-05` for May 2026).  
+**Version:** auto-increments (`v1`, `v2`, …) unless set explicitly in config.
 
 ---
 
@@ -42,15 +65,15 @@ QAD / manual source
 
 **How it works:**
 
-- Reads `download_sources` from config (`config/pipeline.yaml` or `config/settings.xlsx`)
+- Reads `download_sources` from config
 - For each enabled source, selects the appropriate downloader:
-  - `QADReportDownloader` — uses Playwright browser automation to log into the QAD web UI, run the report, and download the result
-  - `ManualDownloader` — no-op; just checks that the file is already present
-  - `SFTPDownloader` — stub only; not yet implemented
+  - `QADReportDownloader` — Playwright browser automation: logs into the QAD web UI, runs the report, downloads the result
+  - `ManualDownloader` — no-op; assumes the file is already present in `raw_temp`
+  - `SFTPDownloader` — stub; not yet implemented
 - Downloaded files land in `data/raw_temp/YYYY/MM/`
 - A `download_log.json` is written recording filenames and timestamps
 
-**Current QAD report sources (as of pipeline.yaml):**
+**QAD report sources:**
 
 | Key | Domain | Report type |
 |-----|--------|-------------|
@@ -65,11 +88,14 @@ QAD / manual source
 | `itemcost_hsioin` | HSIOIN | Item cost |
 | `itemcost_hsiovtnm` | HSIOVTNM | Item cost |
 
-**Config keys:** `download_sources.qad_reports[*].enabled`, `report_url_key`, `filters`
+**Key assumptions:**
+- QAD credentials come from environment variables, not from config files.
+- GL data is obtained manually or via a separate source; it is not auto-downloaded.
+- The Playwright browser profile is stored in `.runtime/` and persists across runs so re-login is usually not required.
 
 ---
 
-## Step 2 — Raw File Storage and Promotion
+## Step 2 — Raw File Promotion
 
 **Purpose:** Move reviewed files from the staging area (`raw_temp`) to the approved source-of-truth (`raw`).
 
@@ -83,7 +109,7 @@ QAD / manual source
 - Copies the file to `data/raw/YYYY/MM/`
 - Writes `data/raw/YYYY/MM/promote_log.json` recording filename, hash, and promotion timestamp
 
-**Why this step exists:** It creates a clean handoff point. You can inspect files in `raw_temp` before committing them as the month's source of truth.
+**Why this step exists:** It creates an explicit handoff point. You can inspect files in `raw_temp` before committing them as the month's source of truth.
 
 ---
 
@@ -92,11 +118,12 @@ QAD / manual source
 **Purpose:** Freeze a copy of the current mapping files so every run is reproducible.
 
 **Script:** `src/snapshot.py`  
-**Called by:** `run.py` as part of the pipeline runner, or standalone via menu option 6
+**Called by:** `run.py` automatically at the start of `run`, or standalone via menu option 6
 
 **How it works:**
 
 - Copies `mappings/current/*.xlsx` → `mappings/snapshots/YYYY/MM/`
+- Records SHA-256 hashes and row counts in `snapshot_meta.json`
 - Raises `SnapshotExistsError` if a snapshot already exists (prevents accidental overwrite)
 
 ---
@@ -106,43 +133,44 @@ QAD / manual source
 **Purpose:** Verify that raw files match the expected schema, row counts, and mapping coverage before any transformation runs.
 
 **Script:** `src/validate.py`  
-**Entry point:** `python src/run.py validate` or run as part of `python src/run.py run`
+**Entry point:** `python src/run.py validate` or included in `python src/run.py run`
 
 **Checks performed:**
 
 | Check | Detail |
 |-------|--------|
 | File presence | Raw files exist in `data/raw/YYYY/MM/` |
-| Column existence | All expected columns present (from `DEFAULT_SCHEMA` in `src/config.py`) |
+| Column existence | All expected columns present (defined in `DEFAULT_SCHEMA` in `src/config.py`) |
 | Null fields | Critical columns have no nulls |
-| Row count threshold | Row count ≥ configured minimum |
+| Row count threshold | Row count ≥ configured minimum (`thresholds.*_minimum_rows` in config) |
 | Value checks | Non-negative amounts |
-| Date range | Invoice / order dates within the report month |
+| Date range | Invoice/order dates within the report month |
 | Mapping file presence | `mappings/current/*.xlsx` all present |
-| Mapping coverage | No unmapped customer / item / account codes |
+| Mapping coverage | No unmapped customer/item/account codes |
 
-**Config keys:** `thresholds.minimum_revenue_rows`, `minimum_backlog_rows`, `minimum_gl_rows`
+Errors halt the pipeline. Warnings are logged and included in the manifest.
 
 ---
 
 ## Step 5 — Data Preparation (Raw → Parquet)
 
-**Purpose:** Normalise raw Excel/Parquet files into clean, consistently-typed Parquet files that SQLMesh models can read.
+**Purpose:** Normalise raw Excel files into clean, consistently-typed Parquet files that SQLMesh staging models can read.
 
 **Script:** `src/prepare_data.py`  
 **Called by:** `src/run_sqlmesh.py` automatically before SQLMesh runs
 
 **How it works:**
 
-- Reads enabled raw files from `data/raw/YYYY/MM/`
+- Reads enabled raw files from `data/raw/YYYY/MM/` and mapping files from `mappings/snapshots/YYYY/MM/`
 - Uses Polars for fast, memory-efficient conversion
-- Sanitises column names (lowercase, underscores)
-- Casts data types
+- Sanitises column names (lowercase, underscores, no special characters)
 - Writes one Parquet file per dataset to `data/prepared/YYYY/MM/`:
   - `revenue.parquet`, `backlog.parquet`, `gl_transactions.parquet`, `item_cost.parquet`
-  - Per-domain files: `hsiousa_revenue.parquet`, `hsiocan_revenue.parquet`, etc.
+  - Per-domain files: `hsiousa_revenue.parquet`, `hsiocan_revenue.parquet`, `hsiochn_revenue.parquet`, `hsiocfc_revenue.parquet`
   - Mapping files: `customer_mapping.parquet`, `item_mapping.parquet`, `account_mapping.parquet`, `site_mapping.parquet`
   - Lookup derivations: `item_cost_lookup.parquet`, `customer_oem_lookup.parquet`, `billto_customer_lookup.parquet`, `country_lookup.parquet`, `wh_reporting_lookup.parquet`
+
+Polars is used **only** in this preparation step. All business joins and enrichments happen in SQLMesh SQL.
 
 ---
 
@@ -157,13 +185,14 @@ QAD / manual source
 **How it works:**
 
 1. Calls `prepare_data.prepare()` to produce Parquet files (Step 5)
-2. Builds a SQLMesh `Config` object with the month-specific DuckDB path and runtime variables:
+2. Builds a SQLMesh `Config` with the month-specific DuckDB path and runtime variables:
    - `report_month`: YYYY-MM
    - `fx_rate`: from config (default 1.35)
    - `EXCEL_DATA_SHEET`: sheet name in source Excel files
    - `PREPARED_DATA_DIR`: absolute path to `data/prepared/YYYY/MM/`
 3. Runs `ctx.plan(auto_apply=True, environment="prod")` — materialises all models into the DuckDB file
-4. Connects to the DuckDB file and creates compatibility views (`curated_revenue`, `mart_sqldb`) in the default schema so `export.py` can access tables by plain name
+4. Connects to DuckDB and creates compatibility views (`curated_revenue`, `mart_sqldb`) in the default schema so `export.py` can access tables by plain name
+5. Builds cumulative (YTD) tables from finalized prior months
 
 **SQLMesh project location:** `src/sqlmesh_project/`
 
@@ -171,60 +200,71 @@ QAD / manual source
 
 | Model | Layer | Purpose |
 |-------|-------|---------|
-| `stg_revenue.sql` | Staging | Consolidated revenue from all domains |
-| `stg_hsiousa_revenue.sql` | Staging | HSIOUSA domain revenue |
+| `stg_hsiousa_revenue.sql` | Staging | HSIOUSA domain revenue from prepared Parquet |
 | `stg_hsiocan_revenue.sql` | Staging | HSIOCAN domain revenue |
 | `stg_hsiochn_revenue.sql` | Staging | HSIOCHN domain revenue |
 | `stg_hsiocfc_revenue.sql` | Staging | HSIOCFC domain revenue |
-| `stg_revenue_qad_all_domains.sql` | Staging | All-domain QAD revenue union |
-| `stg_item_cost.sql` | Staging | Item cost per domain+site+item |
-| `map_item_group.sql` | Staging | PC → item group mapping |
+| `stg_revenue_qad_all_domains.sql` | Staging | Union of all four domain staging tables |
+| `stg_revenue.sql` | Staging | Consolidated revenue with item group mapping applied |
+| `stg_item_cost.sql` | Staging | Item cost per domain + site + item |
+| `map_item_group.sql` | Staging | PC → item group mapping lookup |
 | `map_item_cost.sql` | Staging | Legacy manual item cost lookup |
 | `map_customer_oem.sql` | Staging | Bill-to → OEM reporting customer |
 | `map_billto_customer.sql` | Staging | Bill-to → customer display name |
 | `map_country_reporting.sql` | Staging | Country code → reporting country |
 | `map_warehouse_reporting.sql` | Staging | Warehouse/site → reporting WH |
-| `map_cost_multiplier.sql` | Staging | Cost-set multiplier by WH |
+| `map_cost_multiplier.sql` | Staging | Cost-set multiplier by warehouse |
 | `map_item_cost_fx_rates.sql` | Staging | Item cost FX rate by domain |
-| `mart_sqldb.sql` | Mart | Central business mart; joins revenue + all lookups; 63 columns |
-| `curated_revenue.sql` | Mart | Final curated export table (selects from `mart_sqldb`) |
+| `mart_sqldb.sql` | Mart | Central business mart: joins revenue + all lookups; 63 business columns + audit columns |
+| `curated_revenue.sql` | Mart | Final curated export surface (selects from `mart_sqldb`) |
 
-**Transform database path:** `data/transform/YYYY/MM/sqlmesh.db`
+**Transform database path:** `data/transform/YYYY/MM/sqlmesh.db`  
+**SQLMesh schema:** Tables are materialised into the `reporting_automation` schema inside the DuckDB file.
 
-**Schema:** SQLMesh materialises tables into the `reporting_automation` schema inside the DuckDB file.
+**Fallback:** `run.py` prefers SQLMesh. If SQLMesh is not installed it falls back to the legacy `src/transform.py`. The legacy path is deprecated; all new SQL work goes in SQLMesh models.
 
 ---
 
-## Step 7 — Export
+## Step 7 — Export (Curated Output)
 
-**Purpose:** Write curated tables from the DuckDB file to Parquet and CSV so downstream steps and humans can access the data.
+**Purpose:** Write curated tables from the DuckDB file to Parquet and CSV for downstream use and human inspection.
 
 **Script:** `src/export.py`  
 **Called by:** `run.py` pipeline runner
 
 **Outputs:**
 
-- `data/curated/YYYY/MM/vN/*.parquet` — curated Parquet files
-- `data/curated/YYYY/MM/vN/*.csv` — curated CSV files
-- `data/curated_readable/YYYY/MM/vN/summaries/*.csv` — human-readable summaries
-- `data/curated_readable/YYYY/MM/vN/ytd_summaries/*.csv` — YTD summaries
+| File | Location |
+|------|----------|
+| `curated_revenue.parquet` | `data/curated/YYYY/MM/vN/` |
+| `curated_backlog.parquet` | `data/curated/YYYY/MM/vN/` |
+| `curated_gl.parquet` | `data/curated/YYYY/MM/vN/` |
+| `*.csv` (readable copies) | `data/curated_readable/YYYY/MM/vN/` |
+| Monthly summary CSVs | `data/curated_readable/YYYY/MM/vN/summaries/` |
+| YTD summary CSVs | `data/curated_readable/YYYY/MM/vN/ytd_summaries/` |
+
+Version conflict check: if `vN` already exists with data, the export will not overwrite it. Set `run_version` to `auto` in config to create the next version automatically.
 
 ---
 
 ## Step 8 — Excel Report Generation
 
-**Purpose:** Populate the Excel report template with the curated data.
+**Purpose:** Populate the Excel report template with curated data and metadata.
 
 **Script:** `src/report.py`  
 **Called by:** `run.py` pipeline runner
 
 **How it works:**
 
-- Reads template from `templates/v1/`
+- Reads the template from `templates/v{template_version}/`
 - Replaces placeholders: `[REPORT_MONTH]`, `[GENERATED_AT]`, `[RUN_VERSION]`
-- Populates sheets from curated CSV files
+- Populates each template sheet from the corresponding curated CSV
 - Applies formatting: currency columns, percentage columns, date columns, alternating row fills
-- Writes output to `output/YYYY/MM/vN/financial_report_YYYY_MM_vN.xlsx`
+- Saves output to `output/YYYY/MM/vN/financial_report_YYYY_MM_vN.xlsx`
+
+**Assumptions:**
+- The Excel template must exist at `templates/v{template_version}/` before this step runs.
+- Pivot refresh and final pivot filter updates are a planned future step; currently not automated.
 
 ---
 
@@ -233,17 +273,17 @@ QAD / manual source
 **Purpose:** Write a complete audit trail for the run.
 
 **Script:** `src/manifest.py`  
-**Called by:** `run.py` pipeline runner at the end of every run
+**Called by:** `run.py` at the end of every run
 
 **Output:** `output/YYYY/MM/vN/report_meta.json`
 
-**Contents:** input filenames and hashes, row counts, control totals (revenue sum, backlog sum, GL debits/credits), warnings, run version, timestamp.
+**Contents:** input filenames and SHA-256 hashes, promote log reference, row counts per table, control totals (revenue sum, YTD revenue sum), validation error/warning counts, run version, run timestamp, pipeline duration, git commit hash.
 
 ---
 
 ## Step 10 — Finalize (Manual)
 
-**Purpose:** Lock the month's curated output as the permanent YTD source.
+**Purpose:** Lock the month's curated output as the permanent YTD source for future months.
 
 **Script:** `src/finalize.py`  
 **Entry point:** `python src/run.py finalize` or menu option 4
@@ -251,21 +291,10 @@ QAD / manual source
 **How it works:**
 
 - Copies `data/curated/YYYY/MM/vN/` → `data/finalized/YYYY/MM/`
-- Once finalized, this month contributes to future YTD calculations
+- Once finalized, this month's data contributes to YTD calculations in all future months
+- Records a `finalized_meta.json` with the source version and timestamp
 
----
-
-## Configuration Files
-
-| File | Purpose |
-|------|---------|
-| `config/pipeline.yaml` | Active runtime config (month, version, paths, FX rates, download sources) |
-| `config/settings.xlsx` | Legacy Excel config (auto-detected as fallback) |
-| `src/config.py` | Config system: `PipelineConfig` dataclass, `DEFAULT_SCHEMA` column registry, path derivation |
-| `src/sqlmesh_project/sqlmesh.yml` | SQLMesh project config; database path overridden at runtime |
-
-**Month format:** `YYYY-MM` (e.g., `2026-04` for April 2026).  
-**Version:** auto-increments (`v1`, `v2`, `v3`) unless specified manually.
+Run this step only after you have reviewed and approved the Excel report.
 
 ---
 
@@ -273,24 +302,25 @@ QAD / manual source
 
 | Command | What it runs |
 |---------|-------------|
-| `python src/run.py menu` | Interactive menu (default) |
+| `python src/run.py menu` | Interactive menu (default when launched via `launch.bat`) |
 | `python src/run.py download` | Step 1: download QAD files |
 | `python src/run.py promote` | Step 2: promote raw_temp → raw |
 | `python src/run.py validate` | Step 4: validate raw files only |
 | `python src/run.py run` | Steps 3–9: snapshot → validate → transform → export → report → manifest |
 | `python src/run.py finalize` | Step 10: lock finalized snapshot |
 | `python src/run.py snapshot` | Snapshot mappings only |
-| `python src/run.py status` | Show run history |
 | `python src/run.py rerun` | Re-run with auto-incremented version |
+| `python src/run.py status` | Show run history |
 | `python src/run.py anonymize` | Anonymise raw data for sharing |
-| `launch.bat` | Windows launcher (activates venv, opens menu) |
+| `launch.bat` | Windows launcher: activates venv, opens interactive menu |
 
 ---
 
 ## Key Assumptions
 
 - QAD is the source for revenue, backlog, and item-cost data. GL data is sourced manually or separately.
-- All domains (HSIOUSA, HSIOCAN, HSIOCHN, HSIOCFC, HSIOIN, HSIOVTNM) report in their local currency; the FX rate in config converts to the reporting currency.
+- All domains (HSIOUSA, HSIOCAN, HSIOCHN, HSIOCFC, HSIOIN, HSIOVTNM) report in local currency; the FX rate in config converts to the reporting currency.
 - Mapping files (`mappings/current/*.xlsx`) must be maintained by the analyst before each run.
-- The Excel report template (`templates/v1/`) must exist before `run_report` is called.
-- `src/transform.py` is the legacy DuckDB transform path; `src/run_sqlmesh.py` is the current path. `run.py` prefers SQLMesh and falls back to `transform.py` only if SQLMesh is not installed.
+- The Excel report template (`templates/v{N}/`) must exist before the report step runs.
+- Pivot refresh and final pivot filter updates in the output workbook are not yet automated; they are a planned future addition.
+- `src/transform.py` is the legacy DuckDB path kept as a utility library; `src/run_sqlmesh.py` is the active path. Do not add new logic to `transform.py`.

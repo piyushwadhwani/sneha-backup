@@ -9,7 +9,7 @@ gateways:
   default:
     connection:
       type: duckdb
-      database: ../../data/transform/sqlmesh.db
+      database: ../../data/transform/reporting.db
       extensions:
         - name: excel
         - name: spatial
