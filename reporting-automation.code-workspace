@@ -8,6 +8,7 @@
 		"terminal.integrated.automationProfile.windows": {},
 		"claudeCode.allowDangerouslySkipPermissions": true,
 		"claudeCode.initialPermissionMode": "bypassPermissions",
+		"sqlmesh.lspEntrypoint": "./.venv/Scripts/sqlmesh_lsp.exe",
 
 	}
 }
