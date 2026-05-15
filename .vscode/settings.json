@@ -5,5 +5,11 @@
             "envManager": "ms-python.python:venv",
             "packageManager": "ms-python.python:pip"
         }
-    ]
+    ],
+    "mssql.connections": [
+
+    ],
+    "sqlmesh.projectPath": "${workspaceFolder}\\src\\sqlmesh_project",
+    "sqlmesh.lspEntrypoint": "${workspaceFolder}\\.venv\\Scripts\\sqlmesh_lsp.exe"
+
 }

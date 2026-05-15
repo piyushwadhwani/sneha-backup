@@ -31,6 +31,12 @@ SELECT
   END AS item_group,
 
   CASE
+    WHEN r.domain IN ('HSIOCHN', 'HSIOCFC')
+      THEN COALESCE(m.item_group_mapped, r.item_group)
+    ELSE r.pc
+  END AS pc,
+
+  CASE
     WHEN r.domain NOT IN ('HSIOCHN', 'HSIOCFC') THEN 'NOT_REQUIRED'
     WHEN r.pc IS NULL THEN 'NO_PC'
     WHEN m.pc IS NOT NULL THEN 'MAPPED'

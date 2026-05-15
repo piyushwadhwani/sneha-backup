@@ -7,6 +7,7 @@
 	"settings": {
 		"terminal.integrated.automationProfile.windows": {},
 		"claudeCode.allowDangerouslySkipPermissions": true,
-		"claudeCode.initialPermissionMode": "bypassPermissions"
+		"claudeCode.initialPermissionMode": "bypassPermissions",
+
 	}
 }
