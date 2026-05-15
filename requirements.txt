@@ -7,5 +7,6 @@ colorama
 playwright
 sqlmesh
 fastexcel
+xlsxwriter
 sqlmesh[lsp]
 sqlmesh[web]

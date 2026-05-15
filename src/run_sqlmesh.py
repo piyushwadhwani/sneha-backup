@@ -689,6 +689,11 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     # ------------------------------------------------------------------
     _generate_customer_con_report(con, month, config, result)
 
+    # ------------------------------------------------------------------
+    # Step 9 — Curated Revenue Excel export (optional, enabled by default)
+    # ------------------------------------------------------------------
+    _generate_curated_revenue_report(con, month, config, result)
+
     return result
 
 
@@ -754,6 +759,42 @@ def _generate_customer_con_report(
         logger.warning(msg)
         result.warnings.append(msg)
         print(f"  [customer_con] WARNING: {msg}")
+
+
+def _generate_curated_revenue_report(
+    con: duckdb.DuckDBPyConnection,
+    month: str,
+    config: dict,
+    result: TransformResult,
+) -> None:
+    """
+    Export curated_revenue to Excel if enabled in config.
+
+    Config flag (default True):
+      config["reports"]["curated_revenue"]["enabled"]
+    """
+    reports_cfg = config.get("reports", {}) or {}
+    cr_cfg      = reports_cfg.get("curated_revenue", {}) or {}
+    enabled     = cr_cfg.get("enabled", True)
+    if not enabled:
+        logger.info("Curated Revenue report export is disabled in config.")
+        return
+
+    try:
+        if __package__ in {None, ""}:
+            from src.reports.generate_curated_revenue import generate_curated_revenue
+        else:
+            from .reports.generate_curated_revenue import generate_curated_revenue
+
+        print("  [curated_revenue] Generating Curated Revenue Excel export...")
+        wb_path = generate_curated_revenue(month, config, con)
+        print(f"  [curated_revenue] Saved: {wb_path}")
+        logger.info("Curated Revenue export: %s", wb_path)
+    except Exception as exc:
+        msg = f"Curated Revenue export error: {type(exc).__name__}: {exc}"
+        logger.warning(msg)
+        result.warnings.append(msg)
+        print(f"  [curated_revenue] WARNING: {msg}")
 
 
 # ---------------------------------------------------------------------------
