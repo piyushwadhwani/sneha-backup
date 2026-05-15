@@ -268,7 +268,15 @@ SELECT
   landing,
   ext_inv_val - consol_sm_usd                      AS consol_cost,
   calc_consol_cost,
-  ext_inv_val - calc_consol_cost                   AS calc_sm,
+  -- Excel SQL DB 2026 behaviour: Calc SM is meaningful only when the item
+  -- has allocatable cost components (DM/DL/Burden/Landing/TOR via the
+  -- DM-list lookup).  When tor_total = 0 (item absent from DM-list or all
+  -- unit costs are zero), the Excel macro leaves Calc SM as 0 rather than
+  -- computing ext_inv_val − 0 = ext_inv_val.
+  CASE
+    WHEN tor_total = 0 AND dm_usd = 0 THEN 0.0
+    ELSE ext_inv_val - calc_consol_cost
+  END                                               AS calc_sm,
   calc_consol_cost - (ext_inv_val - consol_sm_usd) AS diff_cost,
   tor_total,
 

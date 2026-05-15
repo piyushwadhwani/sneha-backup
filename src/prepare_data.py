@@ -274,16 +274,21 @@ def _prepare_sqldb_lookups(
     Resolution order for each file (mirrors ItemGroupMapping behaviour):
       1. mappings/snapshots/YYYY/MM/<filename>  — month-specific snapshot
       2. mappings/current/<filename>             — standing current version
-      3. empty placeholder parquet               — so SQLMesh never fails at plan time
 
-    A warning is emitted when falling back from snapshot to current.
+    item_cost_lookup is REQUIRED — a missing file raises FileNotFoundError
+    because an empty lookup silently zeros out all allocation fields (DM$, DL,
+    Burden, Landing, TOR Total) in mart_sqldb without any visible error.
+
+    All other lookups that are not found fall back to empty placeholder parquet
+    with a warning, since their absence only affects reporting labels.
     """
-    # (logical_name, source_filename, output_filename, fallback_columns)
-    lookups: list[tuple[str, str, str, list[str]]] = [
+    # (logical_name, source_filename, output_filename, required, fallback_columns)
+    lookups: list[tuple[str, str, str, bool, list[str]]] = [
         (
             "item_cost_lookup",
             "item_cost_lookup.xlsx",
             "item_cost_lookup.parquet",
+            True,   # REQUIRED — empty lookup zeros all allocation columns
             ["warehouse_code", "item_number", "consol_usd_dm_unit",
              "consol_usd_dl_unit", "consol_usd_burden_unit",
              "tor_landing_unit", "tor_total_unit"],
@@ -292,41 +297,47 @@ def _prepare_sqldb_lookups(
             "customer_oem_lookup",
             "customer_oem_lookup.xlsx",
             "customer_oem_lookup.parquet",
+            False,
             ["end_cust_key", "oem_re"],
         ),
         (
             "billto_customer_lookup",
             "billto_customer_lookup.xlsx",
             "billto_customer_lookup.parquet",
+            False,
             ["bill_to_key", "billto_cust_name_re"],
         ),
         (
             "country_lookup",
             "country_lookup.xlsx",
             "country_lookup.parquet",
+            False,
             ["ship_to_country_key", "country_re"],
         ),
         (
             "wh_cost_multiplier",
             "wh_cost_multiplier.xlsx",
             "wh_cost_multiplier.parquet",
+            False,
             ["emt_supplier2", "multiplier"],
         ),
         (
             "wh_reporting_lookup",
             "wh_reporting_lookup.xlsx",
             "wh_reporting_lookup.parquet",
+            False,
             ["emt_supplier2", "wh_re"],
         ),
         (
             "bill_to_exclude",
             "BillToExclude.xlsx",
             "bill_to_exclude.parquet",
+            False,
             ["domain", "bill_to_exclude"],
         ),
     ]
 
-    for logical_name, src_filename, out_filename, fallback_cols in lookups:
+    for logical_name, src_filename, out_filename, required, fallback_cols in lookups:
         out_path = prepared_dir / out_filename
 
         snap_candidate = snap_dir / src_filename
@@ -341,6 +352,16 @@ def _prepare_sqldb_lookups(
                 f"using current mapping fallback."
             )
         else:
+            if required:
+                raise FileNotFoundError(
+                    f"Required mapping file not found: {src_filename}\n"
+                    f"  Checked snapshot : {snap_candidate}\n"
+                    f"  Checked current  : {current_candidate}\n"
+                    f"Without this file all allocation columns (DM$, DL, Burden, "
+                    f"Landing, TOR Total) in mart_sqldb will be zero.\n"
+                    f"Provide the file in mappings/current/ or "
+                    f"mappings/snapshots/YYYY/MM/ before running the pipeline."
+                )
             _write_empty_parquet(pl, out_path, fallback_cols)
             result.files_written[logical_name] = str(out_path)
             result.warnings.append(
@@ -356,7 +377,7 @@ def _prepare_sqldb_lookups(
             out_path=out_path,
             sheet="Sheet1",
             result=result,
-            required=False,
+            required=required,
         )
 
 
@@ -506,7 +527,18 @@ def prepare(month: str, config: dict[str, Any]) -> PrepareResult:
             ],
         )
         result.files_written["item_cost"] = str(item_cost_path)
-        result.warnings.append("item_cost source missing; wrote empty item_cost.parquet placeholder")
+        # Prominent warning: empty item_cost.parquet means stg_item_cost has zero rows,
+        # so the domain+site+item join in mart_sqldb will never match and the
+        # ic_dm_usd_unit / ic_dl_usd_unit / ic_burden_usd_unit / ic_landing_usd_unit
+        # fields will all be NULL → allocation via stg_item_cost (not map_item_cost)
+        # will produce zero. Enable item_cost download sources in settings.xlsx to fix.
+        result.warnings.append(
+            "ALLOCATION WARNING: No item_cost sources are enabled or available. "
+            "item_cost.parquet written as empty placeholder. "
+            "stg_item_cost will have zero rows, so domain+site+item cost lookups "
+            "in mart_sqldb will all be NULL. "
+            "Enable item_cost download sources in settings.xlsx for the QAD ITEMCOST reports."
+        )
         result.files_skipped.pop("item_cost", None)
 
     snap_dir = Path(paths["snapshot_dir"])

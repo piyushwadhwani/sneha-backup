@@ -457,6 +457,109 @@ def _report_bill_to_exclusions(
         logger.warning("Bill To exclusion: failed to write audit CSV: %s", exc)
 
 
+def _report_allocation_diagnostics(
+    con: duckdb.DuckDBPyConnection,
+    month: str,
+) -> None:
+    """
+    Write sql_allocation_diagnostics.csv to data/validation/YYYY/MM/.
+
+    Captures:
+      - stg_item_cost row count
+      - map_item_cost row count
+      - mart_sqldb rows broken down by item_cost_match_status
+      - rows where allocation fields are zero while qty_invoiced / ext_inv_val are non-zero
+    """
+    import csv as _csv
+
+    _STG_IC  = f"{_SM_SCHEMA}.stg_item_cost"
+    _MAP_IC  = f"{_SM_SCHEMA}.map_item_cost"
+    _MART    = f"{_SM_SCHEMA}.mart_sqldb"
+
+    year, month_num = month.split("-")
+    validation_dir = Path("data") / "validation" / year / month_num
+    validation_dir.mkdir(parents=True, exist_ok=True)
+    out_path = validation_dir / "sql_allocation_diagnostics.csv"
+
+    rows_out: list[tuple] = []
+
+    def _safe_count(query: str) -> int:
+        try:
+            return con.execute(query).fetchone()[0]
+        except Exception:
+            return -1
+
+    # ── row counts ──────────────────────────────────────────────────────────
+    stg_ic_count = _safe_count(f"SELECT COUNT(*) FROM {_STG_IC}")
+    map_ic_count = _safe_count(f"SELECT COUNT(*) FROM {_MAP_IC}")
+    mart_count   = _safe_count(f"SELECT COUNT(*) FROM {_MART}")
+
+    rows_out.append(("metric", "value"))
+    rows_out.append(("stg_item_cost_rows",  stg_ic_count))
+    rows_out.append(("map_item_cost_rows",  map_ic_count))
+    rows_out.append(("mart_sqldb_rows",     mart_count))
+
+    print(f"  [alloc_diag] stg_item_cost rows : {stg_ic_count:,}")
+    print(f"  [alloc_diag] map_item_cost rows : {map_ic_count:,}")
+    print(f"  [alloc_diag] mart_sqldb rows    : {mart_count:,}")
+
+    # ── item_cost_match_status breakdown ─────────────────────────────────────
+    try:
+        status_rows = con.execute(
+            f"SELECT item_cost_match_status, COUNT(*) AS cnt "
+            f"FROM {_MART} GROUP BY item_cost_match_status ORDER BY cnt DESC"
+        ).fetchall()
+        for status, cnt in status_rows:
+            rows_out.append((f"match_status:{status}", cnt))
+            print(f"  [alloc_diag] {status}: {cnt:,} rows")
+    except Exception as exc:
+        logger.warning("alloc_diag: could not query item_cost_match_status: %s", exc)
+
+    # ── zero-allocation rows where revenue is non-zero ──────────────────────
+    _ZERO_ALLOC_SQL = f"""
+    SELECT COUNT(*) FROM {_MART}
+    WHERE (dm_usd   IS NULL OR dm_usd   = 0)
+      AND (dl       IS NULL OR dl       = 0)
+      AND (burden   IS NULL OR burden   = 0)
+      AND (landing  IS NULL OR landing  = 0)
+      AND (tor_total IS NULL OR tor_total = 0)
+      AND ABS(COALESCE(qty_invoiced, 0)) > 0
+      AND ABS(COALESCE(ext_inv_val,  0)) > 0
+    """
+    zero_alloc = _safe_count(_ZERO_ALLOC_SQL)
+    rows_out.append(("zero_alloc_nonzero_revenue_rows", zero_alloc))
+    if zero_alloc > 0:
+        print(
+            f"  [alloc_diag] WARNING: {zero_alloc:,} rows have zero allocation "
+            f"(DM$+DL+Burden+Landing+TOR=0) but non-zero qty/revenue"
+        )
+    else:
+        print(f"  [alloc_diag] All revenue rows have non-zero allocation (good)")
+
+    # ── per-field zero counts ────────────────────────────────────────────────
+    for field in ("dm_usd", "dl", "burden", "landing", "consol_cost", "tor_total"):
+        col = "ext_inv_val - consol_sm_usd" if field == "consol_cost" else field
+        zero_q = (
+            f"SELECT COUNT(*) FROM {_MART} "
+            f"WHERE ({col} IS NULL OR {col} = 0) "
+            f"  AND ABS(COALESCE(qty_invoiced, 0)) > 0 "
+            f"  AND ABS(COALESCE(ext_inv_val,  0)) > 0"
+        )
+        zero_cnt = _safe_count(zero_q)
+        rows_out.append((f"zero_{field}_nonzero_revenue_rows", zero_cnt))
+
+    # ── write CSV ────────────────────────────────────────────────────────────
+    try:
+        with open(out_path, "w", newline="", encoding="utf-8") as fh:
+            writer = _csv.writer(fh)
+            for row in rows_out:
+                writer.writerow(row)
+        print(f"  [alloc_diag] Diagnostics written: {out_path}")
+        logger.info("Allocation diagnostics: %s", out_path)
+    except Exception as exc:
+        logger.warning("alloc_diag: failed to write CSV: %s", exc)
+
+
 def _compute_control_totals(con: duckdb.DuckDBPyConnection, result: TransformResult) -> None:
     if "curated_revenue" in result.table_names:
         result.control_totals["month_revenue"] = _coalesce_sum(
@@ -556,6 +659,7 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     _build_summary_views(con, result)
     _inspect_validation_tables(con, result)
     _report_bill_to_exclusions(con, result, month)
+    _report_allocation_diagnostics(con, month)
 
     # if not result.table_names:
     #     raise RuntimeError(
