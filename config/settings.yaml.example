@@ -66,6 +66,14 @@ transform:
   excel_data_sheet: Sheet1  # Sheet name used in all raw Excel files (revenue, backlog, GL, mappings)
 
 
+# ── Reports ──────────────────────────────────────────────────
+# Controls which report sheets are generated after the SQLMesh plan.
+# Set enabled: false to skip a report without removing it from the pipeline.
+reports:
+  customer_con:
+    enabled: true   # generates output/{YYYY}/{MM}/v{N}/customer_con_{YYYY}_{MM}_v{N}.xlsx
+
+
 # ── Download sources ─────────────────────────────────────────
 # One entry per file to download. The three built-in keys are revenue,
 # order_backlog, and gl_transactions. Add extra keys for multi-domain QAD

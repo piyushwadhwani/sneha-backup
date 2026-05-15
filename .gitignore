@@ -14,6 +14,7 @@ data/prepared/
 data/transform/
 data/anonymized_raw_temp/
 output/
+data/validation/
 logs/
 
 # Config generated files

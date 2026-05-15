@@ -41,7 +41,7 @@
             "console": "integratedTerminal",
             "args": [
                 "--month",
-                "2026-04",
+                "2026-01",
                 "--qad-report",
                 "revenue_hsiousa"
             ]
@@ -55,7 +55,7 @@
             "console": "integratedTerminal",
             "args": [
                 "--month",
-                "2026-04",
+                "2026-01",
                 "--qad-report",
                 "revenue_hsiocan"
             ]
@@ -69,7 +69,7 @@
             "console": "integratedTerminal",
             "args": [
                 "--month",
-                "2026-04",
+                "2026-01",
                 "--qad-report",
                 "revenue_hsiochn"
             ]
@@ -83,7 +83,7 @@
             "console": "integratedTerminal",
             "args": [
                 "--month",
-                "2026-04",
+                "2026-01",
                 "--qad-report",
                 "revenue_hsiocfc"
             ]

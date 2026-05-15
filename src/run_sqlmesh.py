@@ -684,15 +684,76 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     # # ------------------------------------------------------------------
     # _compute_control_totals(con, result)
 
-    # # Summary
-    # print(f"\n  Transform summary:")
-    # print(f"    Tables  : {len(result.table_names)}")
-    # print(f"    Views   : {len(result.view_names)}")
-    # print(f"    Warnings: {len(result.warnings)}")
-    # for name in result.table_names:
-    #     print(f"      {name}: {result.row_counts.get(name, 0)} rows")
+    # ------------------------------------------------------------------
+    # Step 8 — Customer CON Excel report (optional, enabled by default)
+    # ------------------------------------------------------------------
+    _generate_customer_con_report(con, month, config, result)
 
     return result
+
+
+def _generate_customer_con_report(
+    con: duckdb.DuckDBPyConnection,
+    month: str,
+    config: dict,
+    result: TransformResult,
+) -> None:
+    """
+    Generate the Customer CON Excel report if enabled in config.
+
+    Config flag (config dict key, default True):
+      config["reports"]["customer_con"]["enabled"]
+
+    Failures are logged as warnings and added to result.warnings so the
+    pipeline continues — a report generation failure must not block export.
+    """
+    reports_cfg = config.get("reports", {}) or {}
+    con_cfg     = reports_cfg.get("customer_con", {}) or {}
+    enabled     = con_cfg.get("enabled", True)
+    if not enabled:
+        logger.info("Customer CON report generation is disabled in config.")
+        return
+
+    # Check that mart_customer_con_wide exists before attempting to generate
+    wide_table = f"{_SM_SCHEMA}.mart_customer_con_wide"
+    table_exists = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables "
+        "WHERE table_schema = ? AND table_name = ?",
+        [_SM_SCHEMA, "mart_customer_con_wide"],
+    ).fetchone()[0]
+
+    if not table_exists:
+        msg = (
+            "mart_customer_con_wide not found in DuckDB — "
+            "Customer CON report skipped. "
+            "Check that the CON mart models were included in the SQLMesh plan."
+        )
+        logger.warning(msg)
+        result.warnings.append(msg)
+        return
+
+    try:
+        if __package__ in {None, ""}:
+            from src.reports.generate_customer_con import generate_customer_con
+        else:
+            from .reports.generate_customer_con import generate_customer_con
+
+        print("  [customer_con] Generating Customer CON Excel report...")
+        wb_path = generate_customer_con(month, config, con)
+        print(f"  [customer_con] Report saved: {wb_path}")
+        logger.info("Customer CON report: %s", wb_path)
+        result.warnings  # preserve existing
+    except RuntimeError as exc:
+        # Pre-write validation failure: log clearly, add to warnings, don't crash pipeline
+        msg = f"Customer CON report VALIDATION FAILED: {exc}"
+        logger.error(msg)
+        result.warnings.append(msg)
+        print(f"  [customer_con] ERROR: {exc}")
+    except Exception as exc:
+        msg = f"Customer CON report generation error: {type(exc).__name__}: {exc}"
+        logger.warning(msg)
+        result.warnings.append(msg)
+        print(f"  [customer_con] WARNING: {msg}")
 
 
 # ---------------------------------------------------------------------------
