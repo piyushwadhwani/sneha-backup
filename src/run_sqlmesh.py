@@ -96,6 +96,74 @@ _SM_STATE_SCHEMA = "sqlmesh_state"
 # mart_sqldb is registered separately so tooling can query it directly.
 _CURATED_TABLES = ["curated_revenue", "mart_sqldb"]
 
+_CURATED_REVENUE_EXCEL_SELECT = """
+SELECT
+  "inv_yyyymm" AS "INV_YYYYMM",
+  "inv date" AS "Inv Date",
+  "ord_yyyymm" AS "ORD_YYYYMM",
+  "ord date" AS "Ord Date",
+  "endcust" AS "EndCust",
+  "bill to" AS "Bill To",
+  "name" AS "Name",
+  "cust type" AS "Cust Type",
+  "order icoe" AS "Order ICOe",
+  "sales order" AS "Sales Order",
+  "icoe" AS "ICOe",
+  "customer po" AS "Customer PO",
+  "ord_type" AS "Ord_Type",
+  "invoice number" AS "Invoice Number",
+  "pc" AS "PC",
+  "pg" AS "PG",
+  "item group" AS "Item Group",
+  "item number" AS "Item Number",
+  "pn_nohyphen" AS "PN_NoHyphen",
+  "customer item" AS "Customer Item",
+  "qty invoiced" AS "Qty Invoiced",
+  "ext inv val" AS "Ext Inv Val",
+  "shipto" AS "ShipTo",
+  "shiptocust" AS "ShipToCust",
+  "shipto country" AS "Shipto Country",
+  "shipto city" AS "ShipTo City",
+  "so price" AS "SO Price",
+  "cost" AS "Cost",
+  "ext gm" AS "EXT GM",
+  "ext inv val(originalcurrency)" AS "Ext Inv Val(OriginalCurrency)",
+  "price(originalcurrency)" AS "Price(OriginalCurrency)",
+  "std cost(originalcurrency)" AS "Std Cost(OriginalCurrency)",
+  "ext gm(originalcurrency)" AS "EXT GM(OriginalCurrency)",
+  "description" AS "Description",
+  "site" AS "Site",
+  "emt supplier" AS "EMT Supplier",
+  "emt_supplier2" AS "EMT_SUPPLIER2",
+  "emt type" AS "EMT Type",
+  "user id" AS "User ID",
+  "item added" AS "Item Added",
+  "design group" AS "Design Group",
+  "remarks" AS "Remarks",
+  "exch rates" AS "Exch Rates",
+  "domain" AS "Domain",
+  "currency(original)" AS "Currency(Original)",
+  "consol sm$" AS "Consol SM$",
+  "dm$" AS "DM$",
+  "dl" AS "DL",
+  "burden" AS "Burden",
+  "landing" AS "Landing",
+  "consol. cost" AS "Consol. Cost",
+  "calc consol cost" AS "Calc Consol Cost",
+  "calc sm" AS "Calc SM",
+  "diff cost" AS "Diff Cost",
+  "tor total" AS "TOR Total",
+  "date booked" AS "Date Booked",
+  "source" AS "Source",
+  "oem re" AS "OEM Re",
+  "billto cust name re" AS "Billto Cust Name RE",
+  "channel" AS "Channel",
+  "country re" AS "Country RE",
+  "wh re" AS "WH RE",
+  "prod series re" AS "Prod Series RE"
+FROM {qualified}
+"""
+
 # Summary views/tables created as SQLMesh mart models
 # _SUMMARY_VIEWS = [
 #     "revenue_by_customer",
@@ -191,7 +259,13 @@ def _build_compatibility_views(con: duckdb.DuckDBPyConnection, result: Transform
                 f"Check model SQL and variable bindings."
             )
             continue
-        con.execute(f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM {qualified}")
+        if table == "curated_revenue":
+            con.execute(
+                "CREATE OR REPLACE VIEW curated_revenue AS "
+                + _CURATED_REVENUE_EXCEL_SELECT.format(qualified=qualified)
+            )
+        else:
+            con.execute(f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM {qualified}")
         _register_table(result, con, table)
 
     # Compatibility aliases expected by cumulative config keys
@@ -262,7 +336,7 @@ def _inspect_validation_tables(con: duckdb.DuckDBPyConnection, result: Transform
         sample_column = next(
             (
                 col
-                for col in ("missing_map_pc", "validation_key", "id")
+                for col in ("missing_map_pc", "bill_to", "validation_key", "id")
                 if col in columns
             ),
             None,
@@ -286,6 +360,101 @@ def _inspect_validation_tables(con: duckdb.DuckDBPyConnection, result: Transform
             f"{table_name}: {row_count} validation rows require inspection."
             f"{sample_suffix}"
         )
+
+
+def _report_bill_to_exclusions(
+    con: duckdb.DuckDBPyConnection,
+    result: TransformResult,
+    month: str,
+) -> None:
+    """
+    Log Bill To exclusion row counts and write the excluded-rows audit CSV.
+
+    Counts are derived by comparing stg_revenue_qad_all_domains_raw (before
+    exclusion) against stg_revenue (after exclusion).  The validation table
+    validation_excluded_bill_to_revenue holds the full detail rows.
+    """
+    import csv as _csv
+
+    _RAW_TABLE   = f"{_SM_SCHEMA}.stg_revenue_qad_all_domains_raw"
+    _FINAL_TABLE = f"{_SM_SCHEMA}.stg_revenue"
+    _VAL_TABLE   = f"{_SM_SCHEMA}.validation_excluded_bill_to_revenue"
+    _VAL_NAME    = "validation_excluded_bill_to_revenue"
+
+    # --- row count stats ---
+    try:
+        raw_count = con.execute(f"SELECT COUNT(*) FROM {_RAW_TABLE}").fetchone()[0]
+    except Exception:
+        raw_count = None
+
+    try:
+        final_count = con.execute(f"SELECT COUNT(*) FROM {_FINAL_TABLE}").fetchone()[0]
+    except Exception:
+        final_count = None
+
+    if raw_count is not None and final_count is not None:
+        excluded_count = raw_count - final_count
+        logger.info(
+            "Bill To exclusion: %d raw rows → %d excluded → %d remaining",
+            raw_count, excluded_count, final_count,
+        )
+        print(f"  [bill_to_exclude] Raw revenue rows before exclusion : {raw_count:,}")
+        print(f"  [bill_to_exclude] Rows excluded by BillToExclude    : {excluded_count:,}")
+        print(f"  [bill_to_exclude] Revenue rows after exclusion      : {final_count:,}")
+    else:
+        logger.warning("Bill To exclusion: could not read row counts from staging tables.")
+
+    # --- check validation table exists ---
+    exists = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables "
+        "WHERE table_schema = ? AND table_name = ?",
+        [_SM_SCHEMA, _VAL_NAME],
+    ).fetchone()[0]
+    if not exists:
+        return
+
+    # --- top excluded Bill To values by row count ---
+    try:
+        top_rows = con.execute(
+            f"""
+            SELECT
+              bill_to,
+              COUNT(*) AS row_count,
+              SUM(ext_inv_val_usd) AS total_inv_val_usd
+            FROM {_VAL_TABLE}
+            GROUP BY bill_to
+            ORDER BY row_count DESC
+            LIMIT 5
+            """
+        ).fetchall()
+        if top_rows:
+            print("  [bill_to_exclude] Top excluded Bill To values:")
+            for bill_to, rc, val in top_rows:
+                val_str = f"{val:,.0f}" if val is not None else "N/A"
+                print(f"    {str(bill_to):<20s}  {rc:5d} rows  Ext Inv Val(USD): {val_str}")
+    except Exception as exc:
+        logger.warning("Bill To exclusion: could not query top excluded values: %s", exc)
+
+    # --- write audit CSV ---
+    try:
+        year, month_num = month.split("-")
+        validation_dir = Path("data") / "validation" / year / month_num
+        validation_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = validation_dir / "excluded_bill_to_revenue.csv"
+
+        rows = con.execute(f"SELECT * FROM {_VAL_TABLE}").fetchall()
+        description = con.description
+        col_names = [d[0] for d in description]
+
+        with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+            writer = _csv.writer(fh)
+            writer.writerow(col_names)
+            writer.writerows(rows)
+
+        print(f"  [bill_to_exclude] Audit CSV written: {csv_path}")
+        logger.info("Bill To exclusion audit CSV: %s (%d rows)", csv_path, len(rows))
+    except Exception as exc:
+        logger.warning("Bill To exclusion: failed to write audit CSV: %s", exc)
 
 
 def _compute_control_totals(con: duckdb.DuckDBPyConnection, result: TransformResult) -> None:
@@ -386,6 +555,7 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     _build_compatibility_views(con, result)
     _build_summary_views(con, result)
     _inspect_validation_tables(con, result)
+    _report_bill_to_exclusions(con, result, month)
 
     # if not result.table_names:
     #     raise RuntimeError(

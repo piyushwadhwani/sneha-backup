@@ -3,9 +3,11 @@
 -- Joins all lookup tables, computes Consol SM$, DM/DL/Burden/Landing costs,
 -- and all 63 business columns in Excel-column order.
 --
--- Cost columns (DM$, DL, Burden, Landing, Consol SM$) come from stg_item_cost
--- via two-level join: exact (domain+site+item) then fallback (domain+item).
--- tor_total uses the legacy map_item_cost manual lookup (unrelated to the 5 cost columns).
+-- Excel parity notes:
+--   * Consol SM$ follows the SQL DB 2026 workbook formula.
+--   * DM$, DL, Burden, Landing, and TOR Total come from the workbook DM-list
+--     lookup keyed by EMT_SUPPLIER2 + item number.
+--   * Consol. Cost is Ext Inv Val - Consol SM$; Calc Consol Cost is SUM(DM$:Landing).
 --
 -- Audit columns follow the 63 business columns and are never exported to Excel.
 
@@ -123,13 +125,19 @@ joined AS (
       WHEN iff.item_number IS NOT NULL THEN 'MATCHED_DOMAIN_ITEM_FALLBACK'
       ELSE                                  'UNMAPPED_ITEM_COST'
     END AS item_cost_match_status,
-    -- Legacy manual lookup: kept only for tor_total (not used for the 5 cost columns)
+    -- Excel DM-list lookup
+    ic_old.consol_usd_dm_unit,
+    ic_old.consol_usd_dl_unit,
+    ic_old.consol_usd_burden_unit,
+    ic_old.tor_landing_unit,
     ic_old.tor_total_unit,
     -- Other reporting lookups
     co.oem_re                        AS oem_re_lookup,
     bc.billto_cust_name_re           AS billto_lookup,
     cr.country_re                    AS country_re_lookup,
-    wh.wh_re                         AS wh_re_lookup
+    wh.wh_re                         AS wh_re_lookup,
+    cm.multiplier                    AS cost_multiplier,
+    cmd.multiplier                   AS default_cost_multiplier
   FROM base b
   -- exact item-cost match: domain + site + item
   LEFT JOIN ic_exact ie
@@ -140,7 +148,7 @@ joined AS (
   LEFT JOIN ic_fallback iff
     ON b.domain_key        = iff.domain
    AND b.item_number_key   = iff.item_number
-  -- legacy lookup for tor_total only
+  -- Excel lookup for DM$, DL, Burden, Landing, and TOR Total
   LEFT JOIN reporting_automation.map_item_cost ic_old
     ON b.emt_supplier2_key = ic_old.warehouse_code
    AND b.item_number_key   = ic_old.item_number
@@ -152,16 +160,20 @@ joined AS (
     ON b.ship_to_country_key = cr.ship_to_country_key
   LEFT JOIN reporting_automation.map_warehouse_reporting wh
     ON b.emt_supplier2_key = wh.emt_supplier2
+  LEFT JOIN reporting_automation.map_cost_multiplier cm
+    ON b.emt_supplier2_key = cm.emt_supplier2
+  LEFT JOIN reporting_automation.map_cost_multiplier cmd
+    ON cmd.emt_supplier2 = 'DEFAULT'
 ),
 
 calc AS (
   SELECT
     j.*,
     -- Per-row cost components: unit cost (already USD) × qty
-    COALESCE(j.ic_dm_usd_unit,      0.0) * COALESCE(j.qty_invoiced, 0.0) AS dm_usd,
-    COALESCE(j.ic_dl_usd_unit,      0.0) * COALESCE(j.qty_invoiced, 0.0) AS dl,
-    COALESCE(j.ic_burden_usd_unit,  0.0) * COALESCE(j.qty_invoiced, 0.0) AS burden,
-    COALESCE(j.ic_landing_usd_unit, 0.0) * COALESCE(j.qty_invoiced, 0.0) AS landing,
+    COALESCE(j.consol_usd_dm_unit,      0.0) * COALESCE(j.qty_invoiced, 0.0) AS dm_usd,
+    COALESCE(j.consol_usd_dl_unit,      0.0) * COALESCE(j.qty_invoiced, 0.0) AS dl,
+    COALESCE(j.consol_usd_burden_unit,  0.0) * COALESCE(j.qty_invoiced, 0.0) AS burden,
+    COALESCE(j.tor_landing_unit,        0.0) * COALESCE(j.qty_invoiced, 0.0) AS landing,
     COALESCE(j.tor_total_unit,      0.0) * COALESCE(j.qty_invoiced, 0.0) AS tor_total
   FROM joined j
 ),
@@ -169,8 +181,14 @@ calc AS (
 final AS (
   SELECT
     c.*,
-    c.dm_usd + c.dl + c.burden + c.landing                      AS consol_cost,
-    c.ext_inv_val - (c.dm_usd + c.dl + c.burden + c.landing)    AS consol_sm_usd
+    CASE
+      WHEN c.domain IN ('HSIOCHN', 'HSIOCFC') THEN c.ext_gm
+      ELSE c.ext_inv_val - (
+        (c.ext_inv_val - c.ext_gm)
+        * COALESCE(c.cost_multiplier, c.default_cost_multiplier, 0.900408)
+      )
+    END                                                        AS consol_sm_usd,
+    c.dm_usd + c.dl + c.burden + c.landing                     AS calc_consol_cost
   FROM calc c
 )
 
@@ -248,10 +266,10 @@ SELECT
   dl,
   burden,
   landing,
-  consol_cost,
-  ext_inv_val - consol_sm_usd                      AS calc_consol_cost,
-  ext_inv_val - consol_cost                        AS calc_sm,
-  consol_cost - (ext_inv_val - consol_sm_usd)      AS diff_cost,
+  ext_inv_val - consol_sm_usd                      AS consol_cost,
+  calc_consol_cost,
+  ext_inv_val - calc_consol_cost                   AS calc_sm,
+  calc_consol_cost - (ext_inv_val - consol_sm_usd) AS diff_cost,
   tor_total,
 
   -- 56    Date booked (= ORD_YYYYMM per Excel formula)
@@ -302,7 +320,10 @@ SELECT
   END                                              AS prod_series_re,
 
   -- ── Audit columns (after the 63 business columns) ─────────────────────────
-  item_cost_match_status,
+  CASE
+    WHEN tor_total_unit IS NOT NULL THEN 'MATCHED_WAREHOUSE_ITEM'
+    ELSE                                'UNMAPPED_ITEM_COST'
+  END                                              AS item_cost_match_status,
 
   CASE
     WHEN country_re_lookup IS NULL THEN 'UNMAPPED'

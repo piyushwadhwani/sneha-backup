@@ -318,6 +318,12 @@ def _prepare_sqldb_lookups(
             "wh_reporting_lookup.parquet",
             ["emt_supplier2", "wh_re"],
         ),
+        (
+            "bill_to_exclude",
+            "BillToExclude.xlsx",
+            "bill_to_exclude.parquet",
+            ["domain", "bill_to_exclude"],
+        ),
     ]
 
     for logical_name, src_filename, out_filename, fallback_cols in lookups:
