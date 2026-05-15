@@ -11,6 +11,7 @@ MODEL (
   description 'Raw HSIOCHN_REVENUE staged from prepared parquet'
 );
 
+WITH raw_revenue AS (
 SELECT
   NULLIF(TRIM(CAST(inv_yyyymm AS VARCHAR)),                  '') AS inv_yyyymm,
   NULLIF(TRIM(CAST(inv_date AS VARCHAR)),                    '') AS inv_date,
@@ -59,3 +60,55 @@ SELECT
   NULLIF(TRIM(CAST(currency_original AS VARCHAR)),           '') AS currency_original,
   'HSIOCHN_REVENUE'                  AS source_file
 FROM read_parquet(@prepared_path('hsiochn_revenue.parquet'))
+)
+
+SELECT
+  r.inv_yyyymm,
+  r.inv_date,
+  r.ord_yyyymm,
+  r.ord_date,
+  r.end_cust,
+  r.bill_to,
+  r.customer_name,
+  r.cust_type,
+  r.order_line,
+  r.sales_order,
+  r.line,
+  r.customer_po,
+  r.ord_type,
+  r.invoice_number,
+  r.item_group AS pc,
+  COALESCE(m.pg_mapped, r.pg) AS pg,
+  COALESCE(m.item_group_mapped, 'OTH') AS item_group,
+  r.item_number,
+  r.pn_no_hyphen,
+  r.customer_item,
+  r.qty_invoiced,
+  r.ext_inv_val_usd,
+  r.ship_to,
+  r.ship_to_cust,
+  r.ship_to_country,
+  r.ship_to_city,
+  r.price_usd,
+  r.std_cost_usd,
+  r.ext_gm_usd,
+  r.ext_inv_val_orig,
+  r.price_orig,
+  r.std_cost_orig,
+  r.ext_gm_orig,
+  r.description,
+  r.site,
+  r.emt_supplier,
+  r.emt_supplier2,
+  r.emt_type,
+  r.user_id,
+  r.item_added,
+  r.design_group,
+  r.remarks,
+  r.exch_rates,
+  r.domain,
+  r.currency_original,
+  r.source_file
+FROM raw_revenue r
+LEFT JOIN reporting_automation.map_item_group m
+  ON UPPER(TRIM(r.item_group)) = UPPER(TRIM(m.pc));

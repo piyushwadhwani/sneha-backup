@@ -64,6 +64,7 @@ if __package__ in {None, ""}:
         _collect_unmapped_warnings,
         _register_table,
         _register_view,
+        _safe_identifier,
         build_cumulative_tables,
     )
     from src.prepare_data import prepare as prepare_data
@@ -75,6 +76,7 @@ else:
         _collect_unmapped_warnings,
         _register_table,
         _register_view,
+        _safe_identifier,
         build_cumulative_tables,
     )
     from .prepare_data import prepare as prepare_data
@@ -218,6 +220,74 @@ def _build_summary_views(con: duckdb.DuckDBPyConnection, result: TransformResult
             _register_view(result, view)
 
 
+def _inspect_validation_tables(con: duckdb.DuckDBPyConnection, result: TransformResult) -> None:
+    """
+    Validation convention: any SQLMesh table named validation_* is a quality
+    check result set. Empty means pass; rows mean the table needs inspection.
+    """
+    rows = con.execute(
+        """
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = ?
+          AND table_name LIKE 'validation\\_%' ESCAPE '\\'
+        ORDER BY table_name
+        """,
+        [_SM_SCHEMA],
+    ).fetchall()
+
+    for (table_name,) in rows:
+        safe_table = _safe_identifier(table_name)
+        qualified = f"{_SM_SCHEMA}.{safe_table}"
+        con.execute(
+            f"CREATE OR REPLACE VIEW {safe_table} AS SELECT * FROM {qualified}"
+        )
+        _register_table(result, con, safe_table)
+
+        row_count = result.row_counts.get(table_name, 0)
+        if row_count <= 0:
+            continue
+
+        columns = {
+            row[0]
+            for row in con.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_name = ?
+                """,
+                [table_name],
+            ).fetchall()
+        }
+        sample_column = next(
+            (
+                col
+                for col in ("missing_map_pc", "validation_key", "id")
+                if col in columns
+            ),
+            None,
+        )
+        sample = None
+        if sample_column:
+            safe_sample_column = _safe_identifier(sample_column)
+            sample = con.execute(
+                f"""
+                SELECT STRING_AGG(CAST({safe_sample_column} AS VARCHAR), ', ')
+                FROM (
+                  SELECT DISTINCT {safe_sample_column}
+                  FROM {safe_table}
+                  WHERE {safe_sample_column} IS NOT NULL
+                  LIMIT 5
+                ) s
+                """
+            ).fetchone()[0]
+        sample_suffix = f" Sample keys: {sample}." if sample else ""
+        result.warnings.append(
+            f"{table_name}: {row_count} validation rows require inspection."
+            f"{sample_suffix}"
+        )
+
+
 def _compute_control_totals(con: duckdb.DuckDBPyConnection, result: TransformResult) -> None:
     if "curated_revenue" in result.table_names:
         result.control_totals["month_revenue"] = _coalesce_sum(
@@ -315,6 +385,7 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     # ------------------------------------------------------------------
     _build_compatibility_views(con, result)
     _build_summary_views(con, result)
+    _inspect_validation_tables(con, result)
 
     # if not result.table_names:
     #     raise RuntimeError(
