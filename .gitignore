@@ -41,3 +41,5 @@ runtime/browser-profiles/
 .pytest_cache/
 .coverage
 **/code.zip
+temp/**
+temp/

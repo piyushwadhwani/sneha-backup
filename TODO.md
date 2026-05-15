@@ -1,0 +1,1 @@
+validation missing item group mapping table should only contain non ovp,con,oth rows
