@@ -526,12 +526,21 @@ def _load_download_sources_from_wb(workbook) -> dict[str, dict]:
     return defaults
 
 
-def load_config(settings_path: str | Path = "config/settings.xlsx") -> PipelineConfig:
+def load_config(
+    settings_path: str | Path = "config/settings.xlsx",
+    report_month: str | None = None,
+) -> PipelineConfig:
     """
     Load PipelineConfig from config/settings.xlsx.
 
     This is the primary loader for the Excel-based config workflow.
     Raises ConfigError on any structural or validation problem.
+
+    Args:
+        settings_path: Path to settings.xlsx.
+        report_month: Optional 'YYYY-MM' override. When provided, the Excel
+            'Report Month' cell is ignored. Lets the UI drive the month without
+            requiring an xlsx edit + reload.
     """
     from openpyxl import load_workbook
 
@@ -545,7 +554,10 @@ def load_config(settings_path: str | Path = "config/settings.xlsx") -> PipelineC
 
     # --- Run Settings ---
     run_raw = _read_kv_sheet(wb["Run Settings"])
-    report_month = _require_month(_normalize(run_raw.get("Report Month", "")), "Report Month")
+    if report_month is not None:
+        report_month = _require_month(_normalize(report_month), "report_month")
+    else:
+        report_month = _require_month(_normalize(run_raw.get("Report Month", "")), "Report Month")
     title = _normalize(run_raw.get("Report Title", "Monthly Financial Report")) or "Monthly Financial Report"
     company = _normalize(run_raw.get("Company Name", "Acme Corp")) or "Acme Corp"
     template_version = _normalize(run_raw.get("Template Version", "1")) or "1"
@@ -646,13 +658,21 @@ def load_config(settings_path: str | Path = "config/settings.xlsx") -> PipelineC
 # YAML loader (config/settings.yaml → PipelineConfig)
 # ---------------------------------------------------------------------------
 
-def load_config_from_yaml(settings_path: str | Path = "config/settings.yaml") -> PipelineConfig:
+def load_config_from_yaml(
+    settings_path: str | Path = "config/settings.yaml",
+    report_month: str | None = None,
+) -> PipelineConfig:
     """
     Load PipelineConfig from a YAML settings file.
 
     The YAML file is the developer-friendly external format.
     See config/settings.yaml.example for the full schema.
     Raises ConfigError on any structural or validation problem.
+
+    Args:
+        settings_path: Path to settings.yaml.
+        report_month: Optional 'YYYY-MM' override. When provided, the YAML
+            'run.month' value is ignored.
     """
     import yaml  # soft import — not required if only using Excel
 
@@ -679,7 +699,10 @@ def load_config_from_yaml(settings_path: str | Path = "config/settings.yaml") ->
     transform_raw = raw.get("transform", {})
     download_raw = raw.get("download_sources", {})
 
-    report_month = _require_month(str(run_raw.get("month", "")), "run.month")
+    if report_month is not None:
+        report_month = _require_month(str(report_month), "report_month")
+    else:
+        report_month = _require_month(str(run_raw.get("month", "")), "run.month")
     title = str(run_raw.get("title", "Monthly Financial Report"))
     company = str(run_raw.get("company", "Acme Corp"))
     template_version = str(run_raw.get("template_version", "1"))
@@ -785,20 +808,27 @@ def load_config_from_yaml(settings_path: str | Path = "config/settings.yaml") ->
 # Auto-detect loader
 # ---------------------------------------------------------------------------
 
-def load_config_auto(config_dir: str | Path = "config") -> PipelineConfig:
+def load_config_auto(
+    config_dir: str | Path = "config",
+    report_month: str | None = None,
+) -> PipelineConfig:
     """
     Load config preferring settings.yaml if present, falling back to settings.xlsx.
 
     This is useful for developer workflows where a YAML file is checked in.
+
+    Args:
+        config_dir: Directory containing settings.yaml or settings.xlsx.
+        report_month: Optional 'YYYY-MM' override forwarded to the loader.
     """
     d = Path(config_dir)
     yaml_path = d / "settings.yaml"
     excel_path = d / "settings.xlsx"
 
     if yaml_path.exists():
-        return load_config_from_yaml(yaml_path)
+        return load_config_from_yaml(yaml_path, report_month=report_month)
     if excel_path.exists():
-        return load_config(excel_path)
+        return load_config(excel_path, report_month=report_month)
     raise ConfigError(
         f"No config found in {config_dir}/. "
         "Create config/settings.yaml (see settings.yaml.example) "

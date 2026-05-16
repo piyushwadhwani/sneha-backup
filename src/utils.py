@@ -92,3 +92,22 @@ def list_finalized_months(config: dict) -> list[str]:
             months.append(f"{year_dir.name}-{month_dir.name}")
 
     return sorted(months)
+
+
+def list_raw_months(config: dict) -> list[str]:
+    """Return YYYY-MM strings for every month folder present under data/raw/."""
+    raw_root = Path(config["paths"].get("raw_root", "data/raw"))
+    months: list[str] = []
+
+    if not raw_root.exists():
+        return months
+
+    for year_dir in sorted(raw_root.iterdir()):
+        if not year_dir.is_dir() or not year_dir.name.isdigit() or len(year_dir.name) != 4:
+            continue
+        for month_dir in sorted(year_dir.iterdir()):
+            if not month_dir.is_dir() or not month_dir.name.isdigit() or len(month_dir.name) != 2:
+                continue
+            months.append(f"{year_dir.name}-{month_dir.name}")
+
+    return sorted(months)

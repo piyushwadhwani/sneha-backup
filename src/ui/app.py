@@ -124,20 +124,24 @@ def _render_sidebar() -> tuple[dict, str]:
         # Month selector
         st.markdown("**Reporting Month**")
         configured_month = base_config.get("month", "")
+
+        # A custom month added via the expander persists across reruns.
+        extra = st.session_state.get("extra_month", "")
         available = get_available_months(base_config)
+        if extra and extra not in available:
+            available = sorted(set(available) | {extra}, reverse=True)
 
-        # Always include the configured month
-        if configured_month and configured_month not in available:
-            available = [configured_month] + available
-
-        # Allow free text override too
         if available:
-            idx = available.index(configured_month) if configured_month in available else 0
+            default = extra or configured_month
+            idx = available.index(default) if default in available else 0
             month_select = st.selectbox(
                 "Month",
                 available,
                 index=idx,
                 label_visibility="collapsed",
+                help="Months are auto-discovered from data/raw/ and data/finalized/. "
+                     "Today's month and the next month are always included so you "
+                     "can download into a fresh month.",
             )
         else:
             month_select = st.text_input(
@@ -145,6 +149,23 @@ def _render_sidebar() -> tuple[dict, str]:
                 value=configured_month,
                 label_visibility="collapsed",
             )
+
+        with st.expander("+ Add a different month", expanded=False):
+            new_month = st.text_input(
+                "Backfill month (YYYY-MM)",
+                value="",
+                key="new_month_input",
+                help="Use this to pick an arbitrary month not in the list "
+                     "(e.g. for a backfill). The raw folder will be created "
+                     "on the first download.",
+            )
+            if st.button("Use this month", use_container_width=True):
+                import re as _re
+                if _re.fullmatch(r"\d{4}-\d{2}", new_month or ""):
+                    st.session_state["extra_month"] = new_month
+                    st.rerun()
+                else:
+                    st.error("Month must be in YYYY-MM format.")
 
         # Environment selector (informational — pipeline code doesn't use it yet)
         st.markdown("**Environment**")
