@@ -68,6 +68,7 @@ def show_misship_table(entries: list[Any], include_closed: bool = False) -> None
             continue
         rows.append({
             "Invoice #": e.invoice_number,
+            "Domain": getattr(e, "domain", "") or "(any)",
             "Customer": e.customer,
             "Amount": currency(e.amount),
             "Original Month": e.original_inv_yyyymm,

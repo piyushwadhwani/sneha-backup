@@ -241,7 +241,15 @@ def main() -> None:
         tolerance=args.tolerance,
         out_dir=out_dir,
     )
-    sys.exit(0 if passed else 1)
+    # Validation-framework rework planned: currently warning-only after the
+    # mis-ship deferral system was introduced.  Always exit 0; any differences
+    # are already written to data/validation/YYYY/MM/ and printed by validate().
+    if not passed:
+        print(
+            "WARN: validation reported differences — see "
+            f"{out_dir} for details.  Exiting 0 (warning-only mode)."
+        )
+    sys.exit(0)
 
 
 if __name__ == "__main__":

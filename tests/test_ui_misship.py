@@ -157,3 +157,172 @@ def test_import_skips_existing(tmp_path):
     added, skipped, errors = ledger.import_candidates(candidates, "202501", "202502")
     assert added == 0
     assert skipped == 1
+
+
+# ---------------------------------------------------------------------------
+# Domain handling tests
+# ---------------------------------------------------------------------------
+
+def test_domain_field_roundtrips_through_csv(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    e = make_entry(invoice_number="INV-DOM", domain="HSIOUSA")
+    assert not ledger.add(e)
+    loaded = ledger.load()
+    assert len(loaded) == 1
+    assert loaded[0].domain == "HSIOUSA"
+
+
+def test_duplicate_allowed_across_different_domains(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    e1 = make_entry(invoice_number="INV-SHARED", domain="HSIOUSA")
+    e2 = make_entry(invoice_number="INV-SHARED", domain="HSIOCHN")
+    assert not ledger.add(e1)
+    assert not ledger.add(e2)
+    assert len(ledger.load()) == 2
+
+
+def test_duplicate_blocked_within_same_domain(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    e1 = make_entry(invoice_number="INV-CONFLICT", domain="HSIOUSA")
+    e2 = make_entry(invoice_number="INV-CONFLICT", domain="HSIOUSA")
+    assert not ledger.add(e1)
+    errs = ledger.add(e2)
+    assert any("already exists" in e for e in errs)
+
+
+def test_blank_domain_conflicts_with_specific_domain(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    e1 = make_entry(invoice_number="INV-MIX", domain="HSIOUSA")
+    assert not ledger.add(e1)
+    # A blank-domain (wildcard) entry would create an ambiguous join
+    e2 = make_entry(invoice_number="INV-MIX", domain="")
+    errs = ledger.add(e2)
+    assert any("already exists" in e for e in errs)
+
+
+def test_blank_domain_conflicts_with_blank_domain(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    e1 = make_entry(invoice_number="INV-BL", domain="")
+    assert not ledger.add(e1)
+    e2 = make_entry(invoice_number="INV-BL", domain="")
+    errs = ledger.add(e2)
+    assert any("already exists" in e for e in errs)
+
+
+# ---------------------------------------------------------------------------
+# CSV import tests
+# ---------------------------------------------------------------------------
+
+def _csv(text: str) -> bytes:
+    return text.encode("utf-8")
+
+
+def test_import_csv_happy_path_with_lookup(tmp_path):
+    def lookup(invoice):
+        data = {"INV001": [("HSIOUSA", "2026-04")]}
+        return data.get(invoice.upper(), [])
+
+    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
+    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV001,2026-05,\n"
+    result = ledger.import_csv(_csv(csv_text))
+
+    assert result.added == 1
+    assert result.skipped == 0
+    assert result.errors == []
+    rows = ledger.load()
+    assert rows[0].domain == "HSIOUSA"
+    assert rows[0].original_inv_yyyymm == "2026-04"
+    assert rows[0].effective_inv_yyyymm == "2026-05"
+
+
+def test_import_csv_multi_domain_flags_invoice(tmp_path):
+    def lookup(invoice):
+        return [("HSIOUSA", "2026-04"), ("HSIOCHN", "2026-04")]
+
+    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
+    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-AMBIG,2026-05,\n"
+    result = ledger.import_csv(_csv(csv_text))
+
+    assert result.added == 0
+    assert result.skipped == 1
+    assert result.multi_domain_invoices, "expected multi-domain invoice to be flagged"
+    inv, doms = result.multi_domain_invoices[0]
+    assert inv == "INV-AMBIG"
+    assert set(doms) == {"HSIOUSA", "HSIOCHN"}
+    assert any("multiple domains" in e for e in result.errors)
+
+
+def test_import_csv_unknown_invoice_with_lookup(tmp_path):
+    def lookup(invoice):
+        return []
+
+    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
+    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-UNKNOWN,2026-05,\n"
+    result = ledger.import_csv(_csv(csv_text))
+
+    assert result.added == 0
+    assert result.skipped == 1
+    assert any("not found in any domain" in e for e in result.errors)
+
+
+def test_import_csv_with_explicit_domain_no_lookup(tmp_path):
+    # No domain_lookup passed; DOMAIN must be in the CSV.
+    ledger = MisShipLedger(tmp_path)
+    csv_text = (
+        "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\n"
+        "INV-X,2026-05,HSIOUSA\n"
+        "INV-Y,2026-05,HSIOCHN\n"
+    )
+    result = ledger.import_csv(_csv(csv_text))
+    assert result.added == 2
+    rows = sorted(ledger.load(), key=lambda r: r.invoice_number)
+    assert rows[0].domain == "HSIOUSA"
+    assert rows[1].domain == "HSIOCHN"
+
+
+def test_import_csv_effective_before_original_rejected(tmp_path):
+    def lookup(invoice):
+        return [("HSIOUSA", "2026-06")]
+
+    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
+    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-PAST,2026-05,\n"
+    result = ledger.import_csv(_csv(csv_text))
+    assert result.added == 0
+    assert result.skipped == 1
+    assert any("must be >=" in e for e in result.errors)
+
+
+def test_import_csv_skips_duplicate_invoice_domain(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    csv_text = (
+        "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\n"
+        "INV-DUP,2026-05,HSIOUSA\n"
+        "INV-DUP,2026-05,HSIOUSA\n"  # second row is a duplicate
+    )
+    result = ledger.import_csv(_csv(csv_text))
+    assert result.added == 1
+    assert result.skipped == 1
+
+
+def test_import_csv_bad_effective_month_rejected(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-BAD,bad-month,HSIOUSA\n"
+    result = ledger.import_csv(_csv(csv_text))
+    assert result.added == 0
+    assert result.skipped == 1
+    assert any("must be YYYY-MM" in e for e in result.errors)
+
+
+def test_import_csv_accepts_yyyymm_no_dash(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-PLAIN,202605,HSIOUSA\n"
+    result = ledger.import_csv(_csv(csv_text))
+    assert result.added == 1
+    assert ledger.load()[0].effective_inv_yyyymm == "2026-05"
+
+
+def test_import_csv_empty_file_reports_error(tmp_path):
+    ledger = MisShipLedger(tmp_path)
+    result = ledger.import_csv(_csv(""))
+    assert result.added == 0
+    assert result.errors

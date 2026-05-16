@@ -90,11 +90,15 @@ _SM_SCHEMA = "reporting_automation"
 _SM_STATE_SCHEMA = "sqlmesh_state"
 
 # Tables that export.py expects to find in the connection.
-# curated_revenue is the stable export surface; it now selects from mart_sqldb.
+# curated_revenue is the stable export surface; it now selects from mart_sqldb
+# (the mis-ship-adjusted view). mart_sqldb_original is the raw per-month snapshot
+# and is finalized to data/finalized/YYYY/MM/mart_sqldb_original.parquet so that
+# ledger edits applied later can flow through prior months without re-finalization.
 # YTD tables are now built as SQLMesh models (curated_revenue_monthly / _ytd).
 _CURATED_TABLES = [
     "curated_revenue",
     "mart_sqldb",
+    "mart_sqldb_original",
     "curated_revenue_monthly",
     "curated_revenue_ytd",
 ]
@@ -210,15 +214,25 @@ def _build_sm_variables(month: str, config: dict, prepared_dir: Path) -> dict[st
     except (ValueError, IndexError):
         ytd_start_yyyymm = int(month[:4]) * 100 + 1
 
+    # Mis-ship ledger path — defaults to data/misship_ledger.csv but is
+    # configurable so the UI and pipeline can share the same source.
+    misship_cfg = config.get("misship", {}) or {}
+    misship_ledger_path = misship_cfg.get(
+        "ledger_path",
+        str((Path("data") / "misship_ledger.csv").resolve()),
+    )
+
     return {
-        "report_month":       month,
-        "fx_rate":            float(transform_cfg.get("fx_rate", 1.35)),
-        "EXCEL_DATA_SHEET":   str(transform_cfg.get("excel_data_sheet", "Sheet1")),
+        "report_month":         month,
+        "fx_rate":              float(transform_cfg.get("fx_rate", 1.35)),
+        "EXCEL_DATA_SHEET":     str(transform_cfg.get("excel_data_sheet", "Sheet1")),
         # Absolute base dir used by the @prepared_path macro in staging models
-        "PREPARED_DATA_DIR":  str(prepared_dir.resolve()),
+        "PREPARED_DATA_DIR":    str(prepared_dir.resolve()),
         # YTD accumulation: absolute path to finalized/ and YYYYMM integer start
-        "FINALIZED_ROOT":     finalized_root,
-        "YTD_START_YYYYMM":   ytd_start_yyyymm,
+        "FINALIZED_ROOT":       finalized_root,
+        "YTD_START_YYYYMM":     ytd_start_yyyymm,
+        # Mis-ship ledger CSV path (used by @misship_ledger_select macro)
+        "MISSHIP_LEDGER_PATH":  str(Path(misship_ledger_path).resolve()),
     }
 
 

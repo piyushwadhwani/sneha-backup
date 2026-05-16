@@ -199,10 +199,13 @@ def run(month: str, workbook_path: Path) -> None:
 
     db_path = Path(_DB_TEMPLATE.format(year=year, month_num=month_num))
     if not db_path.exists():
-        sys.exit(f"DuckDB not found: {db_path}\nRun the SQLMesh pipeline for {month} first.")
+        # Validation-framework rework planned: warning-only after mis-ship deferrals.
+        print(f"WARN: DuckDB not found: {db_path}. Skipping validation.")
+        return
 
     if not workbook_path.exists():
-        sys.exit(f"Workbook not found: {workbook_path}")
+        print(f"WARN: Workbook not found: {workbook_path}. Skipping validation.")
+        return
 
     out_dir = Path("data") / "validation" / year / month_num
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,18 @@ import sqlglot
 from sqlglot import exp
 from sqlmesh import macro
 
+# Empty-shape SELECT used when the mis-ship ledger CSV is absent. Keeps the
+# stg_misship_ledger model materialisable on fresh repos before any entries
+# have been added. Column types must match the populated SELECT below.
+_EMPTY_LEDGER_SQL = """
+SELECT
+  CAST(NULL AS VARCHAR) AS invoice_number,
+  CAST(NULL AS VARCHAR) AS domain,
+  CAST(NULL AS VARCHAR) AS original_inv_yyyymm,
+  CAST(NULL AS VARCHAR) AS effective_inv_yyyymm
+WHERE 1=0
+"""
+
 
 @macro()
 def prepared_path(evaluator, filename: exp.Literal) -> exp.Literal:
@@ -89,9 +101,17 @@ def ytd_prior_months_union(evaluator) -> exp.Expression:
     prior_paths: list[str] = []
     y, m = sy, sm
     while (y * 100 + m) < report_yyyymm:
-        path = Path(finalized_root) / f"{y:04d}" / f"{m:02d}" / "mart_sqldb.parquet"
-        if path.is_file():
-            prior_paths.append(str(path.resolve()).replace("\\", "/"))
+        # Prefer the new raw filename (mart_sqldb_original.parquet) introduced
+        # with the mis-ship deferral system; fall back to the legacy filename
+        # for finalized months produced before the rename.  Both contain the
+        # same raw shape (no mis-ship columns) — the ledger is applied later
+        # in curated_revenue_monthly.
+        month_dir = Path(finalized_root) / f"{y:04d}" / f"{m:02d}"
+        new_path = month_dir / "mart_sqldb_original.parquet"
+        old_path = month_dir / "mart_sqldb.parquet"
+        chosen = new_path if new_path.is_file() else (old_path if old_path.is_file() else None)
+        if chosen is not None:
+            prior_paths.append(str(chosen.resolve()).replace("\\", "/"))
         m += 1
         if m > 12:
             m, y = 1, y + 1
@@ -108,3 +128,42 @@ def ytd_prior_months_union(evaluator) -> exp.Expression:
         f"SELECT * FROM read_parquet({paths_sql})",
         dialect="duckdb",
     )
+
+
+@macro()
+def misship_ledger_select(evaluator) -> exp.Expression:
+    """Return the SELECT body for stg_misship_ledger.
+
+    Reads the mis-ship ledger CSV at MISSHIP_LEDGER_PATH (default:
+    data/misship_ledger.csv).  Returns a zero-row, correctly-shaped SELECT
+    when the file is missing so the model is still materialisable on a fresh
+    repository with no ledger entries yet.
+
+    CSV column conventions (written by src/ui/services/misship_service.py):
+      invoice_number, domain, original_inv_yyyymm, effective_inv_yyyymm, status, ...
+    Where original_inv_yyyymm / effective_inv_yyyymm are 'YYYY-MM' strings.
+    The macro normalises invoice_number / domain (UPPER+TRIM) and strips the
+    dash from the month columns so they line up with mart_sqldb.inv_yyyymm
+    (VARCHAR 'YYYYMM').  Only rows with status='active' are returned.
+    """
+    ledger_path_var = evaluator.var("MISSHIP_LEDGER_PATH", None)
+    if ledger_path_var:
+        ledger_path = Path(str(ledger_path_var))
+    else:
+        ledger_path = Path("data") / "misship_ledger.csv"
+
+    if not ledger_path.is_file():
+        return sqlglot.parse_one(_EMPTY_LEDGER_SQL, dialect="duckdb")
+
+    resolved = str(ledger_path.resolve()).replace("\\", "/")
+    sql = f"""
+    SELECT
+      UPPER(TRIM(CAST(invoice_number AS VARCHAR))) AS invoice_number,
+      NULLIF(UPPER(TRIM(CAST(domain AS VARCHAR))), '') AS domain,
+      REPLACE(CAST(original_inv_yyyymm  AS VARCHAR), '-', '') AS original_inv_yyyymm,
+      REPLACE(CAST(effective_inv_yyyymm AS VARCHAR), '-', '') AS effective_inv_yyyymm
+    FROM read_csv_auto('{resolved}', header=true, all_varchar=true)
+    WHERE LOWER(TRIM(CAST(status AS VARCHAR))) = 'active'
+      AND NULLIF(TRIM(CAST(invoice_number AS VARCHAR)), '') IS NOT NULL
+    """
+    return sqlglot.parse_one(sql, dialect="duckdb")

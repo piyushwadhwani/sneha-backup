@@ -66,18 +66,24 @@ class FinalizeResult:
 
 
 # Monthly parquet filenames to copy to data/finalized/YYYY/MM/ (never cumulative_* or ytd_*).
-# mart_sqldb.parquet uses snake_case column names and is the partition source for
-# curated_revenue_monthly YTD accumulation in subsequent monthly runs.
+# mart_sqldb_original.parquet is the immutable RAW snapshot per month and the
+# partition source for curated_revenue_monthly YTD accumulation in subsequent
+# monthly runs. We deliberately finalize the *raw* shape (no mis-ship deferrals
+# applied) so that ledger edits applied later flow through prior months
+# automatically without re-finalization.
 _MONTHLY_PARQUETS = [
     "curated_revenue.parquet",
-    "mart_sqldb.parquet",
+    "mart_sqldb_original.parquet",
     "curated_backlog.parquet",
     "curated_gl.parquet",
 ]
 
-# Alternate filenames that some pipeline versions may produce
+# Alternate filenames that some pipeline versions may produce.
+# Pipelines built before the mis-ship rename produced mart_sqldb.parquet
+# (raw shape, same data) — accept it as a source for mart_sqldb_original.parquet.
 _PARQUET_ALTERNATES: dict[str, str] = {
     "curated_backlog.parquet": "curated_order_backlog.parquet",
+    "mart_sqldb_original.parquet": "mart_sqldb.parquet",
 }
 
 
@@ -217,11 +223,13 @@ def run_finalize(month: str, config: dict, force: bool = False) -> FinalizeResul
             ).fetchone()[0]
             return float(val or 0)
 
-        # mart_sqldb.parquet uses snake_case columns; curated_revenue.parquet uses Excel names.
-        # Prefer mart_sqldb.parquet for control totals (simpler column names, same rows).
+        # mart_sqldb_original.parquet holds the RAW per-month snapshot (no mis-ship
+        # deferrals applied) so totals here reconcile directly against QAD source data.
+        # The deferred view (mart_sqldb) is rebuilt at every run from this parquet
+        # plus the current ledger.
         control_totals = {
-            "total_revenue": _sum_col("mart_sqldb.parquet", "ext_inv_val"),
-            "total_consol_sm": _sum_col("mart_sqldb.parquet", "consol_sm_usd"),
+            "total_revenue": _sum_col("mart_sqldb_original.parquet", "ext_inv_val"),
+            "total_consol_sm": _sum_col("mart_sqldb_original.parquet", "consol_sm_usd"),
             "total_gl_debits": _sum_col("curated_gl.parquet", "debit"),
             "total_gl_credits": _sum_col("curated_gl.parquet", "credit"),
         }

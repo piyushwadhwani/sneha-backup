@@ -32,9 +32,18 @@ class ExportResult:
     total_rows_exported: int = 0
 
 
-# mart_sqldb is exported here so finalize.py can copy mart_sqldb.parquet to
-# data/finalized/YYYY/MM/ for use as a prior-month partition in future YTD builds.
-_CURATED_TABLES = ["curated_revenue", "mart_sqldb", "curated_backlog", "curated_gl"]
+# mart_sqldb_original is the RAW per-month snapshot that finalize.py copies to
+# data/finalized/YYYY/MM/mart_sqldb_original.parquet for use as a prior-month
+# partition in future YTD builds.  mart_sqldb is the mis-ship-adjusted view —
+# exported here so reports/notebooks can read the deferred shape directly from
+# the curated dir without re-running SQLMesh.
+_CURATED_TABLES = [
+    "curated_revenue",
+    "mart_sqldb",
+    "mart_sqldb_original",
+    "curated_backlog",
+    "curated_gl",
+]
 
 # curated_revenue_ytd is now served by data/reporting/reporting.db (see reporting_db.py)
 _YTD_TABLES: list[str] = []
