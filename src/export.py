@@ -36,8 +36,8 @@ class ExportResult:
 # data/finalized/YYYY/MM/ for use as a prior-month partition in future YTD builds.
 _CURATED_TABLES = ["curated_revenue", "mart_sqldb", "curated_backlog", "curated_gl"]
 
-# YTD tables built by _build_revenue_ytd_tables() in run_sqlmesh.py
-_YTD_TABLES = ["curated_revenue_monthly"]
+# curated_revenue_ytd is now served by data/reporting/reporting.db (see reporting_db.py)
+_YTD_TABLES: list[str] = []
 
 _MONTHLY_SUMMARY_VIEWS = [
     "revenue_by_customer",

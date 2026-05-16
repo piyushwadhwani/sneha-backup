@@ -33,6 +33,7 @@ st.set_page_config(
 # ---------------------------------------------------------------------------
 from src.ui.pages import (  # noqa: E402
     advanced,
+    analytics,
     anonymization,
     configuration,
     dashboard,
@@ -55,6 +56,7 @@ from src.ui.services.config_service import (  # noqa: E402
 # ---------------------------------------------------------------------------
 PAGES = {
     "📊 Dashboard": dashboard,
+    "📈 Analytics": analytics,
     "⚙️ Configuration": configuration,
     "⬇️ Downloads": downloads,
     "📁 Files / Promote": files,

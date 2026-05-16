@@ -770,18 +770,17 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     # ------------------------------------------------------------------
     # Step 8 — Customer CON Excel report (optional, enabled by default)
     # ------------------------------------------------------------------
-    _generate_customer_con_report(con, month, config, result)
+    _generate_customer_con_report(month, config, result)
 
     # ------------------------------------------------------------------
     # Step 9 — Curated Revenue Excel export (optional, enabled by default)
     # ------------------------------------------------------------------
-    _generate_curated_revenue_report(con, month, config, result)
+    _generate_curated_revenue_report(month, config, result)
 
     return result
 
 
 def _generate_customer_con_report(
-    con: duckdb.DuckDBPyConnection,
     month: str,
     config: dict,
     result: TransformResult,
@@ -789,11 +788,10 @@ def _generate_customer_con_report(
     """
     Generate the Customer CON Excel report if enabled in config.
 
-    Config flag (config dict key, default True):
-      config["reports"]["customer_con"]["enabled"]
+    Reads from data/reporting/reporting.db (built by run_finalize).
+    Skipped with a warning when reporting.db does not exist yet.
 
-    Failures are logged as warnings and added to result.warnings so the
-    pipeline continues — a report generation failure must not block export.
+    Config flag (default True): config["reports"]["customer_con"]["enabled"]
     """
     reports_cfg = config.get("reports", {}) or {}
     con_cfg     = reports_cfg.get("customer_con", {}) or {}
@@ -802,19 +800,11 @@ def _generate_customer_con_report(
         logger.info("Customer CON report generation is disabled in config.")
         return
 
-    # Check that mart_customer_con_wide exists before attempting to generate
-    wide_table = f"{_SM_SCHEMA}.mart_customer_con_wide"
-    table_exists = con.execute(
-        "SELECT COUNT(*) FROM information_schema.tables "
-        "WHERE table_schema = ? AND table_name = ?",
-        [_SM_SCHEMA, "mart_customer_con_wide"],
-    ).fetchone()[0]
-
-    if not table_exists:
+    reporting_db_path = config.get("paths", {}).get("reporting_db", "data/reporting/reporting.db")
+    if not Path(reporting_db_path).exists():
         msg = (
-            "mart_customer_con_wide not found in DuckDB — "
-            "Customer CON report skipped. "
-            "Check that the CON mart models were included in the SQLMesh plan."
+            "reporting.db not found — Customer CON report skipped. "
+            "Finalize the current month first to build reporting.db."
         )
         logger.warning(msg)
         result.warnings.append(msg)
@@ -827,12 +817,11 @@ def _generate_customer_con_report(
             from .reports.generate_customer_con import generate_customer_con
 
         print("  [customer_con] Generating Customer CON Excel report...")
-        wb_path = generate_customer_con(month, config, con)
+        wb_path = generate_customer_con(month, config, reporting_db_path)
         print(f"  [customer_con] Report saved: {wb_path}")
         logger.info("Customer CON report: %s", wb_path)
         result.warnings  # preserve existing
     except RuntimeError as exc:
-        # Pre-write validation failure: log clearly, add to warnings, don't crash pipeline
         msg = f"Customer CON report VALIDATION FAILED: {exc}"
         logger.error(msg)
         result.warnings.append(msg)
@@ -845,7 +834,6 @@ def _generate_customer_con_report(
 
 
 def _generate_curated_revenue_report(
-    con: duckdb.DuckDBPyConnection,
     month: str,
     config: dict,
     result: TransformResult,
@@ -853,14 +841,26 @@ def _generate_curated_revenue_report(
     """
     Export curated_revenue to Excel if enabled in config.
 
-    Config flag (default True):
-      config["reports"]["curated_revenue"]["enabled"]
+    Reads from data/reporting/reporting.db (built by run_finalize).
+    Skipped with a warning when reporting.db does not exist yet.
+
+    Config flag (default True): config["reports"]["curated_revenue"]["enabled"]
     """
     reports_cfg = config.get("reports", {}) or {}
     cr_cfg      = reports_cfg.get("curated_revenue", {}) or {}
     enabled     = cr_cfg.get("enabled", True)
     if not enabled:
         logger.info("Curated Revenue report export is disabled in config.")
+        return
+
+    reporting_db_path = config.get("paths", {}).get("reporting_db", "data/reporting/reporting.db")
+    if not Path(reporting_db_path).exists():
+        msg = (
+            "reporting.db not found — Curated Revenue report skipped. "
+            "Finalize the current month first to build reporting.db."
+        )
+        logger.warning(msg)
+        result.warnings.append(msg)
         return
 
     try:
@@ -870,7 +870,7 @@ def _generate_curated_revenue_report(
             from .reports.generate_curated_revenue import generate_curated_revenue
 
         print("  [curated_revenue] Generating Curated Revenue Excel export...")
-        wb_path = generate_curated_revenue(month, config, con)
+        wb_path = generate_curated_revenue(month, config, reporting_db_path)
         print(f"  [curated_revenue] Saved: {wb_path}")
         logger.info("Curated Revenue export: %s", wb_path)
     except Exception as exc:

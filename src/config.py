@@ -401,6 +401,7 @@ def _derive_paths(
             "raw_revenue_path": str(raw_root / year / month_num / locations["revenue_filename"]),
             "raw_backlog_path": str(raw_root / year / month_num / locations["backlog_filename"]),
             "raw_gl_path": str(raw_root / year / month_num / locations["gl_filename"]),
+            "reporting_db": str(Path("data") / "reporting" / "reporting.db"),
         }
     )
     return paths

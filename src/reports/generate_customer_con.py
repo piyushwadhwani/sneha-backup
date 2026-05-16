@@ -1,17 +1,18 @@
 """
 generate_customer_con.py
 ------------------------
-Generates the Customer CON Excel output from mart_customer_con_wide.
+Generates the Customer CON Excel output.
 
-The DuckDB connection must have reporting_automation.mart_customer_con_wide
-materialized (i.e., SQLMesh plan applied for the report month).
+Data source: data/reporting/reporting.db (built by run_finalize → build_reporting_db).
+The wide pivot (current month + M1–M4 history, mix/vol/total bridge) is built
+inline from all_revenue, replicating mart_customer_con_wide + mart_customer_con_bridge.
 
 Public API
 ----------
-generate_customer_con(month, config, con=None) -> str
-    Reads mart_customer_con_wide, validates grand totals against the source
-    mart_sqldb, writes the Customer CON Excel sheet, runs post-write checks,
-    and writes three validation CSVs. Returns the path to the workbook.
+generate_customer_con(month, config, reporting_db_path=None) -> str
+    Builds the wide pivot from all_revenue, validates grand totals, writes
+    the Customer CON Excel sheet, runs post-write checks, writes validation
+    CSVs. Returns the path to the workbook.
 
 Output files (example for 2026-04, v1)
 ---------------------------------------
@@ -33,10 +34,8 @@ import logging
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import duckdb as _duckdb
+import duckdb
 
 logger = logging.getLogger(__name__)
 
@@ -45,33 +44,29 @@ _CURRENCY_FMT  = "#,##0.00"
 _PCT_FMT       = "0.00%"
 _INT_FMT       = "#,##0"
 _DOLLAR_TOL    = 0.01
-_GRAND_TOL     = 1.0       # $1 tolerance for grand total tie-out
+_GRAND_TOL     = 1.0
 _PCT_TOL       = 1e-6
 
-_ALT_FILL_COLOR  = "F0F7FF"
+_ALT_FILL_COLOR    = "F0F7FF"
 _HEADER_FILL_COLOR = "D9E1F2"
 _TOTAL_FILL_COLOR  = "BDD7EE"
 
 _MONTH_SHORT = ["Jan","Feb","Mar","Apr","May","Jun",
                 "Jul","Aug","Sep","Oct","Nov","Dec"]
 
-_SM_SCHEMA = "reporting_automation"
-
 
 # ── column layout ─────────────────────────────────────────────────────────────
 
-# Each entry: (mart_column, header_label, number_format, col_width)
-# mart_column=None means a blank separator column.
 _CURRENT_COLS = [
-    ("end_cust",               "EndCust",      None,          36),
-    ("current_sp_ext_usd",     "SP Ext US$",   _CURRENCY_FMT, 16),
-    ("current_consol_sm_dollar","Consol SM$",  _CURRENCY_FMT, 16),
-    ("current_dm_dollar",      "DM$",          _CURRENCY_FMT, 16),
-    ("current_consol_sm_pct",  "SM%",          _PCT_FMT,       9),
-    ("current_dm_pct",         "DM%",          _PCT_FMT,       9),
-    ("mix",                    "Mix",          _PCT_FMT,       9),
-    ("vol",                    "Vol",          _PCT_FMT,       9),
-    ("total",                  "Total",        _PCT_FMT,       9),
+    ("end_cust",                "EndCust",      None,          36),
+    ("current_sp_ext_usd",      "SP Ext US$",   _CURRENCY_FMT, 16),
+    ("current_consol_sm_dollar","Consol SM$",   _CURRENCY_FMT, 16),
+    ("current_dm_dollar",       "DM$",          _CURRENCY_FMT, 16),
+    ("current_consol_sm_pct",   "SM%",          _PCT_FMT,       9),
+    ("current_dm_pct",          "DM%",          _PCT_FMT,       9),
+    ("mix",                     "Mix",          _PCT_FMT,       9),
+    ("vol",                     "Vol",          _PCT_FMT,       9),
+    ("total",                   "Total",        _PCT_FMT,       9),
 ]
 
 _HIST_COLS = [
@@ -84,14 +79,9 @@ _HIST_PREFIXES = ["m1", "m2", "m3", "m4"]
 
 
 def _build_col_spec() -> list[tuple]:
-    """
-    Returns a flat list of (mart_col | None, header, fmt, width) tuples
-    representing every Excel column in order, including blank separators.
-    Each entry also carries the 1-based Excel column index (added dynamically).
-    """
     spec = list(_CURRENT_COLS)
     for pfx in _HIST_PREFIXES:
-        spec.append((None, "", None, 2))          # blank separator
+        spec.append((None, "", None, 2))
         for template_col, label, fmt, width in _HIST_COLS:
             spec.append((template_col.format(pfx=pfx), label, fmt, width))
     return spec
@@ -115,59 +105,171 @@ def _safe_float(val) -> float | None:
         return None
     try:
         f = float(val)
-        return None if f != f else f   # NaN → None
+        return None if f != f else f
     except (TypeError, ValueError):
         return None
 
 
-def _open_duckdb(month: str):
-    import duckdb
-    year, month_num = month.split("-")
-    db_path = Path("data") / "transform" / year / month_num / "sqlmesh.db"
-    if not db_path.exists():
+def _open_reporting_db(reporting_db_path: str) -> duckdb.DuckDBPyConnection:
+    db = Path(reporting_db_path)
+    if not db.exists():
         raise FileNotFoundError(
-            f"DuckDB not found: {db_path}\n"
-            f"Run the SQLMesh pipeline for {month} first."
+            f"reporting.db not found: {db}\n"
+            "Run run_finalize() to build it."
         )
-    return duckdb.connect(str(db_path), read_only=True), True
+    return duckdb.connect(str(db), read_only=True)
 
 
-# ── mart reader ───────────────────────────────────────────────────────────────
+def _prior_yyyymm_str(base: str, n: int) -> str:
+    """Return the YYYYMM string for n months before base (handles year boundaries)."""
+    y, m = int(base[:4]), int(base[4:])
+    total = y * 12 + (m - 1) - n
+    return f"{total // 12:04d}{total % 12 + 1:02d}"
 
-def _read_mart(con, yyyymm: int) -> list[dict]:
+
+def _build_wide_sql(m0: str, m1: str, m2: str, m3: str, m4: str) -> str:
     """
-    Read mart_customer_con_wide for the given yyyymm and return a list of dicts.
-    Rows are already ordered by current_sp_ext_usd DESC by the mart model.
+    Build a SQL query against all_revenue that replicates mart_customer_con_monthly
+    + mart_customer_con_bridge + mart_customer_con_wide in a single pass.
+
+    Returns one row per end_cust with current month columns, mix/vol/total bridge,
+    and M1–M4 historical columns — identical schema to mart_customer_con_wide.
     """
-    sql = f"""
-    SELECT *
-    FROM {_SM_SCHEMA}.mart_customer_con_wide
-    WHERE current_yyyymm = ?
-       OR current_yyyymm IS NULL
+    return f"""
+    WITH monthly AS (
+        SELECT
+            finalized_yyyymm,
+            UPPER(TRIM(end_cust))                                     AS end_cust,
+            SUM(ext_inv_val)                                          AS sp_ext_usd,
+            SUM(consol_sm_usd)                                        AS consol_sm_dollar,
+            SUM(dm_usd)                                               AS dm_dollar,
+            CASE WHEN SUM(ext_inv_val) = 0 OR SUM(ext_inv_val) IS NULL THEN NULL
+                 ELSE SUM(consol_sm_usd) / SUM(ext_inv_val)           END AS consol_sm_pct,
+            CASE WHEN SUM(ext_inv_val) = 0 OR SUM(ext_inv_val) IS NULL THEN NULL
+                 ELSE SUM(dm_usd) / SUM(ext_inv_val)                  END AS dm_pct
+        FROM all_revenue
+        WHERE item_group = 'CON'
+          AND finalized_yyyymm IN ('{m0}', '{m1}', '{m2}', '{m3}', '{m4}')
+        GROUP BY finalized_yyyymm, UPPER(TRIM(end_cust))
+    ),
+    current_totals AS (
+        SELECT
+            SUM(sp_ext_usd)      AS gt_cur_rev,
+            CASE WHEN SUM(sp_ext_usd) = 0 OR SUM(sp_ext_usd) IS NULL THEN NULL
+                 ELSE SUM(consol_sm_dollar) / SUM(sp_ext_usd)         END AS gt_cur_sm_pct
+        FROM monthly WHERE finalized_yyyymm = '{m0}'
+    ),
+    prior_totals AS (
+        SELECT
+            SUM(sp_ext_usd)      AS gt_pri_rev,
+            CASE WHEN SUM(sp_ext_usd) = 0 OR SUM(sp_ext_usd) IS NULL THEN NULL
+                 ELSE SUM(consol_sm_dollar) / SUM(sp_ext_usd)         END AS gt_pri_sm_pct
+        FROM monthly WHERE finalized_yyyymm = '{m1}'
+    ),
+    customer_universe AS (
+        SELECT DISTINCT end_cust FROM monthly
+    ),
+    pivoted AS (
+        SELECT
+            u.end_cust,
+            '{m0}'                                                                  AS current_yyyymm,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd      END)  AS current_sp_ext_usd,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_dollar END)  AS current_consol_sm_dollar,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.dm_dollar        END)  AS current_dm_dollar,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_pct    END)  AS current_consol_sm_pct,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.dm_pct           END)  AS current_dm_pct,
+
+            -- Mix: (cur_sm% - pri_sm%) * cur_rev / grand_total_cur_rev
+            -- Returns 0 when grand total is zero or customer absent from prior month
+            CASE
+                WHEN ct.gt_cur_rev = 0 OR ct.gt_cur_rev IS NULL THEN 0
+                WHEN MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN 1 END) IS NULL THEN 0
+                ELSE (  MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_pct END)
+                      - MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END))
+                     * MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd END)
+                     / ct.gt_cur_rev
+            END AS mix,
+
+            -- Vol: (cur_rev/gt_cur - pri_rev/gt_pri) * (pri_sm% - gt_pri_sm%)
+            -- Returns 0 when either grand total is zero or customer absent from prior month
+            CASE
+                WHEN ct.gt_cur_rev = 0 OR ct.gt_cur_rev IS NULL THEN 0
+                WHEN pt.gt_pri_rev  = 0 OR pt.gt_pri_rev  IS NULL THEN 0
+                WHEN MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN 1 END) IS NULL THEN 0
+                ELSE (  MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd END) / ct.gt_cur_rev
+                      - MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.sp_ext_usd END) / pt.gt_pri_rev)
+                     * (MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END)
+                        - pt.gt_pri_sm_pct)
+            END AS vol,
+
+            '{m1}'                                                                  AS m1_yyyymm,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.sp_ext_usd    END)    AS m1_sp_ext_usd,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END)    AS m1_consol_sm_pct,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.dm_pct        END)    AS m1_dm_pct,
+
+            '{m2}'                                                                  AS m2_yyyymm,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m2}' THEN m.sp_ext_usd    END)    AS m2_sp_ext_usd,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m2}' THEN m.consol_sm_pct END)    AS m2_consol_sm_pct,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m2}' THEN m.dm_pct        END)    AS m2_dm_pct,
+
+            '{m3}'                                                                  AS m3_yyyymm,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m3}' THEN m.sp_ext_usd    END)    AS m3_sp_ext_usd,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m3}' THEN m.consol_sm_pct END)    AS m3_consol_sm_pct,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m3}' THEN m.dm_pct        END)    AS m3_dm_pct,
+
+            '{m4}'                                                                  AS m4_yyyymm,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m4}' THEN m.sp_ext_usd    END)    AS m4_sp_ext_usd,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m4}' THEN m.consol_sm_pct END)    AS m4_consol_sm_pct,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m4}' THEN m.dm_pct        END)    AS m4_dm_pct
+
+        FROM customer_universe u
+        LEFT JOIN monthly m ON u.end_cust = m.end_cust
+        CROSS JOIN current_totals ct
+        CROSS JOIN prior_totals pt
+        GROUP BY
+            u.end_cust,
+            ct.gt_cur_rev, ct.gt_cur_sm_pct,
+            pt.gt_pri_rev, pt.gt_pri_sm_pct
+    )
+    SELECT
+        *,
+        COALESCE(mix, 0) + COALESCE(vol, 0) AS total
+    FROM pivoted
     ORDER BY COALESCE(current_sp_ext_usd, 0) DESC
     """
-    try:
-        result = con.execute(sql, [yyyymm])
-    except Exception:
-        # Fallback: table may not filter on yyyymm — just read all rows
-        result = con.execute(f"SELECT * FROM {_SM_SCHEMA}.mart_customer_con_wide")
 
+
+# ── mart readers ──────────────────────────────────────────────────────────────
+
+def _read_mart(con: duckdb.DuckDBPyConnection, yyyymm_str: str) -> list[dict]:
+    """
+    Build the mart_customer_con_wide equivalent from all_revenue and return
+    a list of row dicts ordered by current_sp_ext_usd DESC.
+    """
+    m0 = yyyymm_str
+    m1 = _prior_yyyymm_str(m0, 1)
+    m2 = _prior_yyyymm_str(m0, 2)
+    m3 = _prior_yyyymm_str(m0, 3)
+    m4 = _prior_yyyymm_str(m0, 4)
+
+    sql = _build_wide_sql(m0, m1, m2, m3, m4)
+    result = con.execute(sql)
     cols = [d[0] for d in result.description]
     return [dict(zip(cols, row)) for row in result.fetchall()]
 
 
-def _read_source_totals(con, yyyymm: int) -> dict:
-    """Grand totals from mart_sqldb (the authoritative source)."""
+def _read_source_totals(con: duckdb.DuckDBPyConnection, yyyymm_str: str) -> dict:
+    """Grand totals for CON from all_revenue (authoritative source)."""
     row = con.execute(
-        f"""
+        """
         SELECT
-          SUM(ext_inv_val)   AS sp_ext_usd,
-          SUM(consol_sm_usd) AS consol_sm_dollar,
-          SUM(dm_usd)        AS dm_dollar
-        FROM {_SM_SCHEMA}.mart_sqldb
-        WHERE item_group = 'CON' AND inv_yyyymm = ?
+            SUM(ext_inv_val)   AS sp_ext_usd,
+            SUM(consol_sm_usd) AS consol_sm_dollar,
+            SUM(dm_usd)        AS dm_dollar
+        FROM all_revenue
+        WHERE item_group = 'CON' AND finalized_yyyymm = ?
         """,
-        [yyyymm],
+        [yyyymm_str],
     ).fetchone()
     return {
         "sp_ext_usd":       _safe_float(row[0]) or 0.0,
@@ -179,13 +281,9 @@ def _read_source_totals(con, yyyymm: int) -> dict:
 # ── pre-write validation ──────────────────────────────────────────────────────
 
 def _validate_pre_write(rows: list[dict], source_totals: dict) -> list[dict]:
-    """
-    Compare mart_customer_con_wide grand totals against mart_sqldb source.
-    Returns a list of check-result dicts for CSV output.
-    """
-    mart_sp  = sum(_safe_float(r.get("current_sp_ext_usd")) or 0 for r in rows)
-    mart_sm  = sum(_safe_float(r.get("current_consol_sm_dollar")) or 0 for r in rows)
-    mart_dm  = sum(_safe_float(r.get("current_dm_dollar")) or 0 for r in rows)
+    mart_sp = sum(_safe_float(r.get("current_sp_ext_usd")) or 0 for r in rows)
+    mart_sm = sum(_safe_float(r.get("current_consol_sm_dollar")) or 0 for r in rows)
+    mart_dm = sum(_safe_float(r.get("current_dm_dollar")) or 0 for r in rows)
 
     checks = []
     for metric, mart_val, src_val in [
@@ -239,17 +337,6 @@ def _validate_pre_write(rows: list[dict], source_totals: dict) -> list[dict]:
 # ── Excel sheet writer ────────────────────────────────────────────────────────
 
 def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dict) -> None:
-    """
-    Write the Customer CON sheet into an openpyxl Worksheet *ws*.
-
-    Layout
-    ------
-    Row 1 : YYYYMM integers for each column block
-    Row 2 : Month name labels  (e.g. "Apr-26")
-    Row 3 : Column headers (bold)
-    Row 4+ : Data rows
-    Last+1: Grand Total
-    """
     from openpyxl.styles import Alignment, Font, PatternFill
 
     bold_font  = Font(bold=True)
@@ -258,12 +345,10 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
     total_fill = PatternFill("solid", fgColor=_TOTAL_FILL_COLOR)
     left_align = Alignment(horizontal="left")
 
-    # ── set column widths ────────────────────────────────────────────────────
     for col_idx, (_, _, _, width) in enumerate(col_spec, start=1):
         col_letter = ws.cell(row=1, column=col_idx).column_letter
         ws.column_dimensions[col_letter].width = width
 
-    # ── row 1: YYYYMM integers ───────────────────────────────────────────────
     for col_idx, (mart_col, _, _, _) in enumerate(col_spec, start=1):
         if mart_col is None:
             continue
@@ -283,7 +368,6 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
             cell.font = bold_font
             cell.number_format = _INT_FMT
 
-    # ── row 2: month label strings ───────────────────────────────────────────
     written_blocks: set[str] = set()
     for col_idx, (mart_col, _, _, _) in enumerate(col_spec, start=1):
         if mart_col is None or mart_col == "end_cust":
@@ -299,7 +383,6 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
             cell.font = bold_font
             written_blocks.add(block)
 
-    # ── row 3: column headers ────────────────────────────────────────────────
     for col_idx, (_, label, _, _) in enumerate(col_spec, start=1):
         if not label:
             continue
@@ -309,7 +392,6 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
         cell.alignment = Alignment(horizontal="center" if col_idx > 1 else "left",
                                    wrap_text=True)
 
-    # ── data rows ────────────────────────────────────────────────────────────
     DATA_START = 4
     for row_offset, record in enumerate(rows):
         excel_row = DATA_START + row_offset
@@ -329,10 +411,8 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
             if col_idx == 1:
                 cell.alignment = left_align
 
-    # ── grand total row ──────────────────────────────────────────────────────
     total_row = DATA_START + len(rows)
 
-    # columns that sum: dollar and index (col_idx) is 1-based
     sum_col_indices = {
         col_idx
         for col_idx, (mart_col, _, fmt, _) in enumerate(col_spec, start=1)
@@ -352,25 +432,22 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
             )
             cell.number_format = _CURRENCY_FMT
         elif fmt == _PCT_FMT:
-            # Grand total pct: sum(dollar) / sum(revenue) — only for current block
             if mart_col == "current_consol_sm_pct":
-                # =SUM(C4:C<last>) / SUM(B4:B<last>)
-                sm_col   = ws.cell(row=1, column=3).column_letter
-                rev_col  = ws.cell(row=1, column=2).column_letter
+                sm_col  = ws.cell(row=1, column=3).column_letter
+                rev_col = ws.cell(row=1, column=2).column_letter
                 cell.value = (
                     f"=IFERROR(SUM({sm_col}{DATA_START}:{sm_col}{total_row-1})"
                     f"/SUM({rev_col}{DATA_START}:{rev_col}{total_row-1}),\"\")"
                 )
                 cell.number_format = _PCT_FMT
             elif mart_col == "current_dm_pct":
-                dm_col   = ws.cell(row=1, column=4).column_letter
-                rev_col  = ws.cell(row=1, column=2).column_letter
+                dm_col  = ws.cell(row=1, column=4).column_letter
+                rev_col = ws.cell(row=1, column=2).column_letter
                 cell.value = (
                     f"=IFERROR(SUM({dm_col}{DATA_START}:{dm_col}{total_row-1})"
                     f"/SUM({rev_col}{DATA_START}:{rev_col}{total_row-1}),\"\")"
                 )
                 cell.number_format = _PCT_FMT
-            # historical SM%/DM% grand totals: not calculated (leave blank)
         for c in range(1, len(col_spec) + 1):
             ws.cell(row=total_row, column=c).fill = total_fill
         ws.cell(row=total_row, column=col_idx).font = bold_font
@@ -378,10 +455,8 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
     ws.cell(row=total_row, column=1).fill = total_fill
     ws.cell(row=total_row, column=1).font = bold_font
 
-    # ── freeze panes below row 3, right of col A ────────────────────────────
     ws.freeze_panes = ws.cell(row=DATA_START, column=2)
 
-    # ── autofilter on header row ─────────────────────────────────────────────
     last_col_letter = ws.cell(row=1, column=len(col_spec)).column_letter
     ws.auto_filter.ref = f"A3:{last_col_letter}3"
 
@@ -393,10 +468,6 @@ def _validate_post_write(
     rows: list[dict],
     col_spec: list[tuple],
 ) -> list[dict]:
-    """
-    Read back the written workbook and verify key properties.
-    Returns a list of check-result dicts for CSV output.
-    """
     try:
         import openpyxl
         wb = openpyxl.load_workbook(str(wb_path), data_only=True)
@@ -406,13 +477,13 @@ def _validate_post_write(
     checks = [{"check": "workbook_openable", "status": "PASS", "detail": ""}]
 
     if "Customer CON" not in wb.sheetnames:
-        return checks + [{"check": "sheet_exists", "status": "FAIL", "detail": "Sheet 'Customer CON' not found"}]
+        return checks + [{"check": "sheet_exists", "status": "FAIL",
+                          "detail": "Sheet 'Customer CON' not found"}]
     checks.append({"check": "sheet_exists", "status": "PASS", "detail": ""})
 
     ws = wb["Customer CON"]
     DATA_START = 4
-    # max_row includes header rows + data + total row
-    written_data_rows = ws.max_row - DATA_START  # excludes total row
+    written_data_rows = ws.max_row - DATA_START
     expected_data_rows = len(rows)
     checks.append({
         "check":  "row_count",
@@ -420,7 +491,6 @@ def _validate_post_write(
         "detail": f"written={written_data_rows} expected={expected_data_rows}",
     })
 
-    # Check that end_cust column (col 1) is text, not blank
     non_blank_cust = sum(
         1 for r in range(DATA_START, DATA_START + written_data_rows)
         if ws.cell(row=r, column=1).value not in (None, "")
@@ -431,7 +501,6 @@ def _validate_post_write(
         "detail": f"{non_blank_cust}/{written_data_rows} non-blank",
     })
 
-    # Check that SP Ext US$ (col 2) is numeric for rows with non-null values
     numeric_sp = sum(
         1 for r in range(DATA_START, DATA_START + written_data_rows)
         if isinstance(ws.cell(row=r, column=2).value, (int, float))
@@ -453,10 +522,6 @@ def _compare_with_existing_excel(
     existing_wb_path: Path,
     out_path: Path,
 ) -> int:
-    """
-    Compare the mart output against the existing SM_DM workbook's Customer CON sheet.
-    Writes a diff CSV to out_path. Returns the number of FAIL rows.
-    """
     try:
         import pandas as pd
     except ImportError:
@@ -469,7 +534,6 @@ def _compare_with_existing_excel(
         logger.warning("Could not read existing Excel: %s", exc)
         return 0
 
-    # Row 4 (index 3) = headers; rows 5–311 = data (indices 4–310)
     COL_MAP = {
         0: "end_cust",
         1: "excel_sp_ext_usd",
@@ -491,18 +555,17 @@ def _compare_with_existing_excel(
         df_excel_data[col] = pd.to_numeric(df_excel_data[col], errors="coerce")
     df_excel_data["end_cust"] = df_excel_data["end_cust"].astype(str).str.upper().str.strip()
 
-    # Build mart DataFrame
     mart_records = [
         {
-            "end_cust":            str(r.get("end_cust") or "").upper().strip(),
-            "mart_sp_ext_usd":     _safe_float(r.get("current_sp_ext_usd")),
+            "end_cust":              str(r.get("end_cust") or "").upper().strip(),
+            "mart_sp_ext_usd":       _safe_float(r.get("current_sp_ext_usd")),
             "mart_consol_sm_dollar": _safe_float(r.get("current_consol_sm_dollar")),
-            "mart_dm_dollar":      _safe_float(r.get("current_dm_dollar")),
-            "mart_consol_sm_pct":  _safe_float(r.get("current_consol_sm_pct")),
-            "mart_dm_pct":         _safe_float(r.get("current_dm_pct")),
-            "mart_mix":            _safe_float(r.get("mix")),
-            "mart_vol":            _safe_float(r.get("vol")),
-            "mart_total":          _safe_float(r.get("total")),
+            "mart_dm_dollar":        _safe_float(r.get("current_dm_dollar")),
+            "mart_consol_sm_pct":    _safe_float(r.get("current_consol_sm_pct")),
+            "mart_dm_pct":           _safe_float(r.get("current_dm_pct")),
+            "mart_mix":              _safe_float(r.get("mix")),
+            "mart_vol":              _safe_float(r.get("vol")),
+            "mart_total":            _safe_float(r.get("total")),
         }
         for r in rows
     ]
@@ -530,13 +593,13 @@ def _compare_with_existing_excel(
                 continue
             diff = (mart_val or 0.0) - (excel_val or 0.0)
             diff_rows.append({
-                "end_cust":           row["end_cust"],
-                "field_name":         mart_col,
-                "generated_value":    mart_val,
+                "end_cust":             row["end_cust"],
+                "field_name":           mart_col,
+                "generated_value":      mart_val,
                 "existing_excel_value": excel_val,
-                "difference":         diff,
-                "absolute_difference": abs(diff),
-                "status":             "PASS" if abs(diff) <= tol else "FAIL",
+                "difference":           diff,
+                "absolute_difference":  abs(diff),
+                "status":               "PASS" if abs(diff) <= tol else "FAIL",
             })
 
     fail_count = sum(1 for r in diff_rows if r["status"] == "FAIL")
@@ -567,17 +630,17 @@ def _write_csv(path: Path, rows: list[dict]) -> None:
 def generate_customer_con(
     month: str,
     config: dict,
-    con=None,
+    reporting_db_path=None,
 ) -> str:
     """
     Generate the Customer CON Excel report for *month*.
 
     Parameters
     ----------
-    month  : YYYY-MM reporting month, e.g. "2026-04"
-    config : pipeline config dict from load_settings() / PipelineConfig.to_dict()
-    con    : open DuckDB connection (read-write OK). If None, a read-only
-             connection is opened automatically from the month DB path.
+    month             : YYYY-MM reporting month, e.g. "2026-04"
+    config            : pipeline config dict from load_settings() / PipelineConfig.to_dict()
+    reporting_db_path : path to reporting.db; defaults to config["paths"]["reporting_db"]
+                        or "data/reporting/reporting.db"
 
     Returns
     -------
@@ -585,15 +648,15 @@ def generate_customer_con(
 
     Raises
     ------
-    RuntimeError  if pre-write validation FAILs for dollar tie-out.
-    FileNotFoundError  if the DuckDB is missing (standalone mode only).
+    RuntimeError        if pre-write validation FAILs for dollar tie-out.
+    FileNotFoundError   if reporting.db is missing.
     """
     from openpyxl import Workbook
 
     year, month_num = month.split("-")
-    yyyymm = int(year) * 100 + int(month_num)
+    yyyymm_int = int(year) * 100 + int(month_num)
+    yyyymm_str = year + month_num  # "202604" — matches finalized_yyyymm VARCHAR
 
-    # ── output paths ─────────────────────────────────────────────────────────
     output_dir = Path(config.get("paths", {}).get("output_version_dir",
                       f"output/{year}/{month_num}/v1"))
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -607,33 +670,32 @@ def generate_customer_con(
     print(f"  [customer_con] Month: {month}  output: {wb_path}")
     logger.info("generate_customer_con: month=%s output=%s", month, wb_path)
 
-    # ── DuckDB connection ─────────────────────────────────────────────────────
-    _own_con = False
-    if con is None:
-        con, _own_con = _open_duckdb(month)
+    if reporting_db_path is None:
+        reporting_db_path = config.get("paths", {}).get(
+            "reporting_db", "data/reporting/reporting.db"
+        )
 
+    con = _open_reporting_db(str(reporting_db_path))
     try:
-        # ── read mart ──────────────────────────────────────────────────────────
-        print("  [customer_con] Reading mart_customer_con_wide...")
-        rows = _read_mart(con, yyyymm)
+        print("  [customer_con] Reading CON data from all_revenue...")
+        rows = _read_mart(con, yyyymm_str)
         print(f"  [customer_con] mart rows: {len(rows)}")
 
         if not rows:
-            logger.warning("generate_customer_con: mart_customer_con_wide returned 0 rows for %s", month)
+            logger.warning("generate_customer_con: no CON rows for %s", month)
 
-        # ── read yyyymm values from first row (for headers) ───────────────────
+        # Convert yyyymm metadata columns to int for Excel header rows
         first = rows[0] if rows else {}
         yyyymm_values = {
-            "current": first.get("current_yyyymm", yyyymm),
-            "m1": first.get("m1_yyyymm"),
-            "m2": first.get("m2_yyyymm"),
-            "m3": first.get("m3_yyyymm"),
-            "m4": first.get("m4_yyyymm"),
+            "current": int(first["current_yyyymm"]) if first.get("current_yyyymm") else yyyymm_int,
+            "m1":      int(first["m1_yyyymm"])      if first.get("m1_yyyymm")      else None,
+            "m2":      int(first["m2_yyyymm"])      if first.get("m2_yyyymm")      else None,
+            "m3":      int(first["m3_yyyymm"])      if first.get("m3_yyyymm")      else None,
+            "m4":      int(first["m4_yyyymm"])      if first.get("m4_yyyymm")      else None,
         }
 
-        # ── pre-write validation ───────────────────────────────────────────────
         print("  [customer_con] Running pre-write validation...")
-        source_totals = _read_source_totals(con, yyyymm)
+        source_totals = _read_source_totals(con, yyyymm_str)
         pre_checks = _validate_pre_write(rows, source_totals)
         _write_csv(validation_dir / "customer_con_pre_write_validation.csv", pre_checks)
 
@@ -647,10 +709,8 @@ def generate_customer_con(
             )
         print("  [customer_con] Pre-write validation: all PASS")
 
-        # ── build column spec ──────────────────────────────────────────────────
         col_spec = _build_col_spec()
 
-        # ── create workbook ────────────────────────────────────────────────────
         print("  [customer_con] Writing Excel...")
         wb = Workbook()
         ws = wb.active
@@ -662,7 +722,6 @@ def generate_customer_con(
         print(f"  [customer_con] Saved: {wb_path}")
         logger.info("generate_customer_con: saved %s (%d rows)", wb_path, len(rows))
 
-        # ── post-write validation ──────────────────────────────────────────────
         print("  [customer_con] Running post-write validation...")
         post_checks = _validate_post_write(wb_path, rows, col_spec)
         _write_csv(validation_dir / "customer_con_excel_write_validation.csv", post_checks)
@@ -674,12 +733,10 @@ def generate_customer_con(
         else:
             print("  [customer_con] Post-write validation: all PASS")
 
-        # ── comparison with existing workbook (first-run audit) ────────────────
         _try_compare_with_existing(rows, month, year, month_num, validation_dir)
 
     finally:
-        if _own_con:
-            con.close()
+        con.close()
 
     return str(wb_path)
 
@@ -691,16 +748,11 @@ def _try_compare_with_existing(
     month_num: str,
     validation_dir: Path,
 ) -> None:
-    """
-    If a matching source workbook exists in temp/, compare generated output vs it.
-    Silently skips if no workbook is found.
-    """
-    # Look for temp/56. SM_DM <Mon>-<YY>.xlsx  or similar
     temp_dir = Path("temp")
     if not temp_dir.exists():
         return
 
-    label = _yyyymm_to_label(int(year) * 100 + int(month_num))  # "Apr-26"
+    label = _yyyymm_to_label(int(year) * 100 + int(month_num))
     candidates = [
         temp_dir / f"56. SM_DM {label}.xlsx",
         temp_dir / f"SM_DM {label}.xlsx",
@@ -713,7 +765,7 @@ def _try_compare_with_existing(
     print(f"  [customer_con] Comparing with existing workbook: {existing.name}")
     diff_path = validation_dir / "customer_con_generated_vs_existing_excel_diff.csv"
     fail_count = _compare_with_existing_excel(rows, existing, diff_path)
-    total = len(rows) * 8  # 8 fields compared
+    total = len(rows) * 8
     print(f"  [customer_con] vs-existing diff: {total - fail_count}/{total} PASS, "
           f"{fail_count} FAIL -- {diff_path.name}")
     logger.info("generate_customer_con: vs-existing diff written %s (%d FAIL)", diff_path, fail_count)
@@ -722,23 +774,23 @@ def _try_compare_with_existing(
 # ── standalone entry point ────────────────────────────────────────────────────
 
 def _standalone_config(month: str) -> dict:
-    """Minimal config for standalone runs (no Excel or YAML settings file needed)."""
     year, month_num = month.split("-")
     return {
         "month":        month,
         "run_version":  1,
         "paths": {
             "output_version_dir": f"output/{year}/{month_num}/v1",
+            "reporting_db":       "data/reporting/reporting.db",
         },
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate Customer CON Excel report from mart_customer_con_wide."
+        description="Generate Customer CON Excel report from reporting.db."
     )
-    parser.add_argument("--month",    default="2026-04", help="Report month YYYY-MM")
-    parser.add_argument("--config",   default=None,      help="Path to settings.yaml (optional)")
+    parser.add_argument("--month",  default="2026-04", help="Report month YYYY-MM")
+    parser.add_argument("--config", default=None,      help="Path to settings.yaml (optional)")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s  %(message)s")

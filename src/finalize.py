@@ -14,8 +14,10 @@ if __package__ in {None, ""}:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from src.utils import format_table, sha256_file
+    from src.reporting_db import build_reporting_db
 else:
     from .utils import format_table, sha256_file
+    from .reporting_db import build_reporting_db
 
 
 class FinalizeError(Exception):
@@ -217,6 +219,8 @@ def run_finalize(month: str, config: dict, force: bool = False) -> FinalizeResul
     ]
     print(format_table(["File", "Rows", "Bytes", "SHA256"], summary_rows))
     print(f"Finalized {month} (from v{latest_version}) -> {fin_dir}")
+
+    build_reporting_db(config)
 
     return FinalizeResult(
         status="finalized",
