@@ -43,23 +43,29 @@ def render(config: dict[str, Any], svc: PipelineService) -> None:
         # Pipeline actions
         ui.label("Pipeline Actions").classes("text-lg font-semibold")
 
+        overwrite_toggle = ui.switch("Overwrite existing snapshot").classes("mb-1")
+        ui.label(
+            "Enable if the pipeline gets stuck on 'Overwrite existing snapshot?' — "
+            "safe to use when re-running the same month."
+        ).classes("text-xs text-gray-400 mb-2")
+
         with ui.row().classes("gap-2 flex-wrap"):
             ui.button(
                 "Run Full Pipeline",
                 icon="play_arrow",
-                on_click=lambda: _run_pipeline(month, svc, skip_snapshot=False),
+                on_click=lambda: _run_pipeline(month, svc, skip_snapshot=False, overwrite=overwrite_toggle.value),
             ).props("color=positive")
 
             ui.button(
                 "Re-run (skip snapshot)",
                 icon="replay",
-                on_click=lambda: _run_pipeline(month, svc, skip_snapshot=True),
+                on_click=lambda: _run_pipeline(month, svc, skip_snapshot=True, overwrite=overwrite_toggle.value),
             ).props("color=primary outline")
 
             ui.button(
                 "Snapshot Mappings Only",
                 icon="camera",
-                on_click=lambda: _run_step(month, svc, "snapshot"),
+                on_click=lambda: _run_step(month, svc, "snapshot", overwrite=overwrite_toggle.value),
             ).props("outline")
 
             ui.button(
@@ -87,15 +93,17 @@ def render(config: dict[str, Any], svc: PipelineService) -> None:
             ui.label("Build the database first.").classes("text-gray-500 italic")
 
 
-def _run_pipeline(month: str, svc: PipelineService, skip_snapshot: bool) -> None:
+def _run_pipeline(month: str, svc: PipelineService, skip_snapshot: bool, overwrite: bool = False) -> None:
     label = "Running full pipeline…" if not skip_snapshot else "Re-running pipeline (skip snapshot)…"
+    if overwrite:
+        label += " [overwrite=on]"
     with ui.dialog() as dlg, ui.card().classes("w-2/3"):
         ui.label(label).classes("text-lg font-bold")
         spinner = ui.spinner(size="lg")
         out = ui.label("").classes("text-sm font-mono whitespace-pre-wrap max-h-96 overflow-y-auto")
         dlg.open()
 
-        result = svc.run_pipeline(month, skip_snapshot=skip_snapshot)
+        result = svc.run_pipeline(month, skip_snapshot=skip_snapshot, overwrite=overwrite)
         spinner.set_visibility(False)
         color = "text-green-700" if result.success else "text-red-700"
         out.text = result.combined_output or (
@@ -105,7 +113,7 @@ def _run_pipeline(month: str, svc: PipelineService, skip_snapshot: bool) -> None
         ui.button("Close", on_click=dlg.close)
 
 
-def _run_step(month: str, svc: PipelineService, step: str) -> None:
+def _run_step(month: str, svc: PipelineService, step: str, overwrite: bool = False) -> None:
     with ui.dialog() as dlg, ui.card().classes("w-2/3"):
         ui.label(f"{step.title()}…").classes("text-lg font-bold")
         spinner = ui.spinner(size="lg")
@@ -113,7 +121,7 @@ def _run_step(month: str, svc: PipelineService, step: str) -> None:
         dlg.open()
 
         if step == "snapshot":
-            result = svc.run_snapshot(month)
+            result = svc.run_snapshot(month, overwrite=overwrite)
         elif step == "finalize":
             result = svc.run_finalize(month)
         else:

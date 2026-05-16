@@ -32,6 +32,14 @@ def render(config: dict[str, Any]) -> None:
     col1, col2 = st.columns(2)
     with col1:
         skip_snapshot = st.checkbox("Skip mapping snapshot (reuse existing)", value=False)
+        overwrite = st.checkbox(
+            "Overwrite existing snapshot",
+            value=False,
+            help=(
+                "Enable if the pipeline gets stuck asking 'Overwrite existing snapshot?'. "
+                "Safe to use when re-running the same month."
+            ),
+        )
         dry_run = st.checkbox("Dry run", value=False)
     with col2:
         st.caption(
@@ -48,7 +56,7 @@ def render(config: dict[str, Any]) -> None:
         st.warning("No reporting month selected.")
     elif st.button("Run Full Pipeline", type="primary"):
         with st.spinner(f"Running pipeline for {month}… (may take several minutes)"):
-            result = runner.run_pipeline(month, skip_snapshot=skip_snapshot, dry_run=dry_run)
+            result = runner.run_pipeline(month, skip_snapshot=skip_snapshot, overwrite=overwrite, dry_run=dry_run)
         show_pipeline_result(result)
         if result.success:
             st.balloons()

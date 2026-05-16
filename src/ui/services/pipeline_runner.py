@@ -119,6 +119,7 @@ class PipelineRunner:
         self,
         month: str,
         skip_snapshot: bool = False,
+        overwrite: bool = False,
         dry_run: bool = False,
     ) -> PipelineResult:
         if dry_run:
@@ -126,6 +127,8 @@ class PipelineRunner:
         args = ["run", "--month", month]
         if skip_snapshot:
             args.append("--skip-snapshot")
+        if overwrite:
+            args.append("--overwrite")
         return _run_cli(args, timeout=900)
 
     def run_transform(self, month: str, dry_run: bool = False) -> PipelineResult:
@@ -137,8 +140,11 @@ class PipelineRunner:
     def run_validation(self, month: str) -> PipelineResult:
         return _run_cli(["validate", "--month", month], timeout=120)
 
-    def run_snapshot(self, month: str) -> PipelineResult:
-        return _run_cli(["snapshot", "--month", month], timeout=120)
+    def run_snapshot(self, month: str, overwrite: bool = False) -> PipelineResult:
+        args = ["snapshot", "--month", month]
+        if overwrite:
+            args.append("--overwrite")
+        return _run_cli(args, timeout=120)
 
     def run_finalize(self, month: str, dry_run: bool = False) -> PipelineResult:
         if dry_run:

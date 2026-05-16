@@ -116,7 +116,7 @@ def _set_writable_recursive(snap_dir: Path) -> None:
             print(f"Warning: failed to restore write permissions on {path}: {exc}")
 
 
-def run_snapshot(month: str, config: dict) -> dict:
+def run_snapshot(month: str, config: dict, overwrite: bool = False) -> dict:
     if not MONTH_PATTERN.fullmatch(month):
         raise ConfigError("Month must use YYYY-MM format.")
 
@@ -128,10 +128,13 @@ def run_snapshot(month: str, config: dict) -> dict:
     existing_workbooks = sorted(snap_dir.glob("*.xlsx")) if snap_dir.exists() else []
     if existing_workbooks:
         existing_timestamp = _existing_snapshot_timestamp(snap_dir)
-        print(f"Warning: snapshot already exists for {month} (created {existing_timestamp}).")
-        overwrite = input("Overwrite existing snapshot? (yes/no): ").strip().lower()
-        if overwrite != "yes":
-            raise SnapshotExistsError(f"Snapshot already exists for {month}.")
+        if overwrite:
+            print(f"Warning: overwriting existing snapshot for {month} (created {existing_timestamp}).")
+        else:
+            raise SnapshotExistsError(
+                f"Snapshot already exists for {month} (created {existing_timestamp}). "
+                "Pass --overwrite to replace it."
+            )
 
     # Only snapshot files that actually exist; warn about missing ones.
     files_to_snapshot = [name for name in ALL_MAPPING_FILES if (src_dir / name).is_file()]

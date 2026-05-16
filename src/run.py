@@ -78,7 +78,7 @@ def _month_label(yyyy_mm: str) -> str:
 # Core pipeline runner
 # ---------------------------------------------------------------------------
 
-def _run_pipeline_steps(month: str, config: dict, logger, skip_snapshot: bool = False):
+def _run_pipeline_steps(month: str, config: dict, logger, skip_snapshot: bool = False, overwrite: bool = False):
     """Run the 6 pipeline steps after raw files are already present in raw data."""
     # Note: download (raw_temp population) is a separate pre-step.
     # Run 'python src/run.py download' or menu option 1 before this.
@@ -100,9 +100,9 @@ def _run_pipeline_steps(month: str, config: dict, logger, skip_snapshot: bool = 
                 snapshot_meta = json.load(fh)
             print("  Skipped (existing snapshot reused).")
         else:
-            snapshot_meta = run_snapshot(month, config)
+            snapshot_meta = run_snapshot(month, config, overwrite=overwrite)
     else:
-        snapshot_meta = run_snapshot(month, config)
+        snapshot_meta = run_snapshot(month, config, overwrite=overwrite)
 
     # Step 2: Validate
     _step(2, "Validating inputs...")
@@ -472,10 +472,17 @@ def _menu_validate(config: dict) -> None:
 def _menu_snapshot(config: dict) -> None:
     month = config["month"]
     try:
-        run_snapshot(month, config)
+        run_snapshot(month, config, overwrite=False)
         print(Fore.GREEN + "Mapping snapshot complete.")
     except SnapshotExistsError as exc:
         print(Fore.YELLOW + str(exc))
+        answer = input("Overwrite existing snapshot? (yes/no): ").strip().lower()
+        if answer == "yes":
+            try:
+                run_snapshot(month, config, overwrite=True)
+                print(Fore.GREEN + "Mapping snapshot complete (overwritten).")
+            except Exception as exc2:
+                print(Fore.RED + f"Snapshot error: {exc2}")
     except Exception as exc:
         print(Fore.RED + f"Snapshot error: {exc}")
 
@@ -723,8 +730,9 @@ def _cmd_download(month: str | None, files: tuple[str, ...]) -> None:
 @click.option("--month", required=True, help="Report month in YYYY-MM format.")
 @click.option("--version", "run_version", default=None, type=int, help="Force a specific run version.")
 @click.option("--skip-snapshot", is_flag=True, default=False, help="Reuse existing mapping snapshot.")
+@click.option("--overwrite", is_flag=True, default=False, help="Overwrite existing mapping snapshot if present.")
 @click.option("--force", is_flag=True, default=False, help="Bypass version conflict checks.")
-def _cmd_run(month: str, run_version: "int | None", skip_snapshot: bool, force: bool) -> None:
+def _cmd_run(month: str, run_version: "int | None", skip_snapshot: bool, overwrite: bool, force: bool) -> None:
     """Run the full pipeline for a given month."""
     try:
         config = load_settings()
@@ -734,7 +742,7 @@ def _cmd_run(month: str, run_version: "int | None", skip_snapshot: bool, force: 
             _patch_version_paths(config, run_version)
         logger = setup_logger(config["paths"]["log_path"])
         report_path, manifest_path, duration = _run_pipeline_steps(
-            month, config, logger, skip_snapshot=skip_snapshot
+            month, config, logger, skip_snapshot=skip_snapshot, overwrite=overwrite
         )
         print(Fore.GREEN + f"\nDone in {duration:.1f}s")
         print(Fore.GREEN + f"Report  : {report_path}")
@@ -774,12 +782,13 @@ def _cmd_validate(month: str) -> None:
 
 @cli.command(name="snapshot")
 @click.option("--month", required=True, help="Report month in YYYY-MM format.")
-def _cmd_snapshot(month: str) -> None:
+@click.option("--overwrite", is_flag=True, default=False, help="Overwrite existing snapshot if present.")
+def _cmd_snapshot(month: str, overwrite: bool) -> None:
     """Snapshot mapping files for a given month."""
     try:
         config = load_settings()
         config["month"] = month
-        run_snapshot(month, config)
+        run_snapshot(month, config, overwrite=overwrite)
         print(Fore.GREEN + "Snapshot complete.")
     except SnapshotExistsError as exc:
         print(Fore.YELLOW + str(exc))

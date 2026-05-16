@@ -135,8 +135,8 @@ class PipelineService:
     def run_promote(self, month: str) -> PipelineResult:
         return self._runner.run_promote(month)
 
-    def run_pipeline(self, month: str, skip_snapshot: bool = False) -> PipelineResult:
-        return self._runner.run_pipeline(month, skip_snapshot=skip_snapshot)
+    def run_pipeline(self, month: str, skip_snapshot: bool = False, overwrite: bool = False) -> PipelineResult:
+        return self._runner.run_pipeline(month, skip_snapshot=skip_snapshot, overwrite=overwrite)
 
     def run_transform(self, month: str) -> PipelineResult:
         return self._runner.run_transform(month)
@@ -144,8 +144,8 @@ class PipelineService:
     def run_validation(self, month: str) -> PipelineResult:
         return self._runner.run_validation(month)
 
-    def run_snapshot(self, month: str) -> PipelineResult:
-        return self._runner.run_snapshot(month)
+    def run_snapshot(self, month: str, overwrite: bool = False) -> PipelineResult:
+        return self._runner.run_snapshot(month, overwrite=overwrite)
 
     def run_finalize(self, month: str) -> PipelineResult:
         return self._runner.run_finalize(month)
