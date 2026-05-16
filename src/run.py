@@ -885,6 +885,47 @@ def _cmd_rerun(month: str) -> None:
         sys.exit(1)
 
 
+@cli.command(name="report")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+@click.option("--version", "run_version", default=None, type=int,
+              help="Pin a specific run version (default: latest existing).")
+@click.option("--no-db-refresh", is_flag=True, default=False,
+              help="Skip rebuilding reporting.db for this month.")
+def _cmd_report(month: str, run_version: "int | None", no_db_refresh: bool) -> None:
+    """Generate the monthly Excel report standalone (no full pipeline)."""
+    from src.report import run_excel_report
+
+    try:
+        report_path = run_excel_report(
+            month,
+            refresh_db=not no_db_refresh,
+            run_version=run_version,
+        )
+        print(Fore.GREEN + f"Report generated: {report_path}")
+    except (ConfigError, ValueError, FileNotFoundError) as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+    except Exception as exc:
+        print(Fore.RED + f"Report error: {exc}")
+        sys.exit(1)
+
+
+@cli.command(name="rebuild-db")
+@click.option("--month", default=None, help="Only refresh this month (YYYY-MM). Omit for full rebuild.")
+def _cmd_rebuild_db(month: "str | None") -> None:
+    """Rebuild reporting.db (full or per-month)."""
+    from src.reporting_db import build_reporting_db
+
+    try:
+        config = load_settings()
+        include = [month] if month else None
+        build_reporting_db(config, include_months=include)
+        print(Fore.GREEN + "reporting.db updated.")
+    except ConfigError as exc:
+        print(Fore.RED + f"Config error: {exc}")
+        sys.exit(1)
+
+
 @cli.command(name="status")
 @click.option("--month", required=True, help="Report month in YYYY-MM format.")
 def _cmd_status(month: str) -> None:
@@ -1065,6 +1106,8 @@ def main(argv: "list[str] | None" = None) -> int:
         "menu",
         "config",
         "anonymize",
+        "report",
+        "rebuild-db",
     }
     if not args or args[0] not in known_commands:
         args = ["menu"] + [a for a in args if a not in {"--help", "-h"}]

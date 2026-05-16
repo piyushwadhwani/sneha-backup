@@ -159,11 +159,15 @@ def run_finalize(month: str, config: dict, force: bool = False) -> FinalizeResul
     files_meta: dict[str, dict] = {}
     con = duckdb.connect()
     try:
+        # Build the list of (src_path, target_filename) pairs to copy.
+        # item_cost.parquet lives in data/prepared/, not in source_dir, so it
+        # needs special handling — without this, reporting.db all_item_cost
+        # stays empty even after finalize.
+        prepared_dir = Path("data") / "prepared" / year / month_num
+        copy_jobs: list[tuple[Path, str]] = []
         for canonical in _MONTHLY_PARQUETS:
             src_path = source_dir / canonical
             target_filename = canonical
-
-            # Try alternate filename if canonical not found
             if not src_path.is_file():
                 alt = _PARQUET_ALTERNATES.get(canonical)
                 if alt:
@@ -171,10 +175,18 @@ def run_finalize(month: str, config: dict, force: bool = False) -> FinalizeResul
                     if alt_path.is_file():
                         src_path = alt_path
                         target_filename = alt
+            if src_path.is_file():
+                copy_jobs.append((src_path, target_filename))
 
-            if not src_path.is_file():
-                continue
+        ic_src = prepared_dir / "item_cost.parquet"
+        if ic_src.is_file():
+            ic_rows = con.execute(
+                f"SELECT COUNT(*) FROM read_parquet('{ic_src.as_posix()}')"
+            ).fetchone()[0]
+            if ic_rows > 0:
+                copy_jobs.append((ic_src, "item_cost.parquet"))
 
+        for src_path, target_filename in copy_jobs:
             dst_path = fin_dir / target_filename
             shutil.copy2(src_path, dst_path)
 

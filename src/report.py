@@ -197,19 +197,54 @@ def run_report(month, config, export_result) -> str:
     return str(report_path)
 
 
-def _config_for_month(month: str) -> dict:
+_VERSION_RE = __import__("re").compile(r"^v(\d+)$")
+
+
+def _latest_existing_version(month_dir: Path) -> int | None:
+    """Return the highest vN under month_dir that contains any csv/parquet."""
+    if not month_dir.is_dir():
+        return None
+    best: int | None = None
+    for vdir in month_dir.iterdir():
+        if not vdir.is_dir():
+            continue
+        m = _VERSION_RE.fullmatch(vdir.name)
+        if not m:
+            continue
+        # Accept any folder with at least one csv inside (curated_readable)
+        # or at least one parquet (curated).
+        has_data = any(vdir.glob("*.csv")) or any(vdir.glob("*.parquet"))
+        if not has_data:
+            continue
+        n = int(m.group(1))
+        if best is None or n > best:
+            best = n
+    return best
+
+
+def _config_for_month(month: str, run_version: int | None = None) -> dict:
+    """Build a runtime config rooted at *month*, optionally pinning a run version.
+
+    When run_version is None, this picks the highest existing version under
+    curated_readable_root for the month (so standalone report generation
+    targets the data that's already on disk, not the next-to-be-written one).
+    """
     runtime_config = load_settings()
     year, month_num = month.split("-")
-    run_version = int(runtime_config["run_version"])
 
     paths = dict(runtime_config["paths"])
     output_root = Path(paths["output_root"])
     readable_root = Path(paths["curated_readable_root"])
 
+    if run_version is None:
+        latest = _latest_existing_version(readable_root / year / month_num)
+        run_version = latest if latest is not None else int(runtime_config["run_version"])
+
     paths["output_version_dir"] = str(output_root / year / month_num / f"v{run_version}")
     paths["readable_version_dir"] = str(readable_root / year / month_num / f"v{run_version}")
 
     runtime_config["month"] = month
+    runtime_config["run_version"] = run_version
     runtime_config["paths"] = paths
     return runtime_config
 
@@ -236,15 +271,178 @@ def _build_export_result_from_readable_dir(config: dict) -> dict:
     }
 
 
+# ── reporting.db-sourced sheet enrichment ───────────────────────────────────
+
+_TREND_SHEET_TITLE = "DB Trend"
+_DB_YTD_REV_SHEET = "DB YTD Revenue"
+_DB_YTD_CUST_SHEET = "DB YTD by Customer"
+_DB_ITEM_COST_SHEET = "DB Item Cost Coverage"
+
+
+def _df_to_sheet(ws, df, currency_cols: list[int] | None = None) -> None:
+    """Write a pandas DataFrame to a worksheet starting at row 1 (header)."""
+    currency_cols = currency_cols or []
+    headers = list(df.columns)
+    for col_index, name in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col_index, value=str(name))
+        cell.font = Font(bold=True)
+    for row_index, row in enumerate(df.itertuples(index=False, name=None), start=2):
+        for col_index, value in enumerate(row, start=1):
+            cell = ws.cell(row=row_index, column=col_index, value=value)
+            if row_index % 2 == 0:
+                cell.fill = ALT_FILL
+            if col_index in currency_cols and pd.notna(value):
+                cell.number_format = CURRENCY_FMT
+
+
+def _append_reporting_db_sheets(wb, month: str, config: dict) -> list[str]:
+    """Add reporting.db-sourced sheets to *wb*. Returns list of sheet names added.
+
+    The reporting DB is the cross-month source of truth (revenue + item cost).
+    These sheets give the user a multi-month view that the per-month CSVs lack.
+    """
+    from src.reporting_db import query_reporting_db
+
+    added: list[str] = []
+    yyyymm = month.replace("-", "")
+
+    def _add_sheet(title: str, sql: str, currency_cols: list[int] | None = None) -> None:
+        try:
+            df = query_reporting_db(sql, config)
+        except Exception as exc:  # noqa: BLE001 — surface any DB problem on the sheet
+            ws = wb.create_sheet(title)
+            ws["A1"] = f"reporting.db query failed: {exc}"
+            added.append(title)
+            return
+        if title in wb.sheetnames:
+            del wb[title]
+        ws = wb.create_sheet(title)
+        if df.empty:
+            ws["A1"] = "No data in reporting.db for this view."
+        else:
+            _df_to_sheet(ws, df, currency_cols=currency_cols)
+        added.append(title)
+
+    _add_sheet(
+        _TREND_SHEET_TITLE,
+        """
+        SELECT finalized_yyyymm,
+               COUNT(DISTINCT end_cust)                     AS distinct_customers,
+               SUM(ext_inv_val)                             AS total_ext_inv_val,
+               SUM(consol_sm_usd)                           AS total_consol_sm,
+               SUM(dm_usd)                                  AS total_dm,
+               SUM(qty_invoiced)                            AS total_qty,
+               COUNT(*)                                     AS row_count
+        FROM all_revenue
+        GROUP BY finalized_yyyymm
+        ORDER BY finalized_yyyymm
+        """,
+        currency_cols=[3, 4, 5],
+    )
+
+    ytd_start = config.get("paths", {}).get("ytd_start_month", f"{month[:4]}-01")
+    ytd_start_yyyymm = ytd_start.replace("-", "")
+    _add_sheet(
+        _DB_YTD_REV_SHEET,
+        f"""
+        SELECT finalized_yyyymm,
+               SUM(ext_inv_val)   AS total_ext_inv_val,
+               SUM(consol_sm_usd) AS total_consol_sm
+        FROM all_revenue
+        WHERE finalized_yyyymm >= '{ytd_start_yyyymm}'
+          AND finalized_yyyymm <= '{yyyymm}'
+        GROUP BY finalized_yyyymm
+        ORDER BY finalized_yyyymm
+        """,
+        currency_cols=[2, 3],
+    )
+
+    _add_sheet(
+        _DB_YTD_CUST_SHEET,
+        f"""
+        SELECT end_cust, billto_cust_name_re, channel,
+               SUM(ext_inv_val)   AS ytd_ext_inv_val,
+               SUM(consol_sm_usd) AS ytd_consol_sm
+        FROM all_revenue
+        WHERE finalized_yyyymm >= '{ytd_start_yyyymm}'
+          AND finalized_yyyymm <= '{yyyymm}'
+        GROUP BY end_cust, billto_cust_name_re, channel
+        ORDER BY ytd_ext_inv_val DESC
+        LIMIT 200
+        """,
+        currency_cols=[4, 5],
+    )
+
+    _add_sheet(
+        _DB_ITEM_COST_SHEET,
+        """
+        SELECT finalized_yyyymm,
+               COUNT(*)                       AS rows,
+               COUNT(DISTINCT item)           AS distinct_items,
+               COUNT(DISTINCT site)           AS distinct_sites,
+               COUNT(DISTINCT domain)         AS distinct_domains
+        FROM all_item_cost
+        GROUP BY finalized_yyyymm
+        ORDER BY finalized_yyyymm
+        """,
+    )
+    return added
+
+
+def run_excel_report(
+    month: str,
+    config: dict | None = None,
+    refresh_db: bool = True,
+    run_version: int | None = None,
+) -> str:
+    """Generate the monthly Excel report standalone (no full pipeline).
+
+    Reads the existing curated_readable CSVs for the chosen run version and,
+    when refresh_db is True, rebuilds reporting.db for *month* so the embedded
+    cross-month sheets are current.
+
+    Returns the absolute path to the .xlsx that was written.
+    """
+    if config is None:
+        config = _config_for_month(month, run_version=run_version)
+    else:
+        # Caller supplied a config — still resolve a sensible version + paths
+        # for the month (avoid auto-incremented "next" version).
+        config = _config_for_month(month, run_version=run_version)
+
+    if refresh_db:
+        try:
+            from src.reporting_db import build_reporting_db
+            build_reporting_db(config, include_months=[month])
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [report] reporting.db refresh failed: {exc}")
+
+    Path(config["paths"]["output_version_dir"]).mkdir(parents=True, exist_ok=True)
+    export_result = _build_export_result_from_readable_dir(config)
+    report_path = run_report(month, config, export_result)
+
+    wb = load_workbook(report_path, keep_vba=False)
+    added = _append_reporting_db_sheets(wb, month, config)
+    wb.active = wb.index(wb["Cover"])
+    wb.save(report_path)
+    if added:
+        print(f"  [report] Added reporting.db sheets: {', '.join(added)}")
+    return report_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate monthly Excel financial report from exported CSV files.")
     parser.add_argument("--month", required=True, help="Month to report in YYYY-MM format.")
+    parser.add_argument("--version", type=int, default=None, help="Pin a specific run version (default: latest existing).")
+    parser.add_argument("--no-db-refresh", action="store_true", help="Skip rebuilding reporting.db for this month.")
     args = parser.parse_args(argv)
 
     try:
-        config = _config_for_month(args.month)
-        export_result = _build_export_result_from_readable_dir(config)
-        report_path = run_report(args.month, config, export_result)
+        report_path = run_excel_report(
+            args.month,
+            refresh_db=not args.no_db_refresh,
+            run_version=args.version,
+        )
     except (ConfigError, ValueError, FileNotFoundError) as exc:
         print(str(exc))
         return 1

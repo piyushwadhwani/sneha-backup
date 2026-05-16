@@ -163,24 +163,35 @@ class PipelineRunner:
         month: str,
         selected_reports: list[str] | None = None,
         dry_run: bool = False,
+        run_version: int | None = None,
+        refresh_db: bool = True,
     ) -> PipelineResult:
-        """
-        TODO: Connect to run_report() when a standalone CLI command is available.
-        Currently the report step is embedded in the full pipeline run.
+        """Run the standalone Excel report command.
+
+        Builds reporting.db for *month* (unless refresh_db=False) and rewrites
+        the financial report xlsx under output/YYYY/MM/v{run_version}/.
         """
         if dry_run:
-            return _dry_run_result("excel_refresh")
-        return PipelineResult(
-            step_name="excel_refresh",
-            success=False,
-            started_at=datetime.now(),
-            ended_at=datetime.now(),
-            elapsed_seconds=0.0,
-            error_message=(
-                "Standalone Excel refresh is not yet available as a separate CLI command. "
-                "Run the full pipeline instead (Run > Full Pipeline)."
-            ),
-        )
+            return _dry_run_result("report")
+        args = ["report", "--month", month]
+        if run_version is not None:
+            args += ["--version", str(run_version)]
+        if not refresh_db:
+            args.append("--no-db-refresh")
+        return _run_cli(args, timeout=300)
+
+    def rebuild_reporting_db(
+        self,
+        month: str | None = None,
+        dry_run: bool = False,
+    ) -> PipelineResult:
+        """Rebuild reporting.db. Pass month=None for a full rebuild."""
+        if dry_run:
+            return _dry_run_result("rebuild-db")
+        args = ["rebuild-db"]
+        if month:
+            args += ["--month", month]
+        return _run_cli(args, timeout=300)
 
     def run_anonymization(
         self,

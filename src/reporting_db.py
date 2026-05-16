@@ -130,6 +130,12 @@ def _resolve_sources(
     rev_sources: list[_RevSource] = []
     ic_sources:  list[_IcSource]  = []
 
+    # item_cost.parquet lives under data/prepared/ (it is consumed by SQLMesh
+    # staging, not curated). Fall back to prepared/ when finalized is absent
+    # so the reporting DB has item costs for the current month even before
+    # finalize copies them over.
+    prepared_root = Path("data") / "prepared"
+
     for yyyymm in scan_yyyymm:
         year, mm = yyyymm[:4], yyyymm[4:]
 
@@ -143,10 +149,14 @@ def _resolve_sources(
                 ver = cur_path.parent.name  # e.g. "v5"
                 rev_sources.append((cur_path.as_posix(), yyyymm, False, f"curated/{ver}"))
 
-        # Item cost: finalized only
+        # Item cost: finalized first, prepared/ as fallback so the table is
+        # populated even before finalize runs.
         fin_ic = finalized_root / year / mm / "item_cost.parquet"
+        prep_ic = prepared_root / year / mm / "item_cost.parquet"
         if fin_ic.is_file():
             ic_sources.append((fin_ic.as_posix(), yyyymm))
+        elif prep_ic.is_file():
+            ic_sources.append((prep_ic.as_posix(), yyyymm))
 
     return rev_sources, ic_sources
 
