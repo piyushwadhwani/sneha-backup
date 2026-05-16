@@ -75,16 +75,35 @@ _HIST_COLS = [
     ("{pfx}_dm_pct",        "DM%",         _PCT_FMT,       9),
 ]
 
-_HIST_PREFIXES = ["m1", "m2", "m3", "m4"]
 
-
-def _build_col_spec() -> list[tuple]:
+def _build_col_spec(hist_count: int = 4) -> list[tuple]:
+    """Build column spec with `hist_count` history months (m1..m{hist_count})."""
     spec = list(_CURRENT_COLS)
-    for pfx in _HIST_PREFIXES:
+    for i in range(1, hist_count + 1):
+        pfx = f"m{i}"
         spec.append((None, "", None, 2))
         for template_col, label, fmt, width in _HIST_COLS:
             spec.append((template_col.format(pfx=pfx), label, fmt, width))
     return spec
+
+
+def _build_month_window(m0: str) -> list[str]:
+    """
+    Return [current, m1, m2, ...] going back to January of the same year.
+
+    January exception: when current is January, also append prior December
+    (so the bridge always has at least one prior month to compare against).
+
+    Examples:
+      '202604' -> ['202604', '202603', '202602', '202601']
+      '202612' -> ['202612', '202611', ..., '202601']           (12 entries)
+      '202601' -> ['202601', '202512']                           (Jan exception)
+    """
+    year, mm = int(m0[:4]), int(m0[4:])
+    months = [f"{year:04d}{m:02d}" for m in range(mm, 0, -1)]
+    if mm == 1:
+        months.append(f"{year - 1:04d}12")
+    return months
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -120,21 +139,73 @@ def _open_reporting_db(reporting_db_path: str) -> duckdb.DuckDBPyConnection:
     return duckdb.connect(str(db), read_only=True)
 
 
-def _prior_yyyymm_str(base: str, n: int) -> str:
-    """Return the YYYYMM string for n months before base (handles year boundaries)."""
-    y, m = int(base[:4]), int(base[4:])
-    total = y * 12 + (m - 1) - n
-    return f"{total // 12:04d}{total % 12 + 1:02d}"
 
 
-def _build_wide_sql(m0: str, m1: str, m2: str, m3: str, m4: str) -> str:
+def _build_wide_sql(months: list[str]) -> str:
     """
-    Build a SQL query against all_revenue that replicates mart_customer_con_monthly
-    + mart_customer_con_bridge + mart_customer_con_wide in a single pass.
+    Build a SQL query against curated_revenue_ytd (or all_revenue) that produces
+    one row per end_cust with current month columns, mix/vol/total bridge, and
+    a variable number of historical month columns m1..m{N-1}.
 
-    Returns one row per end_cust with current month columns, mix/vol/total bridge,
-    and M1–M4 historical columns — identical schema to mart_customer_con_wide.
+    `months[0]` is the current month; `months[1:]` are the prior months in
+    descending chronological order. The customer universe is every end_cust
+    with CON activity in any month of the window.
     """
+    if not months:
+        raise ValueError("months must be non-empty")
+    m0 = months[0]
+    m1 = months[1] if len(months) > 1 else None
+    all_months_csv = ", ".join(f"'{m}'" for m in months)
+
+    # Historical column SELECTs (m1..m{N-1})
+    hist_select_parts: list[str] = []
+    for i, mm in enumerate(months[1:], start=1):
+        hist_select_parts.append(
+            f"            '{mm}' AS m{i}_yyyymm,\n"
+            f"            MAX(CASE WHEN m.finalized_yyyymm = '{mm}' THEN m.sp_ext_usd    END) AS m{i}_sp_ext_usd,\n"
+            f"            MAX(CASE WHEN m.finalized_yyyymm = '{mm}' THEN m.consol_sm_pct END) AS m{i}_consol_sm_pct,\n"
+            f"            MAX(CASE WHEN m.finalized_yyyymm = '{mm}' THEN m.dm_pct        END) AS m{i}_dm_pct"
+        )
+    hist_select_sql = (",\n\n" + ",\n\n".join(hist_select_parts)) if hist_select_parts else ""
+
+    # Bridge (mix / vol) depends on prior month m1
+    if m1 is not None:
+        bridge_sql = f"""
+            -- Mix: (cur_sm% - pri_sm%) * cur_rev / grand_total_cur_rev
+            CASE
+                WHEN ct.gt_cur_rev = 0 OR ct.gt_cur_rev IS NULL THEN 0
+                WHEN MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN 1 END) IS NULL THEN 0
+                ELSE (  MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_pct END)
+                      - MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END))
+                     * MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd END)
+                     / ct.gt_cur_rev
+            END AS mix,
+
+            -- Vol: (cur_rev/gt_cur - pri_rev/gt_pri) * (pri_sm% - gt_pri_sm%)
+            CASE
+                WHEN ct.gt_cur_rev = 0 OR ct.gt_cur_rev IS NULL THEN 0
+                WHEN pt.gt_pri_rev  = 0 OR pt.gt_pri_rev  IS NULL THEN 0
+                WHEN MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN 1 END) IS NULL THEN 0
+                ELSE (  MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd END) / ct.gt_cur_rev
+                      - MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.sp_ext_usd END) / pt.gt_pri_rev)
+                     * (MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END)
+                        - pt.gt_pri_sm_pct)
+            END AS vol"""
+        prior_totals_cte = f"""
+    prior_totals AS (
+        SELECT
+            SUM(sp_ext_usd) AS gt_pri_rev,
+            CASE WHEN SUM(sp_ext_usd) = 0 OR SUM(sp_ext_usd) IS NULL THEN NULL
+                 ELSE SUM(consol_sm_dollar) / SUM(sp_ext_usd) END AS gt_pri_sm_pct
+        FROM monthly WHERE finalized_yyyymm = '{m1}'
+    ),"""
+    else:
+        bridge_sql = "            CAST(0 AS DOUBLE) AS mix,\n            CAST(0 AS DOUBLE) AS vol"
+        prior_totals_cte = """
+    prior_totals AS (
+        SELECT CAST(NULL AS DOUBLE) AS gt_pri_rev, CAST(NULL AS DOUBLE) AS gt_pri_sm_pct
+    ),"""
+
     return f"""
     WITH monthly AS (
         SELECT
@@ -149,7 +220,7 @@ def _build_wide_sql(m0: str, m1: str, m2: str, m3: str, m4: str) -> str:
                  ELSE SUM(dm_usd) / SUM(ext_inv_val)                  END AS dm_pct
         FROM all_revenue
         WHERE item_group = 'CON'
-          AND finalized_yyyymm IN ('{m0}', '{m1}', '{m2}', '{m3}', '{m4}')
+          AND finalized_yyyymm IN ({all_months_csv})
         GROUP BY finalized_yyyymm, UPPER(TRIM(end_cust))
     ),
     current_totals AS (
@@ -158,69 +229,22 @@ def _build_wide_sql(m0: str, m1: str, m2: str, m3: str, m4: str) -> str:
             CASE WHEN SUM(sp_ext_usd) = 0 OR SUM(sp_ext_usd) IS NULL THEN NULL
                  ELSE SUM(consol_sm_dollar) / SUM(sp_ext_usd)         END AS gt_cur_sm_pct
         FROM monthly WHERE finalized_yyyymm = '{m0}'
-    ),
-    prior_totals AS (
-        SELECT
-            SUM(sp_ext_usd)      AS gt_pri_rev,
-            CASE WHEN SUM(sp_ext_usd) = 0 OR SUM(sp_ext_usd) IS NULL THEN NULL
-                 ELSE SUM(consol_sm_dollar) / SUM(sp_ext_usd)         END AS gt_pri_sm_pct
-        FROM monthly WHERE finalized_yyyymm = '{m1}'
-    ),
+    ),{prior_totals_cte}
     customer_universe AS (
         SELECT DISTINCT end_cust FROM monthly
+        WHERE end_cust IS NOT NULL AND TRIM(end_cust) <> ''
     ),
     pivoted AS (
         SELECT
             u.end_cust,
             '{m0}'                                                                  AS current_yyyymm,
             MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd      END)  AS current_sp_ext_usd,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_dollar END)  AS current_consol_sm_dollar,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.dm_dollar        END)  AS current_dm_dollar,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_pct    END)  AS current_consol_sm_pct,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.dm_pct           END)  AS current_dm_pct,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_dollar END) AS current_consol_sm_dollar,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.dm_dollar        END) AS current_dm_dollar,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_pct    END) AS current_consol_sm_pct,
+            MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.dm_pct           END) AS current_dm_pct,
 
-            -- Mix: (cur_sm% - pri_sm%) * cur_rev / grand_total_cur_rev
-            -- Returns 0 when grand total is zero or customer absent from prior month
-            CASE
-                WHEN ct.gt_cur_rev = 0 OR ct.gt_cur_rev IS NULL THEN 0
-                WHEN MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN 1 END) IS NULL THEN 0
-                ELSE (  MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.consol_sm_pct END)
-                      - MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END))
-                     * MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd END)
-                     / ct.gt_cur_rev
-            END AS mix,
-
-            -- Vol: (cur_rev/gt_cur - pri_rev/gt_pri) * (pri_sm% - gt_pri_sm%)
-            -- Returns 0 when either grand total is zero or customer absent from prior month
-            CASE
-                WHEN ct.gt_cur_rev = 0 OR ct.gt_cur_rev IS NULL THEN 0
-                WHEN pt.gt_pri_rev  = 0 OR pt.gt_pri_rev  IS NULL THEN 0
-                WHEN MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN 1 END) IS NULL THEN 0
-                ELSE (  MAX(CASE WHEN m.finalized_yyyymm = '{m0}' THEN m.sp_ext_usd END) / ct.gt_cur_rev
-                      - MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.sp_ext_usd END) / pt.gt_pri_rev)
-                     * (MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END)
-                        - pt.gt_pri_sm_pct)
-            END AS vol,
-
-            '{m1}'                                                                  AS m1_yyyymm,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.sp_ext_usd    END)    AS m1_sp_ext_usd,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.consol_sm_pct END)    AS m1_consol_sm_pct,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m1}' THEN m.dm_pct        END)    AS m1_dm_pct,
-
-            '{m2}'                                                                  AS m2_yyyymm,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m2}' THEN m.sp_ext_usd    END)    AS m2_sp_ext_usd,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m2}' THEN m.consol_sm_pct END)    AS m2_consol_sm_pct,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m2}' THEN m.dm_pct        END)    AS m2_dm_pct,
-
-            '{m3}'                                                                  AS m3_yyyymm,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m3}' THEN m.sp_ext_usd    END)    AS m3_sp_ext_usd,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m3}' THEN m.consol_sm_pct END)    AS m3_consol_sm_pct,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m3}' THEN m.dm_pct        END)    AS m3_dm_pct,
-
-            '{m4}'                                                                  AS m4_yyyymm,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m4}' THEN m.sp_ext_usd    END)    AS m4_sp_ext_usd,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m4}' THEN m.consol_sm_pct END)    AS m4_consol_sm_pct,
-            MAX(CASE WHEN m.finalized_yyyymm = '{m4}' THEN m.dm_pct        END)    AS m4_dm_pct
+{bridge_sql}{hist_select_sql}
 
         FROM customer_universe u
         LEFT JOIN monthly m ON u.end_cust = m.end_cust
@@ -241,21 +265,18 @@ def _build_wide_sql(m0: str, m1: str, m2: str, m3: str, m4: str) -> str:
 
 # ── mart readers ──────────────────────────────────────────────────────────────
 
-def _read_mart(con: duckdb.DuckDBPyConnection, yyyymm_str: str) -> list[dict]:
+def _read_mart(con: duckdb.DuckDBPyConnection, yyyymm_str: str) -> tuple[list[dict], list[str]]:
     """
     Build the mart_customer_con_wide equivalent from all_revenue and return
-    a list of row dicts ordered by current_sp_ext_usd DESC.
+    (rows, months) where months[0] is the current month and months[1:] are
+    the historical months covered (in descending chronological order).
     """
-    m0 = yyyymm_str
-    m1 = _prior_yyyymm_str(m0, 1)
-    m2 = _prior_yyyymm_str(m0, 2)
-    m3 = _prior_yyyymm_str(m0, 3)
-    m4 = _prior_yyyymm_str(m0, 4)
-
-    sql = _build_wide_sql(m0, m1, m2, m3, m4)
+    months = _build_month_window(yyyymm_str)
+    sql = _build_wide_sql(months)
     result = con.execute(sql)
     cols = [d[0] for d in result.description]
-    return [dict(zip(cols, row)) for row in result.fetchall()]
+    rows = [dict(zip(cols, row)) for row in result.fetchall()]
+    return rows, months
 
 
 def _read_source_totals(con: duckdb.DuckDBPyConnection, yyyymm_str: str) -> dict:
@@ -336,6 +357,18 @@ def _validate_pre_write(rows: list[dict], source_totals: dict) -> list[dict]:
 
 # ── Excel sheet writer ────────────────────────────────────────────────────────
 
+def _block_for(mart_col: str | None) -> str | None:
+    """Map a mart column name to its block key ('current' or 'm1','m2',...)."""
+    if not mart_col:
+        return None
+    if mart_col == "end_cust" or mart_col.startswith("current_") or mart_col in ("mix", "vol", "total"):
+        return "current"
+    head = mart_col.split("_", 1)[0]
+    if len(head) > 1 and head[0] == "m" and head[1:].isdigit():
+        return head
+    return None
+
+
 def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dict) -> None:
     from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -352,17 +385,7 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
     for col_idx, (mart_col, _, _, _) in enumerate(col_spec, start=1):
         if mart_col is None:
             continue
-        block = None
-        if mart_col.startswith("current_") or mart_col in ("mix", "vol", "total", "end_cust"):
-            block = "current"
-        elif mart_col.startswith("m1_"):
-            block = "m1"
-        elif mart_col.startswith("m2_"):
-            block = "m2"
-        elif mart_col.startswith("m3_"):
-            block = "m3"
-        elif mart_col.startswith("m4_"):
-            block = "m4"
+        block = _block_for(mart_col)
         if block and block in yyyymm_values and mart_col != "end_cust":
             cell = ws.cell(row=1, column=col_idx, value=yyyymm_values[block])
             cell.font = bold_font
@@ -372,11 +395,7 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
     for col_idx, (mart_col, _, _, _) in enumerate(col_spec, start=1):
         if mart_col is None or mart_col == "end_cust":
             continue
-        block = None
-        if mart_col.startswith("current_") or mart_col in ("mix", "vol", "total"):
-            block = "current"
-        elif mart_col.startswith(("m1_", "m2_", "m3_", "m4_")):
-            block = mart_col[:2]
+        block = _block_for(mart_col)
         if block and block in yyyymm_values and block not in written_blocks:
             cell = ws.cell(row=2, column=col_idx,
                            value=_yyyymm_to_label(yyyymm_values[block]))
@@ -446,6 +465,12 @@ def _write_sheet(ws, rows: list[dict], col_spec: list[tuple], yyyymm_values: dic
                 cell.value = (
                     f"=IFERROR(SUM({dm_col}{DATA_START}:{dm_col}{total_row-1})"
                     f"/SUM({rev_col}{DATA_START}:{rev_col}{total_row-1}),\"\")"
+                )
+                cell.number_format = _PCT_FMT
+            elif mart_col in ("mix", "vol", "total"):
+                col_letter = ws.cell(row=1, column=col_idx).column_letter
+                cell.value = (
+                    f"=SUM({col_letter}{DATA_START}:{col_letter}{total_row - 1})"
                 )
                 cell.number_format = _PCT_FMT
         for c in range(1, len(col_spec) + 1):
@@ -678,21 +703,17 @@ def generate_customer_con(
     con = _open_reporting_db(str(reporting_db_path))
     try:
         print("  [customer_con] Reading CON data from all_revenue...")
-        rows = _read_mart(con, yyyymm_str)
-        print(f"  [customer_con] mart rows: {len(rows)}")
+        rows, months = _read_mart(con, yyyymm_str)
+        hist_count = max(len(months) - 1, 0)
+        print(f"  [customer_con] mart rows: {len(rows)}  window: {months[0]}..{months[-1]} ({hist_count} prior month(s))")
 
         if not rows:
             logger.warning("generate_customer_con: no CON rows for %s", month)
 
-        # Convert yyyymm metadata columns to int for Excel header rows
-        first = rows[0] if rows else {}
-        yyyymm_values = {
-            "current": int(first["current_yyyymm"]) if first.get("current_yyyymm") else yyyymm_int,
-            "m1":      int(first["m1_yyyymm"])      if first.get("m1_yyyymm")      else None,
-            "m2":      int(first["m2_yyyymm"])      if first.get("m2_yyyymm")      else None,
-            "m3":      int(first["m3_yyyymm"])      if first.get("m3_yyyymm")      else None,
-            "m4":      int(first["m4_yyyymm"])      if first.get("m4_yyyymm")      else None,
-        }
+        # Build yyyymm_values dict — current + m1..m{hist_count} — for header rows.
+        yyyymm_values: dict = {"current": yyyymm_int}
+        for i, mm in enumerate(months[1:], start=1):
+            yyyymm_values[f"m{i}"] = int(mm)
 
         print("  [customer_con] Running pre-write validation...")
         source_totals = _read_source_totals(con, yyyymm_str)
@@ -709,7 +730,7 @@ def generate_customer_con(
             )
         print("  [customer_con] Pre-write validation: all PASS")
 
-        col_spec = _build_col_spec()
+        col_spec = _build_col_spec(hist_count)
 
         print("  [customer_con] Writing Excel...")
         wb = Workbook()

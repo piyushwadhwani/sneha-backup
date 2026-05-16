@@ -165,11 +165,18 @@ class PipelineRunner:
         dry_run: bool = False,
         run_version: int | None = None,
         refresh_db: bool = True,
+        timeout: int = 600,
     ) -> PipelineResult:
         """Run the standalone Excel report command.
 
         Builds reporting.db for *month* (unless refresh_db=False) and rewrites
-        the financial report xlsx under output/YYYY/MM/v{run_version}/.
+        the xlsx output(s) under output/YYYY/MM/v{run_version}/.
+
+        Parameters
+        ----------
+        selected_reports : list of report keys to generate. Choices:
+            'financial', 'customer_con', 'curated_revenue'. None or empty
+            falls back to ['financial'] (CLI default).
         """
         if dry_run:
             return _dry_run_result("report")
@@ -178,7 +185,9 @@ class PipelineRunner:
             args += ["--version", str(run_version)]
         if not refresh_db:
             args.append("--no-db-refresh")
-        return _run_cli(args, timeout=300)
+        for key in selected_reports or []:
+            args += ["--include", key]
+        return _run_cli(args, timeout=timeout)
 
     def rebuild_reporting_db(
         self,

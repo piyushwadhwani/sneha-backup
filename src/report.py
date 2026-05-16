@@ -389,34 +389,10 @@ def _append_reporting_db_sheets(wb, month: str, config: dict) -> list[str]:
     return added
 
 
-def run_excel_report(
-    month: str,
-    config: dict | None = None,
-    refresh_db: bool = True,
-    run_version: int | None = None,
-) -> str:
-    """Generate the monthly Excel report standalone (no full pipeline).
+AVAILABLE_REPORTS: tuple[str, ...] = ("financial", "customer_con", "curated_revenue")
 
-    Reads the existing curated_readable CSVs for the chosen run version and,
-    when refresh_db is True, rebuilds reporting.db for *month* so the embedded
-    cross-month sheets are current.
 
-    Returns the absolute path to the .xlsx that was written.
-    """
-    if config is None:
-        config = _config_for_month(month, run_version=run_version)
-    else:
-        # Caller supplied a config — still resolve a sensible version + paths
-        # for the month (avoid auto-incremented "next" version).
-        config = _config_for_month(month, run_version=run_version)
-
-    if refresh_db:
-        try:
-            from src.reporting_db import build_reporting_db
-            build_reporting_db(config, include_months=[month])
-        except Exception as exc:  # noqa: BLE001
-            print(f"  [report] reporting.db refresh failed: {exc}")
-
+def _generate_financial_report(month: str, config: dict) -> str:
     Path(config["paths"]["output_version_dir"]).mkdir(parents=True, exist_ok=True)
     export_result = _build_export_result_from_readable_dir(config)
     report_path = run_report(month, config, export_result)
@@ -430,24 +406,117 @@ def run_excel_report(
     return report_path
 
 
+def _generate_customer_con_report(month: str, config: dict) -> str:
+    if __package__ in {None, ""}:
+        from src.reports.generate_customer_con import generate_customer_con
+    else:
+        from .reports.generate_customer_con import generate_customer_con
+    reporting_db_path = config.get("paths", {}).get("reporting_db", "data/reporting/reporting.db")
+    return generate_customer_con(month, config, reporting_db_path)
+
+
+def _generate_curated_revenue_report(month: str, config: dict) -> str:
+    if __package__ in {None, ""}:
+        from src.reports.generate_curated_revenue import generate_curated_revenue
+    else:
+        from .reports.generate_curated_revenue import generate_curated_revenue
+    reporting_db_path = config.get("paths", {}).get("reporting_db", "data/reporting/reporting.db")
+    return generate_curated_revenue(month, config, reporting_db_path)
+
+
+_REPORT_DISPATCH = {
+    "financial":       _generate_financial_report,
+    "customer_con":    _generate_customer_con_report,
+    "curated_revenue": _generate_curated_revenue_report,
+}
+
+
+def run_excel_report(
+    month: str,
+    config: dict | None = None,
+    refresh_db: bool = True,
+    run_version: int | None = None,
+    include: list[str] | None = None,
+) -> str | dict[str, str]:
+    """Generate one or more monthly Excel reports standalone (no full pipeline).
+
+    Parameters
+    ----------
+    include : list of report keys to generate. Choices: 'financial',
+        'customer_con', 'curated_revenue'. Defaults to ['financial'] for
+        backwards compatibility with previous callers.
+
+    When *include* has exactly one entry (default behavior), returns the path
+    to that report as a string. With multiple entries, returns a dict mapping
+    report key -> generated path (or error string prefixed with 'ERROR:').
+    """
+    config = _config_for_month(month, run_version=run_version)
+
+    if include is None:
+        include = ["financial"]
+    unknown = [r for r in include if r not in _REPORT_DISPATCH]
+    if unknown:
+        raise ValueError(
+            f"Unknown report(s): {unknown}. Choose from {list(_REPORT_DISPATCH)}."
+        )
+
+    if refresh_db:
+        try:
+            from src.reporting_db import build_reporting_db
+            build_reporting_db(config, include_months=[month])
+        except Exception as exc:  # noqa: BLE001
+            print(f"  [report] reporting.db refresh failed: {exc}")
+
+    results: dict[str, str] = {}
+    for key in include:
+        print(f"  [report] Generating '{key}'…")
+        try:
+            results[key] = _REPORT_DISPATCH[key](month, config)
+            print(f"  [report] {key}: {results[key]}")
+        except Exception as exc:  # noqa: BLE001 — surface per-report failures, continue
+            err = f"ERROR: {type(exc).__name__}: {exc}"
+            results[key] = err
+            print(f"  [report] {key} FAILED — {err}")
+
+    if len(include) == 1:
+        only = results[include[0]]
+        if only.startswith("ERROR:"):
+            raise RuntimeError(only)
+        return only
+    return results
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate monthly Excel financial report from exported CSV files.")
     parser.add_argument("--month", required=True, help="Month to report in YYYY-MM format.")
     parser.add_argument("--version", type=int, default=None, help="Pin a specific run version (default: latest existing).")
     parser.add_argument("--no-db-refresh", action="store_true", help="Skip rebuilding reporting.db for this month.")
+    parser.add_argument(
+        "--include",
+        action="append",
+        choices=list(AVAILABLE_REPORTS),
+        help="Which report(s) to generate. Repeatable; defaults to financial only.",
+    )
     args = parser.parse_args(argv)
 
     try:
-        report_path = run_excel_report(
+        result = run_excel_report(
             args.month,
             refresh_db=not args.no_db_refresh,
             run_version=args.version,
+            include=args.include,
         )
     except (ConfigError, ValueError, FileNotFoundError) as exc:
         print(str(exc))
         return 1
 
-    print(f"Report generated: {report_path}")
+    if isinstance(result, dict):
+        print("Reports generated:")
+        for key, path in result.items():
+            print(f"  {key}: {path}")
+        any_failed = any(str(p).startswith("ERROR:") for p in result.values())
+        return 1 if any_failed else 0
+    print(f"Report generated: {result}")
     return 0
 
 

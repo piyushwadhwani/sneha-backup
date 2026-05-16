@@ -891,17 +891,35 @@ def _cmd_rerun(month: str) -> None:
               help="Pin a specific run version (default: latest existing).")
 @click.option("--no-db-refresh", is_flag=True, default=False,
               help="Skip rebuilding reporting.db for this month.")
-def _cmd_report(month: str, run_version: "int | None", no_db_refresh: bool) -> None:
-    """Generate the monthly Excel report standalone (no full pipeline)."""
+@click.option("--include", "includes", multiple=True,
+              type=click.Choice(["financial", "customer_con", "curated_revenue"]),
+              help="Which report(s) to generate. Repeatable; defaults to financial only.")
+def _cmd_report(month: str, run_version: "int | None", no_db_refresh: bool,
+                includes: tuple[str, ...]) -> None:
+    """Generate one or more monthly Excel reports (no full pipeline)."""
     from src.report import run_excel_report
 
+    include_list = list(includes) if includes else None
     try:
-        report_path = run_excel_report(
+        result = run_excel_report(
             month,
             refresh_db=not no_db_refresh,
             run_version=run_version,
+            include=include_list,
         )
-        print(Fore.GREEN + f"Report generated: {report_path}")
+        if isinstance(result, dict):
+            any_failed = False
+            print(Fore.GREEN + "Reports:")
+            for key, path in result.items():
+                if str(path).startswith("ERROR:"):
+                    any_failed = True
+                    print(Fore.RED + f"  {key}: {path}")
+                else:
+                    print(Fore.GREEN + f"  {key}: {path}")
+            if any_failed:
+                sys.exit(1)
+        else:
+            print(Fore.GREEN + f"Report generated: {result}")
     except (ConfigError, ValueError, FileNotFoundError) as exc:
         print(Fore.RED + f"Error: {exc}")
         sys.exit(1)

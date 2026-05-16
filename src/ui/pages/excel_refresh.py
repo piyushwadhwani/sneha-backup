@@ -120,38 +120,75 @@ def render(config: dict[str, Any]) -> None:
         )
 
     st.caption(
-        f"**Report sheets** sourced from CSVs: Revenue Summary, Revenue by Customer, "
+        f"**Financial Report** sheets sourced from CSVs: Revenue Summary, Revenue by Customer, "
         f"Revenue by Product, Order Backlog, GL Summary, YTD Revenue, YTD by Customer."
     )
     st.caption(
-        "**Additional sheets** sourced from `reporting.db`: DB Trend, DB YTD Revenue, "
+        "**Financial Report** additional sheets sourced from `reporting.db`: DB Trend, DB YTD Revenue, "
         "DB YTD by Customer, DB Item Cost Coverage."
     )
 
     st.divider()
 
     # ------------------------------------------------------------------ #
-    # 2. Run
+    # 2. Select reports
     # ------------------------------------------------------------------ #
-    st.subheader("2. Run")
+    st.subheader("2. Select reports to refresh")
+
+    report_options = [
+        ("financial",       "Financial Report",  f"financial_report_{year}_{month_num}_v{version_choice}.xlsx"),
+        ("customer_con",    "Customer CON",      f"customer_con_{year}_{month_num}_v{version_choice}.xlsx"),
+        ("curated_revenue", "Curated Revenue",   f"curated_revenue_{year}_{month_num}_v{version_choice}.xlsx"),
+    ]
+
+    sel_cols = st.columns(len(report_options))
+    selected_reports: list[str] = []
+    for col, (key, label, filename) in zip(sel_cols, report_options):
+        with col:
+            checked = st.checkbox(
+                label,
+                value=True,
+                key=f"report_select_{key}",
+                help=f"Outputs `{filename}`",
+            )
+            if checked:
+                selected_reports.append(key)
+
+    st.divider()
+
+    # ------------------------------------------------------------------ #
+    # 3. Run
+    # ------------------------------------------------------------------ #
+    st.subheader("3. Run")
 
     run_col, db_col = st.columns([2, 1])
     with run_col:
+        gen_label = (
+            f"Generate {len(selected_reports)} selected report"
+            f"{'s' if len(selected_reports) != 1 else ''} for {month} (v{version_choice})"
+        )
         if st.button(
-            f"Generate report for {month} (v{version_choice})",
+            gen_label,
             type="primary",
             use_container_width=True,
+            disabled=not selected_reports,
         ):
-            with st.spinner(f"Generating financial_report_{year}_{month_num}_v{version_choice}.xlsx…"):
+            spinner_msg = (
+                f"Generating {len(selected_reports)} report(s) for {year}-{month_num} v{version_choice}…"
+            )
+            with st.spinner(spinner_msg):
                 result = runner.run_excel_refresh(
                     month,
+                    selected_reports=selected_reports,
                     run_version=version_choice,
                     refresh_db=refresh_db,
                 )
             show_pipeline_result(result)
             if result.success:
-                st.success("Report generated. Scroll down to download.")
-                # Force a rerun so the downloads list reflects the new file.
+                st.success(
+                    f"Generated {len(selected_reports)} report(s). Scroll down to download."
+                )
+                # Force a rerun so the downloads list reflects the new files.
                 st.rerun()
 
     with db_col:
@@ -164,9 +201,9 @@ def render(config: dict[str, Any]) -> None:
     st.divider()
 
     # ------------------------------------------------------------------ #
-    # 3. Download
+    # 4. Download
     # ------------------------------------------------------------------ #
-    st.subheader("3. Generated reports")
+    st.subheader("4. Generated reports")
 
     version_dir = output_month_dir / f"v{version_choice}"
     xlsx_files = sorted(version_dir.glob("*.xlsx"), key=lambda p: p.stat().st_mtime, reverse=True) \
