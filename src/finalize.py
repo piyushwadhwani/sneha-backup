@@ -24,6 +24,37 @@ class FinalizeError(Exception):
     pass
 
 
+def run_clear_finalize(month: str, config: dict) -> dict:
+    """
+    Remove finalized data for a month, reverting it to un-finalized state.
+    The curated output in data/curated/ is NOT affected.
+    """
+    paths = config["paths"]
+    fin_dir = Path(paths["finalized_month_dir"])
+
+    if not fin_dir.exists():
+        raise FinalizeError(
+            f"Month {month} is not finalized — no directory found at {fin_dir}."
+        )
+
+    # On Unix, unlock read-only permissions set by run_finalize before deletion
+    if os.name != "nt":
+        for p in sorted(fin_dir.rglob("*"), reverse=True):
+            try:
+                p.chmod(0o755)
+            except OSError:
+                pass
+        try:
+            fin_dir.chmod(0o755)
+        except OSError:
+            pass
+
+    file_count = sum(1 for p in fin_dir.rglob("*") if p.is_file())
+    shutil.rmtree(fin_dir)
+    print(f"Cleared finalization for {month}: removed {fin_dir} ({file_count} file(s)).")
+    return {"month": month, "cleared_dir": str(fin_dir), "files_removed": file_count}
+
+
 @dataclass
 class FinalizeResult:
     status: str          # 'finalized' | 'cancelled'
@@ -70,7 +101,9 @@ def run_finalize(month: str, config: dict, force: bool = False) -> FinalizeResul
                 n = int(vdir.name[1:])
             except ValueError:
                 continue
-            if (vdir / "report_meta.json").exists() and n > latest_version:
+            # Check for curated parquets (report_meta.json is written to the output
+        # dir, not the curated dir, so it can't be used as the presence indicator)
+        if any((vdir / p).is_file() for p in _MONTHLY_PARQUETS) and n > latest_version:
                 latest_version = n
                 source_dir = vdir
 

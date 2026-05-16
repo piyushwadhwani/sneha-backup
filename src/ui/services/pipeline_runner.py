@@ -149,7 +149,14 @@ class PipelineRunner:
     def run_finalize(self, month: str, dry_run: bool = False) -> PipelineResult:
         if dry_run:
             return _dry_run_result("finalize")
-        return _run_cli(["finalize", "--month", month], timeout=120)
+        # --force: UI handles confirmation; without it the subprocess blocks on input()
+        return _run_cli(["finalize", "--month", month, "--force"], timeout=120)
+
+    def run_clear_finalize(self, month: str, dry_run: bool = False) -> PipelineResult:
+        if dry_run:
+            return _dry_run_result("unfinalize")
+        # --yes: UI handles confirmation
+        return _run_cli(["unfinalize", "--month", month, "--yes"], timeout=60)
 
     def run_excel_refresh(
         self,

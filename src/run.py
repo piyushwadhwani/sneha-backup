@@ -17,7 +17,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from src.config_loader import ConfigError, load_settings
     from src.export import run_export
-    from src.finalize import FinalizeError, run_finalize
+    from src.finalize import FinalizeError, run_clear_finalize, run_finalize
     from src.manifest import write_manifest
     from src.promote import PromoteError, run_promote
     from src.report import run_report
@@ -36,7 +36,7 @@ if __package__ in {None, ""}:
 else:
     from .config_loader import ConfigError, load_settings
     from .export import run_export
-    from .finalize import FinalizeError, run_finalize
+    from .finalize import FinalizeError, run_clear_finalize, run_finalize
     from .manifest import write_manifest
     from .promote import PromoteError, run_promote
     from .report import run_report
@@ -834,6 +834,33 @@ def _cmd_finalize(month: str, force: bool) -> None:
         sys.exit(1)
 
 
+@cli.command(name="unfinalize")
+@click.option("--month", required=True, help="Report month in YYYY-MM format.")
+@click.option("--yes", "confirmed", is_flag=True, default=False, help="Skip confirmation prompt.")
+def _cmd_unfinalize(month: str, confirmed: bool) -> None:
+    """Remove finalized data for a month, reverting it to un-finalized state."""
+    try:
+        config = load_settings()
+        config["month"] = month
+        if not confirmed:
+            fin_dir = config["paths"]["finalized_month_dir"]
+            answer = input(
+                f"This will delete {fin_dir}. Continue? (yes/no): "
+            ).strip().lower()
+            if answer != "yes":
+                print("Cancelled.")
+                return
+        result = run_clear_finalize(month, config)
+        print(Fore.GREEN + f"Finalization cleared for {month} ({result['files_removed']} file(s) removed).")
+        print(Fore.YELLOW + "Rebuild the reporting DB to reflect this change: python src/run.py rebuild-db")
+    except FinalizeError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+    except ConfigError as exc:
+        print(Fore.RED + f"Error: {exc}")
+        sys.exit(1)
+
+
 @cli.command(name="rerun")
 @click.option("--month", required=True, help="Report month in YYYY-MM format.")
 def _cmd_rerun(month: str) -> None:
@@ -1032,6 +1059,7 @@ def main(argv: "list[str] | None" = None) -> int:
         "download",
         "promote",
         "finalize",
+        "unfinalize",
         "rerun",
         "status",
         "menu",

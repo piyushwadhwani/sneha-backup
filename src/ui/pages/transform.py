@@ -76,14 +76,25 @@ def render(config: dict[str, Any]) -> None:
     if not month:
         st.warning("Select a reporting month first.")
     else:
+        has_curated = _has_curated_output(config)
+        is_fin = _is_month_finalized(config)
+
+        if is_fin:
+            st.info(f"Month **{month}** is already finalized. Clicking Finalize will re-finalize from the latest curated run.")
+        if not has_curated:
+            st.warning(
+                f"No curated pipeline output detected for **{month}** — "
+                "if the full pipeline hasn't been run yet, finalize will fail."
+            )
+
         if not st.session_state.get("finalize_confirm"):
             if st.button("Finalize Month", key="finalize_btn"):
                 st.session_state["finalize_confirm"] = True
                 st.rerun()
         else:
+            extra = " This will overwrite existing finalized data." if is_fin else ""
             st.warning(
-                f"This will mark **{month}** as finalized and copy curated output to "
-                f"`data/finalized/`. This cannot be undone automatically."
+                f"Copy curated output for **{month}** to `data/finalized/`.{extra}"
             )
             c1, c2 = st.columns(2)
             if c1.button("Yes, finalize", type="primary", key="finalize_yes"):
@@ -92,10 +103,54 @@ def render(config: dict[str, Any]) -> None:
                     result = runner.run_finalize(month, dry_run=dry_run_fin)
                 show_pipeline_result(result)
                 if result.success:
-                    st.success(f"Month {month} finalized. Remember to rebuild the Reporting DB below.")
+                    st.success(f"Month {month} finalized. Reporting DB was rebuilt automatically.")
             if c2.button("Cancel", key="finalize_cancel"):
                 st.session_state["finalize_confirm"] = False
                 st.rerun()
+
+    st.divider()
+
+    # ------------------------------------------------------------------ #
+    # Clear Finalization
+    # ------------------------------------------------------------------ #
+    st.subheader("Clear Finalization")
+    st.caption(
+        "Removes finalized data for a month, reverting it to un-finalized state. "
+        "Use this when you need to re-run and re-finalize with corrected data. "
+        "The curated pipeline output in `data/curated/` is **not** affected."
+    )
+
+    if not month:
+        st.warning("Select a reporting month first.")
+    else:
+        is_fin_clr = _is_month_finalized(config)
+        if not is_fin_clr:
+            st.info(f"Month **{month}** is not currently finalized — nothing to clear.")
+        else:
+            fin_dir = paths.get("finalized_month_dir", f"data/finalized/{month.replace('-', '/')}")
+            if not st.session_state.get("clear_fin_confirm"):
+                if st.button("Clear Finalization", key="clear_fin_btn"):
+                    st.session_state["clear_fin_confirm"] = True
+                    st.rerun()
+            else:
+                st.error(
+                    f"This will **permanently delete** `{fin_dir}`. "
+                    "The month will return to un-finalized state."
+                )
+                c1, c2 = st.columns(2)
+                if c1.button("Yes, clear finalization", type="primary", key="clear_fin_yes"):
+                    st.session_state["clear_fin_confirm"] = False
+                    with st.spinner(f"Clearing finalization for {month}…"):
+                        result = runner.run_clear_finalize(month)
+                    show_pipeline_result(result)
+                    if result.success:
+                        st.warning(
+                            f"Finalization cleared for {month}. "
+                            "Use **Rebuild** in the Reporting Database section below to update the DB."
+                        )
+                if c2.button("Cancel", key="clear_fin_cancel"):
+                    st.session_state["clear_fin_confirm"] = False
+                    st.rerun()
 
     st.divider()
 
@@ -105,8 +160,8 @@ def render(config: dict[str, Any]) -> None:
     st.subheader("Reporting Database (YTD)")
     st.caption(
         "Builds `data/reporting/reporting.db` from finalized months (and curated fallback). "
-        "Use **Rebuild** to recreate from scratch, or **Update this month** for an incremental refresh "
-        "after running or finalizing a single month."
+        "Use **Full Rebuild** to recreate from scratch, or **Update this month** for an incremental "
+        "refresh after running or finalizing a single month."
     )
 
     _show_reporting_db_section(config, paths)
@@ -118,6 +173,47 @@ def render(config: dict[str, Any]) -> None:
     # ------------------------------------------------------------------ #
     st.subheader("DuckDB Table Inspector")
     _inspect_duckdb(config, paths)
+
+
+# ── Pre-check helpers ─────────────────────────────────────────────────────────
+
+_CURATED_PARQUETS = ("mart_sqldb.parquet", "curated_revenue.parquet", "curated_backlog.parquet")
+
+
+def _has_curated_output(config: dict) -> bool:
+    """Return True if the selected month has at least one curated pipeline run with parquet output."""
+    month = config.get("month", "")
+    if not month:
+        return False
+    paths = config.get("paths", {})
+    year, month_num = month.split("-")
+    curated_root = Path(paths.get("curated_root", "data/curated"))
+    if not curated_root.is_absolute():
+        from src.ui.services.config_service import get_project_root
+        curated_root = get_project_root() / curated_root
+    month_dir = curated_root / year / month_num
+    if not month_dir.exists():
+        return False
+    try:
+        return any(
+            any((vdir / p).is_file() for p in _CURATED_PARQUETS)
+            for vdir in month_dir.iterdir()
+            if vdir.is_dir() and vdir.name.startswith("v")
+        )
+    except OSError:
+        return False
+
+
+def _is_month_finalized(config: dict) -> bool:
+    """Return True if the selected month has finalized data (finalized_meta.json exists)."""
+    fin_dir = config.get("paths", {}).get("finalized_month_dir", "")
+    if not fin_dir:
+        return False
+    p = Path(fin_dir)
+    if not p.is_absolute():
+        from src.ui.services.config_service import get_project_root
+        p = get_project_root() / p
+    return (p / "finalized_meta.json").exists()
 
 
 # ── Reporting DB section ──────────────────────────────────────────────────────
@@ -158,7 +254,7 @@ def _show_reporting_db_section(config: dict[str, Any], paths: dict) -> None:
             st.warning(f"Could not read reporting.db: {exc}")
     else:
         st.warning(
-            "**reporting.db not found.** Click **Rebuild** to create it from all available months."
+            "**reporting.db not found.** Click **Full Rebuild** to create it from all available months."
         )
 
     month = config.get("month", "")
@@ -166,7 +262,11 @@ def _show_reporting_db_section(config: dict[str, Any], paths: dict) -> None:
     c1, c2, c3 = st.columns(3)
 
     with c1:
-        if st.button("🔨 Full Rebuild", use_container_width=True, help="Delete and recreate reporting.db from all months (ytd_start → report month)."):
+        if st.button(
+            "🔨 Full Rebuild",
+            use_container_width=True,
+            help="Delete and recreate reporting.db from all months (ytd_start → report month).",
+        ):
             with st.spinner("Rebuilding reporting.db from scratch…"):
                 try:
                     from src.reporting_db import build_reporting_db
@@ -178,7 +278,10 @@ def _show_reporting_db_section(config: dict[str, Any], paths: dict) -> None:
                     st.error(f"Rebuild failed: {exc}")
 
     with c2:
-        help_text = f"Re-insert only {month} into the existing DB (or build fresh if DB missing)." if month else "Select a month first."
+        help_text = (
+            f"Re-insert only {month} into the existing DB (or build fresh if DB missing)."
+            if month else "Select a month first."
+        )
         if st.button(
             f"🔄 Update {month or '—'} only",
             use_container_width=True,
@@ -216,7 +319,11 @@ def _inspect_duckdb(config: dict[str, Any], paths: dict) -> None:
         value=default_search,
         help="Absolute path or relative to project root. Searches recursively.",
     )
-    search_root = Path(search_root_input) if Path(search_root_input).is_absolute() else PROJECT_ROOT / search_root_input
+    search_root = (
+        Path(search_root_input)
+        if Path(search_root_input).is_absolute()
+        else PROJECT_ROOT / search_root_input
+    )
 
     db_files: list[Path] = []
     if search_root.exists():
