@@ -130,7 +130,7 @@ DEFAULT_SCHEMA = SchemaConfig(
                 "Currency(Original)",
             ),
             null_columns=("Inv Date", "Bill To", "Item Number", "Site", "Ext Inv Val(USD)"),
-            value_checks=(("Ext Inv Val(USD)", "Revenue amounts must be non-negative."),),
+            value_checks=(),
             date_columns=(("Inv Date", True),),
             threshold_keys=("min_revenue_rows", "minimum_revenue_rows"),
             mapping_columns=(

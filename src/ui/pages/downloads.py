@@ -56,6 +56,14 @@ def render(config: dict[str, Any]) -> None:
         dry_run = st.checkbox("Dry run (no files downloaded)", value=False)
         headless = st.checkbox("Headless browser", value=True,
                                help="Run Playwright browser without visible window.")
+        timeout_mins = st.number_input(
+            "Timeout (minutes)",
+            min_value=5,
+            max_value=60,
+            value=20,
+            step=5,
+            help="How long to wait before giving up on a download. Increase for slow QAD connections.",
+        )
 
     if not month:
         st.warning("No reporting month selected. Set one in the sidebar.")
@@ -69,7 +77,7 @@ def render(config: dict[str, Any]) -> None:
     if st.button("Start Download", type="primary", disabled=not month):
         jobs = selected if selected else None
         with st.spinner(f"Downloading for {month}… (this may take several minutes)"):
-            result = runner.run_downloads(month, selected_jobs=jobs, dry_run=dry_run)
+            result = runner.run_downloads(month, selected_jobs=jobs, dry_run=dry_run, timeout=int(timeout_mins * 60))
         show_pipeline_result(result)
 
         if result.success:

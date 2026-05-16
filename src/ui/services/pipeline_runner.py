@@ -100,6 +100,7 @@ class PipelineRunner:
         month: str,
         selected_jobs: list[str] | None = None,
         dry_run: bool = False,
+        timeout: int = 1200,
     ) -> PipelineResult:
         if dry_run:
             return _dry_run_result("download")
@@ -107,7 +108,7 @@ class PipelineRunner:
         if selected_jobs:
             for job in selected_jobs:
                 args += ["--file", job]
-        return _run_cli(args, timeout=600)
+        return _run_cli(args, timeout=timeout)
 
     def run_promote(self, month: str, dry_run: bool = False) -> PipelineResult:
         if dry_run:
