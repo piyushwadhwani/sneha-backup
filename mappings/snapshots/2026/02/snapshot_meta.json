@@ -1,0 +1,37 @@
+{
+  "month": "2026-02",
+  "snapshot_timestamp": "2026-05-16T10:24:02",
+  "created_by": "pipeline_snapshot",
+  "files": {
+    "customer_mapping.xlsx": {
+      "sha256": "942f3cbc248d952bcecf0e02683d767931dcf1f2efecf84343bb22aed4579916",
+      "size_bytes": 5539,
+      "rows": 10
+    },
+    "account_mapping.xlsx": {
+      "sha256": "3c8e70171d5382e627da3319efd6df41faa15b915abbdb4c6c4594320d96ff32",
+      "size_bytes": 5557,
+      "rows": 12
+    },
+    "item_mapping.xlsx": {
+      "sha256": "b5054e6b9b5c0ad0f555285c5af2aaa401fb1a222a0cb1dd5f90528a1a68bccf",
+      "size_bytes": 5442,
+      "rows": 8
+    },
+    "ItemGroupMapping.xlsx": {
+      "sha256": "fd1b5bd7188253ef5d630d19c1e1bbf10085a7475f14c04739d285b292662ece",
+      "size_bytes": 10456,
+      "rows": 44
+    },
+    "BillToExclude.xlsx": {
+      "sha256": "da6d435aa3418e4bcab0aeab797255279c6302269cbc101925a95d1c4e2e3110",
+      "size_bytes": 10112,
+      "rows": 19
+    },
+    "CustTypeMapping.xlsx": {
+      "sha256": "ec9b80d80017e28de05e8eb19ebeea3c8ecb79ea86af24665499dbd835abedf7",
+      "size_bytes": 9776,
+      "rows": 4
+    }
+  }
+}
