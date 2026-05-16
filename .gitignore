@@ -44,5 +44,5 @@ runtime/browser-profiles/
 **/code.zip
 temp/**
 temp/
+!mappings/snapshots/**/*.json/**
 mappings/snapshots/
-!mappings/snapshots/**/*.json
