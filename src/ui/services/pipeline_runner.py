@@ -1,0 +1,202 @@
+"""
+Pipeline runner service.
+
+All pipeline steps are executed via subprocess against the existing CLI
+(src/run.py) so that:
+  - Playwright/DuckDB/SQLMesh run in their own process
+  - stdout/stderr is captured cleanly for display in the UI
+  - No risk of interfering with Streamlit's event loop
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+_RUN_PY = str(PROJECT_ROOT / "src" / "run.py")
+_PYTHON = sys.executable
+
+
+@dataclass
+class PipelineResult:
+    step_name: str
+    success: bool
+    started_at: datetime
+    ended_at: datetime
+    elapsed_seconds: float
+    stdout: str = ""
+    stderr: str = ""
+    output_paths: list[Path] = field(default_factory=list)
+    error_message: str | None = None
+
+    @property
+    def combined_output(self) -> str:
+        parts = []
+        if self.stdout:
+            parts.append(self.stdout)
+        if self.stderr:
+            parts.append("--- stderr ---\n" + self.stderr)
+        return "\n".join(parts).strip()
+
+
+def _run_cli(args: list[str], timeout: int = 600) -> PipelineResult:
+    """Run src/run.py with the given args and return a PipelineResult."""
+    step_name = args[0] if args else "unknown"
+    started = datetime.now()
+    t0 = time.time()
+    try:
+        proc = subprocess.run(
+            [_PYTHON, _RUN_PY] + args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(PROJECT_ROOT),
+            timeout=timeout,
+        )
+        elapsed = time.time() - t0
+        ended = datetime.now()
+        success = proc.returncode == 0
+        return PipelineResult(
+            step_name=step_name,
+            success=success,
+            started_at=started,
+            ended_at=ended,
+            elapsed_seconds=round(elapsed, 1),
+            stdout=proc.stdout or "",
+            stderr=proc.stderr or "",
+            error_message=None if success else f"Exit code {proc.returncode}",
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.time() - t0
+        return PipelineResult(
+            step_name=step_name,
+            success=False,
+            started_at=started,
+            ended_at=datetime.now(),
+            elapsed_seconds=round(elapsed, 1),
+            error_message=f"Timed out after {timeout}s",
+        )
+    except Exception as exc:
+        elapsed = time.time() - t0
+        return PipelineResult(
+            step_name=step_name,
+            success=False,
+            started_at=started,
+            ended_at=datetime.now(),
+            elapsed_seconds=round(elapsed, 1),
+            error_message=str(exc),
+        )
+
+
+class PipelineRunner:
+    def run_downloads(
+        self,
+        month: str,
+        selected_jobs: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> PipelineResult:
+        if dry_run:
+            return _dry_run_result("download")
+        args = ["download", "--month", month]
+        if selected_jobs:
+            for job in selected_jobs:
+                args += ["--file", job]
+        return _run_cli(args, timeout=600)
+
+    def run_promote(self, month: str, dry_run: bool = False) -> PipelineResult:
+        if dry_run:
+            return _dry_run_result("promote")
+        return _run_cli(["promote", "--month", month, "--force"], timeout=120)
+
+    def run_pipeline(
+        self,
+        month: str,
+        skip_snapshot: bool = False,
+        dry_run: bool = False,
+    ) -> PipelineResult:
+        if dry_run:
+            return _dry_run_result("run")
+        args = ["run", "--month", month]
+        if skip_snapshot:
+            args.append("--skip-snapshot")
+        return _run_cli(args, timeout=900)
+
+    def run_transform(self, month: str, dry_run: bool = False) -> PipelineResult:
+        """Run pipeline without the snapshot/validate/report steps via rerun."""
+        if dry_run:
+            return _dry_run_result("rerun")
+        return _run_cli(["rerun", "--month", month], timeout=900)
+
+    def run_validation(self, month: str) -> PipelineResult:
+        return _run_cli(["validate", "--month", month], timeout=120)
+
+    def run_snapshot(self, month: str) -> PipelineResult:
+        return _run_cli(["snapshot", "--month", month], timeout=120)
+
+    def run_finalize(self, month: str, dry_run: bool = False) -> PipelineResult:
+        if dry_run:
+            return _dry_run_result("finalize")
+        return _run_cli(["finalize", "--month", month], timeout=120)
+
+    def run_excel_refresh(
+        self,
+        month: str,
+        selected_reports: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> PipelineResult:
+        """
+        TODO: Connect to run_report() when a standalone CLI command is available.
+        Currently the report step is embedded in the full pipeline run.
+        """
+        if dry_run:
+            return _dry_run_result("excel_refresh")
+        return PipelineResult(
+            step_name="excel_refresh",
+            success=False,
+            started_at=datetime.now(),
+            ended_at=datetime.now(),
+            elapsed_seconds=0.0,
+            error_message=(
+                "Standalone Excel refresh is not yet available as a separate CLI command. "
+                "Run the full pipeline instead (Run > Full Pipeline)."
+            ),
+        )
+
+    def run_anonymization(
+        self,
+        month: str,
+        source_dir: str | None = None,
+        overwrite: bool = False,
+        dry_run: bool = False,
+    ) -> PipelineResult:
+        if dry_run:
+            return _dry_run_result("anonymize")
+        args = ["anonymize", "--month", month]
+        if source_dir:
+            args += ["--source", source_dir]
+        if overwrite:
+            args.append("--overwrite")
+        return _run_cli(args, timeout=300)
+
+    def validate_config(self, settings_path: str = "config/settings.xlsx") -> PipelineResult:
+        return _run_cli(["config", "validate", "--file", settings_path], timeout=30)
+
+    def show_config(self, settings_path: str = "config/settings.xlsx") -> PipelineResult:
+        return _run_cli(["config", "show", "--file", settings_path], timeout=30)
+
+
+def _dry_run_result(step: str) -> PipelineResult:
+    return PipelineResult(
+        step_name=step,
+        success=True,
+        started_at=datetime.now(),
+        ended_at=datetime.now(),
+        elapsed_seconds=0.0,
+        stdout=f"[DRY RUN] Would execute: {step}. No files were modified.",
+    )

@@ -10,3 +10,4 @@ fastexcel
 xlsxwriter
 sqlmesh[lsp]
 sqlmesh[web]
+streamlit>=1.35.0
