@@ -76,6 +76,7 @@ st.markdown(
       .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
       section[data-testid="stSidebar"] { min-width: 260px; }
       h3 { margin-top: 0.5rem; }
+      [data-testid="stSidebarNav"] { display: none; }
     </style>
     """,
     unsafe_allow_html=True,
