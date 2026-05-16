@@ -25,11 +25,14 @@ if __package__ in {None, ""}:
     from src.utils import format_table, list_finalized_months, setup_logger
     from src.validate import ValidationFailedError, ValidationRunner
     
-    # Try SQLMesh first; fall back to transform.py if needed
     try:
         from src.run_sqlmesh import run_sqlmesh_transform as run_transform
-    except ImportError:
-        from src.transform import run_transform
+    except ImportError as _sqlmesh_err:
+        def run_transform(month, config):  # type: ignore[misc]
+            raise RuntimeError(
+                f"SQLMesh or its dependencies are not installed: {_sqlmesh_err}\n"
+                "Run: pip install -r requirements.txt"
+            )
 else:
     from .config_loader import ConfigError, load_settings
     from .export import run_export
@@ -40,12 +43,15 @@ else:
     from .snapshot import SnapshotExistsError, run_snapshot
     from .utils import format_table, list_finalized_months, setup_logger
     from .validate import ValidationFailedError, ValidationRunner
-    
-    # Try SQLMesh first; fall back to transform.py if needed
+
     try:
         from .run_sqlmesh import run_sqlmesh_transform as run_transform
-    except ImportError:
-        from .transform import run_transform
+    except ImportError as _sqlmesh_err:
+        def run_transform(month, config):  # type: ignore[misc]
+            raise RuntimeError(
+                f"SQLMesh or its dependencies are not installed: {_sqlmesh_err}\n"
+                "Run: pip install -r requirements.txt"
+            )
 
 init(autoreset=True)
 

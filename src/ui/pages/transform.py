@@ -109,13 +109,21 @@ def _inspect_duckdb(config: dict[str, Any], paths: dict) -> None:
             db_files.extend(Path(d).rglob("*.db"))
             db_files.extend(Path(d).rglob("*.duckdb"))
 
-    db_files = sorted(set(db_files))
+    # Resolve all paths to absolute so relative_to() works on any platform /
+    # working directory (including OneDrive paths with spaces).
+    db_files = sorted({f.resolve() for f in db_files})
 
     if not db_files:
         st.info("No DuckDB database files found under the data directories.")
         return
 
-    db_options = {str(f.relative_to(PROJECT_ROOT)): str(f) for f in db_files}
+    def _display_label(f: Path) -> str:
+        try:
+            return str(f.relative_to(PROJECT_ROOT))
+        except ValueError:
+            return str(f)
+
+    db_options = {_display_label(f): str(f) for f in db_files}
     selected_db_label = st.selectbox("Select DuckDB file", list(db_options.keys()))
     selected_db = db_options[selected_db_label]
 

@@ -18,12 +18,12 @@ Flow
 4. Open the resulting DuckDB file and create compatibility views in the
    default schema so export.py can access curated tables by plain name.
 5. Build and return a TransformResult compatible with export.py.
-6. Build cumulative (YTD) tables using the shared logic in transform.py.
+6. Build cumulative (YTD) tables using the shared logic in transform_utils.py.
 
 Compatibility
 -------------
 The returned TransformResult is identical in structure to what transform.py
-returns, so export.py and report.py need no changes.
+previously returned, so export.py and report.py need no changes.
 
 Environment variables / config
 -------------------------------
@@ -58,26 +58,24 @@ sys.modules.setdefault("sqlmesh.magics", _magics_stub)
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from src.config_loader import load_settings
-    from src.transform import (
+    from src.transform_utils import (
         TransformResult,
         _coalesce_sum,
         _collect_unmapped_warnings,
         _register_table,
         _register_view,
         _safe_identifier,
-        build_cumulative_tables,
     )
     from src.prepare_data import prepare as prepare_data
 else:
     from .config_loader import load_settings
-    from .transform import (
+    from .transform_utils import (
         TransformResult,
         _coalesce_sum,
         _collect_unmapped_warnings,
         _register_table,
         _register_view,
         _safe_identifier,
-        build_cumulative_tables,
     )
     from .prepare_data import prepare as prepare_data
 

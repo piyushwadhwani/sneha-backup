@@ -91,7 +91,17 @@ def render(config: dict[str, Any]) -> None:
         if not db_files:
             st.info("No DuckDB database files found.")
         else:
-            db_options = {str(f.relative_to(PROJECT_ROOT)): str(f) for f in db_files}
+            # Resolve to absolute before relative_to() — avoids ValueError when
+            # a search_dir was relative (e.g. "data/transform" without a cwd guarantee).
+            db_files = sorted({f.resolve() for f in db_files})
+
+            def _label(f: Path) -> str:
+                try:
+                    return str(f.relative_to(PROJECT_ROOT))
+                except ValueError:
+                    return str(f)
+
+            db_options = {_label(f): str(f) for f in db_files}
             sel_label = st.selectbox("Database", list(db_options.keys()), key="adv_db")
             sel_path = db_options[sel_label]
 
