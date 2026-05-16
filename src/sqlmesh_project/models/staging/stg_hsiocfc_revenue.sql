@@ -14,7 +14,7 @@ MODEL (
 
 WITH raw_revenue AS (
 SELECT
-  NULLIF(TRIM(CAST(inv_yyyymm AS VARCHAR)),                  '') AS inv_yyyymm,
+  TRY_CAST(inv_yyyymm AS INTEGER)                              AS inv_yyyymm,
   NULLIF(TRIM(CAST(inv_date AS VARCHAR)),                    '') AS inv_date,
   NULLIF(TRIM(CAST(ord_yyyymm AS VARCHAR)),                  '') AS ord_yyyymm,
   NULLIF(TRIM(CAST(ord_date AS VARCHAR)),                    '') AS ord_date,
@@ -112,4 +112,5 @@ SELECT
   r.source_file
 FROM raw_revenue r
 LEFT JOIN reporting_automation.map_item_group m
-  ON UPPER(TRIM(r.item_group)) = UPPER(TRIM(m.pc));
+  ON UPPER(TRIM(r.item_group)) = UPPER(TRIM(m.pc))
+WHERE r.inv_yyyymm IS NOT NULL;

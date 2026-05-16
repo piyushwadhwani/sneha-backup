@@ -91,8 +91,19 @@ _SM_STATE_SCHEMA = "sqlmesh_state"
 
 # Tables that export.py expects to find in the connection.
 # curated_revenue is the stable export surface; it now selects from mart_sqldb.
-# mart_sqldb is registered separately so tooling can query it directly.
-_CURATED_TABLES = ["curated_revenue", "mart_sqldb"]
+# YTD tables are now built as SQLMesh models (curated_revenue_monthly / _ytd).
+_CURATED_TABLES = [
+    "curated_revenue",
+    "mart_sqldb",
+    "curated_revenue_monthly",
+    "curated_revenue_ytd",
+]
+
+_SUMMARY_VIEWS_YTD = [
+    "ytd_revenue_by_customer",
+    "ytd_revenue_by_product",
+    "ytd_revenue_by_month",
+]
 
 _CURATED_REVENUE_EXCEL_SELECT = """
 SELECT
@@ -188,12 +199,26 @@ def _sqlmesh_available() -> bool:
 def _build_sm_variables(month: str, config: dict, prepared_dir: Path) -> dict[str, Any]:
     """Build the SQLMesh variable dict from the pipeline config."""
     transform_cfg = config.get("transform", {})
+
+    # YTD accumulation variables used by @ytd_prior_months_union / @ytd_start_yyyymm
+    paths_cfg = config.get("paths", {})
+    finalized_root = str(Path(paths_cfg.get("finalized_root", "data/finalized")).resolve())
+    ytd_start_month = paths_cfg.get("ytd_start_month", f"{month[:4]}-01")
+    try:
+        sy, sm = int(ytd_start_month[:4]), int(ytd_start_month[5:7])
+        ytd_start_yyyymm = sy * 100 + sm
+    except (ValueError, IndexError):
+        ytd_start_yyyymm = int(month[:4]) * 100 + 1
+
     return {
         "report_month":       month,
         "fx_rate":            float(transform_cfg.get("fx_rate", 1.35)),
         "EXCEL_DATA_SHEET":   str(transform_cfg.get("excel_data_sheet", "Sheet1")),
         # Absolute base dir used by the @prepared_path macro in staging models
         "PREPARED_DATA_DIR":  str(prepared_dir.resolve()),
+        # YTD accumulation: absolute path to finalized/ and YYYYMM integer start
+        "FINALIZED_ROOT":     finalized_root,
+        "YTD_START_YYYYMM":   ytd_start_yyyymm,
     }
 
 
@@ -277,10 +302,11 @@ def _build_compatibility_views(con: duckdb.DuckDBPyConnection, result: Transform
 
 def _build_summary_views(con: duckdb.DuckDBPyConnection, result: TransformResult) -> None:
     """
-    Expose the monthly summary mart tables as plain-name views for export.py.
-    SQLMesh materialises these as reporting_automation.revenue_by_customer, etc.
+    Expose monthly and YTD summary mart views as plain-name views for export.py.
+    SQLMesh materialises these as reporting_automation.<name>.
     """
-    for view in _SUMMARY_VIEWS:
+    all_views = list(_SUMMARY_VIEWS) + list(_SUMMARY_VIEWS_YTD)
+    for view in all_views:
         qualified = f"{_SM_SCHEMA}.{view}"
         check_q = (
             "SELECT COUNT(*) FROM information_schema.tables "
@@ -577,188 +603,45 @@ def _compute_control_totals(con: duckdb.DuckDBPyConnection, result: TransformRes
 
 
 # ---------------------------------------------------------------------------
-# YTD revenue accumulation
+# YTD revenue — now handled by SQLMesh models, not Python
 # ---------------------------------------------------------------------------
+# curated_revenue_monthly (FULL model) and curated_revenue_ytd (VIEW model)
+# are built by SQLMesh via the @ytd_prior_months_union() and @ytd_start_yyyymm()
+# macros in macros/__init__.py.  FINALIZED_ROOT and YTD_START_YYYYMM are passed
+# as SQLMesh variables from _build_sm_variables().  No Python accumulation needed.
 
-def _build_revenue_ytd_tables(
-    con: duckdb.DuckDBPyConnection,
-    month: str,
-    config: dict,
-    result: TransformResult,
-) -> None:
-    """
-    Build curated_revenue_monthly (accumulated) and curated_revenue_ytd (view)
-    in the current month's DuckDB by unioning:
-      - finalized mart_sqldb.parquet files from prior months in the YTD range
-      - current month's reporting_automation.mart_sqldb
-
-    Incremental safety
-    ------------------
-    Prior months come from immutable finalized Parquets (data/finalized/YYYY/MM/).
-    The current month always comes from mart_sqldb rebuilt by SQLMesh — so re-running
-    the same month never duplicates rows; it simply replaces the current contribution.
-
-    Enable via config:  cumulative.revenue.enabled = true
-    YTD range from:     cumulative.revenue.ytd_start  (YYYY-MM, defaults to Jan of year)
-    """
-    cumulative_cfg = config.get("cumulative") or {}
-    revenue_cfg = cumulative_cfg.get("revenue") or {}
-    if not revenue_cfg.get("enabled", False):
-        return
-
+def _log_ytd_summary(con: duckdb.DuckDBPyConnection, month: str, result: TransformResult) -> None:
+    """Log YTD row counts and set control totals after SQLMesh has built the tables."""
     year, month_num_str = month.split("-")
-    year_int, month_int = int(year), int(month_num_str)
-    current_yyyymm_str = f"{year_int:04d}{month_int:02d}"  # e.g. "202604"
+    current_yyyymm = int(year) * 100 + int(month_num_str)
 
-    # YTD start defaults to January of the reporting year
-    ytd_start = revenue_cfg.get("ytd_start", f"{year}-01")
-    try:
-        sy, sm = int(ytd_start[:4]), int(ytd_start[5:7])
-    except (ValueError, IndexError):
-        sy, sm = year_int, 1
-    year_start_str = f"{sy:04d}{sm:02d}"  # e.g. "202601"
+    def _safe_query(sql: str, default=0):
+        try:
+            return con.execute(sql).fetchone()[0] or default
+        except Exception:
+            return default
 
-    finalized_root = Path(config["paths"]["finalized_root"])
+    monthly_rows = _safe_query(f"SELECT COUNT(*) FROM {_SM_SCHEMA}.curated_revenue_monthly")
+    ytd_rows     = _safe_query(f"SELECT COUNT(*) FROM {_SM_SCHEMA}.curated_revenue_ytd")
+    ytd_total    = float(_safe_query(
+        f"SELECT COALESCE(SUM(ext_inv_val), 0) FROM {_SM_SCHEMA}.curated_revenue_ytd"
+    ))
+    month_total  = float(_safe_query(
+        f"SELECT COALESCE(SUM(ext_inv_val), 0) FROM {_SM_SCHEMA}.mart_sqldb"
+    ))
 
-    print(f"  [ytd] Building YTD revenue tables ({year_start_str} → {current_yyyymm_str})...")
-
-    # --- Find finalized mart_sqldb.parquet files for prior months in YTD range ---
-    prior_paths: list[str] = []
-    missing_months: list[str] = []
-
-    y, m = sy, sm
-    while (y * 100 + m) < (year_int * 100 + month_int):
-        mart_path = finalized_root / f"{y:04d}" / f"{m:02d}" / "mart_sqldb.parquet"
-        if mart_path.is_file():
-            prior_paths.append(mart_path.as_posix())
-        else:
-            missing_months.append(f"{y:04d}-{m:02d}")
-        m += 1
-        if m > 12:
-            m, y = 1, y + 1
-
-    if missing_months:
+    # Warn if any NULL inv_yyyymm leaked through (staging filter should prevent this)
+    null_count = _safe_query(
+        f"SELECT COUNT(*) FROM {_SM_SCHEMA}.curated_revenue_monthly WHERE inv_yyyymm IS NULL"
+    )
+    if null_count > 0:
         result.warnings.append(
-            "YTD revenue: finalized mart_sqldb.parquet missing for: "
-            + ", ".join(missing_months)
-            + ". Run 'Finalize month' for those months to include them in YTD."
+            f"YTD: {null_count} rows have NULL inv_yyyymm in curated_revenue_monthly."
         )
 
-    # --- Verify mart_sqldb exists in current DuckDB ---
-    mart_exists = con.execute(
-        "SELECT COUNT(*) FROM information_schema.tables "
-        "WHERE table_schema = ? AND table_name = ?",
-        [_SM_SCHEMA, "mart_sqldb"],
-    ).fetchone()[0]
-    if not mart_exists:
-        result.warnings.append("YTD revenue: mart_sqldb not found — skipping YTD build.")
-        return
-
-    # --- Build curated_revenue_monthly ---
-    # Immutable prior months from finalized Parquets + current month from mart_sqldb.
-    # Drop/recreate each run — idempotent because prior months come from immutable files.
-    con.execute("DROP TABLE IF EXISTS curated_revenue_monthly")
-
-    current_select = f"SELECT * FROM {_SM_SCHEMA}.mart_sqldb"
-    if prior_paths:
-        parquet_list = "[" + ", ".join(f"'{p}'" for p in prior_paths) + "]"
-        con.execute(
-            f"""
-            CREATE TABLE curated_revenue_monthly AS
-            SELECT * FROM read_parquet({parquet_list})
-            UNION ALL
-            {current_select}
-            """
-        )
-    else:
-        con.execute(f"CREATE TABLE curated_revenue_monthly AS {current_select}")
-
-    _register_table(result, con, "curated_revenue_monthly")
-
-    # --- curated_revenue_ytd: year-range filter on the monthly table ---
-    # inv_yyyymm is VARCHAR (e.g. '202604') — string comparison is safe for YYYYMM format.
-    con.execute(
-        f"""
-        CREATE OR REPLACE VIEW curated_revenue_ytd AS
-        SELECT * FROM curated_revenue_monthly
-        WHERE inv_yyyymm >= '{year_start_str}'
-          AND inv_yyyymm <= '{current_yyyymm_str}'
-        """
-    )
-    _register_view(result, "curated_revenue_ytd")
-
-    # --- YTD summary views (use mart_sqldb snake_case column names) ---
-    con.execute(
-        """
-        CREATE OR REPLACE VIEW ytd_revenue_by_customer AS
-        SELECT
-          end_cust,
-          oem_re,
-          billto_cust_name_re,
-          channel,
-          SUM(ext_inv_val)            AS total_ext_inv_val_ytd,
-          SUM(consol_sm_usd)          AS total_consol_sm_ytd,
-          SUM(qty_invoiced)           AS total_qty_invoiced_ytd,
-          COUNT(*)                    AS row_count_ytd,
-          COUNT(DISTINCT inv_yyyymm)  AS months_active
-        FROM curated_revenue_ytd
-        GROUP BY end_cust, oem_re, billto_cust_name_re, channel
-        ORDER BY total_ext_inv_val_ytd DESC
-        """
-    )
-    con.execute(
-        """
-        CREATE OR REPLACE VIEW ytd_revenue_by_product AS
-        SELECT
-          item_group,
-          prod_series_re,
-          SUM(ext_inv_val)            AS total_ext_inv_val_ytd,
-          SUM(consol_sm_usd)          AS total_consol_sm_ytd,
-          SUM(qty_invoiced)           AS total_qty_invoiced_ytd,
-          COUNT(*)                    AS row_count_ytd,
-          COUNT(DISTINCT inv_yyyymm)  AS months_with_sales
-        FROM curated_revenue_ytd
-        GROUP BY item_group, prod_series_re
-        ORDER BY total_ext_inv_val_ytd DESC
-        """
-    )
-    con.execute(
-        """
-        CREATE OR REPLACE VIEW ytd_revenue_by_month AS
-        SELECT
-          inv_yyyymm,
-          SUM(ext_inv_val)   AS monthly_ext_inv_val,
-          SUM(consol_sm_usd) AS monthly_consol_sm,
-          SUM(qty_invoiced)  AS monthly_qty_invoiced,
-          COUNT(*)           AS row_count,
-          SUM(SUM(ext_inv_val)) OVER (ORDER BY inv_yyyymm) AS cumulative_ext_inv_val
-        FROM curated_revenue_ytd
-        GROUP BY inv_yyyymm
-        ORDER BY inv_yyyymm
-        """
-    )
-    _register_view(result, "ytd_revenue_by_customer")
-    _register_view(result, "ytd_revenue_by_product")
-    _register_view(result, "ytd_revenue_by_month")
-
-    # --- Validate and set control totals ---
-    _validate_revenue_ytd(con, current_yyyymm_str, year_start_str, result)
-
-    ytd_total = float(
-        con.execute(
-            "SELECT COALESCE(SUM(ext_inv_val), 0) FROM curated_revenue_ytd"
-        ).fetchone()[0] or 0
-    )
-    month_total = float(
-        con.execute(
-            f"SELECT COALESCE(SUM(ext_inv_val), 0) FROM {_SM_SCHEMA}.mart_sqldb"
-        ).fetchone()[0] or 0
-    )
     result.control_totals["ytd_revenue"]   = ytd_total
     result.control_totals["month_revenue"] = month_total
 
-    monthly_rows = result.row_counts.get("curated_revenue_monthly", 0)
-    ytd_rows = con.execute("SELECT COUNT(*) FROM curated_revenue_ytd").fetchone()[0]
     print(
         f"  [ytd] curated_revenue_monthly: {monthly_rows:,} rows  "
         f"curated_revenue_ytd: {ytd_rows:,} rows"
@@ -768,89 +651,18 @@ def _build_revenue_ytd_tables(
         f"YTD ext_inv_val: {ytd_total:,.2f}"
     )
 
-
-def _validate_revenue_ytd(
-    con: duckdb.DuckDBPyConnection,
-    current_yyyymm_str: str,
-    year_start_str: str,
-    result: TransformResult,
-) -> None:
-    """Incremental-safety and YTD-consistency checks for curated_revenue_monthly."""
-
-    def _safe_count(query: str) -> int:
-        try:
-            return con.execute(query).fetchone()[0]
-        except Exception:
-            return -1
-
-    # NULL inv_yyyymm
-    null_count = _safe_count(
-        "SELECT COUNT(*) FROM curated_revenue_monthly WHERE inv_yyyymm IS NULL"
-    )
-    if null_count > 0:
-        result.warnings.append(
-            f"YTD validate: {null_count} rows have NULL inv_yyyymm in curated_revenue_monthly."
-        )
-
-    # No future months in YTD view
-    future = _safe_count(
-        f"SELECT COUNT(*) FROM curated_revenue_ytd WHERE inv_yyyymm > '{current_yyyymm_str}'"
-    )
-    if future > 0:
-        result.warnings.append(
-            f"YTD validate: {future} rows have future inv_yyyymm in curated_revenue_ytd."
-        )
-
-    # No months before YTD start in YTD view
-    pre_ytd = _safe_count(
-        f"SELECT COUNT(*) FROM curated_revenue_ytd WHERE inv_yyyymm < '{year_start_str}'"
-    )
-    if pre_ytd > 0:
-        result.warnings.append(
-            f"YTD validate: {pre_ytd} rows before YTD start ({year_start_str}) "
-            f"in curated_revenue_ytd."
-        )
-
-    # Current-month total in YTD view must match mart_sqldb total
-    try:
-        ytd_current = float(
-            con.execute(
-                f"SELECT COALESCE(SUM(ext_inv_val), 0) FROM curated_revenue_ytd "
-                f"WHERE inv_yyyymm = '{current_yyyymm_str}'"
-            ).fetchone()[0] or 0
-        )
-        mart_current = float(
-            con.execute(
-                f"SELECT COALESCE(SUM(ext_inv_val), 0) FROM {_SM_SCHEMA}.mart_sqldb "
-                f"WHERE inv_yyyymm = '{current_yyyymm_str}'"
-            ).fetchone()[0] or 0
-        )
-        if abs(ytd_current - mart_current) > 0.01:
-            result.warnings.append(
-                f"YTD validate: current-month ({current_yyyymm_str}) ext_inv_val mismatch — "
-                f"YTD view: {ytd_current:,.2f}  mart_sqldb: {mart_current:,.2f}"
-            )
-        else:
-            print(
-                f"  [ytd_validate] Current month ({current_yyyymm_str}) ext_inv_val "
-                f"matches mart_sqldb: {mart_current:,.2f}"
-            )
-    except Exception as exc:
-        result.warnings.append(f"YTD validate: could not compare current-month totals: {exc}")
-
-    # Row counts by inv_yyyymm
     try:
         month_counts = con.execute(
-            "SELECT inv_yyyymm, COUNT(*) FROM curated_revenue_monthly "
-            "GROUP BY inv_yyyymm ORDER BY inv_yyyymm"
+            f"SELECT inv_yyyymm, COUNT(*) FROM {_SM_SCHEMA}.curated_revenue_monthly "
+            f"GROUP BY inv_yyyymm ORDER BY inv_yyyymm"
         ).fetchall()
         if month_counts:
-            print("  [ytd_validate] Row counts by inv_yyyymm:")
+            print("  [ytd] Row counts by inv_yyyymm:")
             for ym, cnt in month_counts:
-                marker = " ← current" if str(ym) == current_yyyymm_str else ""
+                marker = " ← current" if ym == current_yyyymm else ""
                 print(f"    {ym}: {cnt:,} rows{marker}")
     except Exception as exc:
-        result.warnings.append(f"YTD validate: could not read month row counts: {exc}")
+        result.warnings.append(f"YTD: could not read month row counts: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -865,11 +677,12 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     -----
     1. Prepare raw Excel files → normalised Parquet  (Polars)
     2. Run SQLMesh plan → apply                       (SQLMesh + DuckDB)
+       Includes: mart_sqldb, curated_revenue, curated_revenue_monthly,
+                 curated_revenue_ytd, ytd_revenue_by_* summary views
     3. Connect to the resulting DuckDB file           (duckdb)
     4. Create compatibility views for export.py       (duckdb)
-    5. Build cumulative (YTD) tables                  (shared logic)
-    6. Compute control totals                         (shared logic)
-    7. Return TransformResult
+    5. Log YTD summary / set control totals           (lightweight)
+    6. Return TransformResult
 
     Parameters
     ----------
@@ -950,9 +763,9 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     #_collect_unmapped_warnings(con, result)
 
     # ------------------------------------------------------------------
-    # Step 6 — Build YTD revenue tables
+    # Step 6 — Log YTD summary (tables built by SQLMesh models)
     # ------------------------------------------------------------------
-    _build_revenue_ytd_tables(con, month, config, result)
+    _log_ytd_summary(con, month, result)
 
     # ------------------------------------------------------------------
     # Step 8 — Customer CON Excel report (optional, enabled by default)

@@ -11,8 +11,9 @@ MODEL (
   description 'Raw HSIOCHN_REVENUE staged from prepared parquet'
 );
 
+WITH raw AS (
 SELECT
-  NULLIF(TRIM(CAST(inv_yyyymm AS VARCHAR)),                  '') AS inv_yyyymm,
+  TRY_CAST(inv_yyyymm AS INTEGER)                              AS inv_yyyymm,
   NULLIF(TRIM(CAST(inv_date AS VARCHAR)),                    '') AS inv_date,
   NULLIF(TRIM(CAST(ord_yyyymm AS VARCHAR)),                  '') AS ord_yyyymm,
   NULLIF(TRIM(CAST(ord_date AS VARCHAR)),                    '') AS ord_date,
@@ -59,3 +60,7 @@ SELECT
   NULLIF(TRIM(CAST(currency_original AS VARCHAR)),           '') AS currency_original,
   'HSIOUSA_REVENUE'                  AS source_file
 FROM read_parquet(@prepared_path('hsiousa_revenue.parquet'))
+)
+
+SELECT * FROM raw
+WHERE inv_yyyymm IS NOT NULL

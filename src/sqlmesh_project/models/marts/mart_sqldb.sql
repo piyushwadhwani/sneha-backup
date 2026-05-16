@@ -286,7 +286,7 @@ SELECT
   -- 57    Source classification
   CASE
     WHEN ord_type = 'V'              THEN 'VMI'
-    WHEN inv_yyyymm = ord_yyyymm     THEN 'B&B'
+    WHEN inv_yyyymm = TRY_CAST(ord_yyyymm AS INTEGER) THEN 'B&B'
     ELSE                                  'Backlog'
   END                                              AS source,
 
