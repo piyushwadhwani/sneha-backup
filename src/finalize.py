@@ -32,9 +32,12 @@ class FinalizeResult:
     meta_path: str
 
 
-# Monthly parquet filenames to copy (never cumulative_*)
+# Monthly parquet filenames to copy to data/finalized/YYYY/MM/ (never cumulative_* or ytd_*).
+# mart_sqldb.parquet uses snake_case column names and is the partition source for
+# curated_revenue_monthly YTD accumulation in subsequent monthly runs.
 _MONTHLY_PARQUETS = [
     "curated_revenue.parquet",
+    "mart_sqldb.parquet",
     "curated_backlog.parquet",
     "curated_gl.parquet",
 ]
@@ -167,8 +170,11 @@ def run_finalize(month: str, config: dict, force: bool = False) -> FinalizeResul
             ).fetchone()[0]
             return float(val or 0)
 
+        # mart_sqldb.parquet uses snake_case columns; curated_revenue.parquet uses Excel names.
+        # Prefer mart_sqldb.parquet for control totals (simpler column names, same rows).
         control_totals = {
-            "total_revenue": _sum_col("curated_revenue.parquet", "revenue_amount"),
+            "total_revenue": _sum_col("mart_sqldb.parquet", "ext_inv_val"),
+            "total_consol_sm": _sum_col("mart_sqldb.parquet", "consol_sm_usd"),
             "total_gl_debits": _sum_col("curated_gl.parquet", "debit"),
             "total_gl_credits": _sum_col("curated_gl.parquet", "credit"),
         }

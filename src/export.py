@@ -32,7 +32,12 @@ class ExportResult:
     total_rows_exported: int = 0
 
 
-_CURATED_TABLES = ["curated_revenue", "curated_backlog", "curated_gl"]
+# mart_sqldb is exported here so finalize.py can copy mart_sqldb.parquet to
+# data/finalized/YYYY/MM/ for use as a prior-month partition in future YTD builds.
+_CURATED_TABLES = ["curated_revenue", "mart_sqldb", "curated_backlog", "curated_gl"]
+
+# YTD tables built by _build_revenue_ytd_tables() in run_sqlmesh.py
+_YTD_TABLES = ["curated_revenue_monthly"]
 
 _MONTHLY_SUMMARY_VIEWS = [
     "revenue_by_customer",
@@ -76,8 +81,11 @@ def run_export(transform_result, month: str, config: dict) -> ExportResult:
     con = transform_result.con
     export_result = ExportResult(curated_dir=curated_dir, readable_dir=readable_dir)
 
-    # Export curated tables
+    # Export curated tables — skip gracefully if a table was not built this run
+    # (e.g. curated_backlog / curated_gl when those SQLMesh models are not active).
     for table in _CURATED_TABLES:
+        if not _view_exists(con, table):
+            continue
         base_name = table
         parquet_path = str(Path(curated_dir) / f"{base_name}.parquet")
         csv_path = str(Path(readable_dir) / f"{base_name}.csv")
@@ -100,7 +108,28 @@ def run_export(transform_result, month: str, config: dict) -> ExportResult:
         }
         export_result.total_rows_exported += written
 
-    # Export cumulative tables
+    # Export YTD revenue tables built by _build_revenue_ytd_tables()
+    for table in _YTD_TABLES:
+        if table not in transform_result.table_names:
+            continue
+        parquet_path = str(Path(curated_dir) / f"{table}.parquet")
+        csv_path = str(Path(readable_dir) / f"{table}.csv")
+
+        con.execute(f"COPY {table} TO '{parquet_path}' (FORMAT PARQUET)")
+        con.execute(f"COPY {table} TO '{csv_path}' (HEADER, DELIMITER ',')")
+
+        written = con.execute(f"SELECT COUNT(*) FROM read_parquet('{parquet_path}')").fetchone()[0]
+        sha = sha256_file(parquet_path)
+        export_result.output_files[table] = {
+            "parquet": parquet_path,
+            "csv": csv_path,
+            "row_count": written,
+            "sha256": sha,
+            "type": "ytd",
+        }
+        export_result.total_rows_exported += written
+
+    # Export cumulative tables (legacy path for any future cumulative_* tables)
     cumulative_tables = [
         name for name in transform_result.table_names if name.startswith("cumulative_")
     ]
