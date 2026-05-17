@@ -200,13 +200,19 @@ class QADReportDownloader(QADDownloader):
 
         LOGGER.info("Opening report URL: %s", report_url)
         page.goto(report_url, wait_until="domcontentloaded", timeout=timeouts.page_load)
+        LOGGER.info("Wait for Page To Load report URL: %s and anchor %s", report_url,spec.page_anchor_selector)
+        pass
         wait_page_anchor(page, spec.page_anchor_selector, timeouts)
         wait_no_qad_loading(page, timeouts.page_load)
 
-        if spec.clear_filters:
-            clear_filters_if_available(page, timeouts)
-
+        # Open the popup FIRST — #btnSearchClearAll lives inside it, so
+        # clearing before the popup is visible silently no-ops and leaves
+        # stale rows from the previous session.  open_advanced_search()
+        # handles both the auto-opened case and the click-to-open case.
         container = open_advanced_search(page, timeouts)
+
+        if spec.clear_filters:
+            clear_filters_if_available(container, timeouts)
 
         LOGGER.info("Applying %d filter(s) for %s", len(spec.filters), spec.report_type)
         apply_filters(container, spec.filters, timeouts)

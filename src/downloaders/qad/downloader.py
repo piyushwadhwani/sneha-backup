@@ -17,11 +17,19 @@ from src.downloaders.qad.exceptions import (
 from src.utils import sha256_file
 
 LOGGER = logging.getLogger(__name__)
-LOGGER.setLevel(logging.DEBUG)
-if not LOGGER.handlers:
+
+# Attach the StreamHandler to the PACKAGE logger ("src.downloaders.qad") so
+# every qad.* sub-module logger propagates to it — including the sibling
+# QADReportDownloader in report_downloader.py.  Previously this was attached
+# only to this module's logger, so report_downloader's LOGGER had nothing to
+# write to on the console (its FileHandler is attached separately on demand).
+_PKG_LOGGER = logging.getLogger("src.downloaders.qad")
+_PKG_LOGGER.setLevel(logging.DEBUG)
+if not any(isinstance(h, logging.StreamHandler) for h in _PKG_LOGGER.handlers):
     _h = logging.StreamHandler()
+    _h.setLevel(logging.DEBUG)
     _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-    LOGGER.addHandler(_h)
+    _PKG_LOGGER.addHandler(_h)
 
 
 _step_last_time: float = 0.0
@@ -729,6 +737,7 @@ class QADDownloader(BaseDownloader):
 
                         _step(f"File {index + 1}/{total}: {cfg.file_key}")
                         LOGGER.info("Downloading QAD file: %s", cfg.file_key)
+                        #can be QADReportDownloader
                         result = runner._download_one_file(page, cfg, qad_settings)
                         if result.status == "downloaded":
                             _step(f"  -> downloaded ({result.size_bytes:,} bytes, {result.duration_seconds}s)")

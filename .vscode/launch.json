@@ -19,6 +19,20 @@
             ]
         },
         {
+            "name": "trialbalance_hsiocan",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/src/download.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--month",
+                "2026-04",
+                "--qad-report",
+                "trialbalance_hsiocan"
+            ]
+        },
+        {
             "name": "backlog_hsiousa",
             "type": "debugpy",
             "request": "launch",

@@ -179,8 +179,34 @@ def wait_page_anchor(page: Page, selector: str, timeouts: QADTimeouts) -> None:
     Wait for a known element to confirm the report page has fully loaded.
 
     Uses ``timeouts.page_load`` as the timeout.
+
+    On timeout, logs whether the element is in the DOM (attached but hidden)
+    vs absent entirely — this distinguishes "wrong selector" from "right
+    selector, page not ready yet" without needing a debugger attached.
     """
-    page.locator(selector).first.wait_for(
-        state="visible", timeout=timeouts.page_load
-    )
-    LOGGER.debug("Page anchor visible: %s", selector)
+    locator = page.locator(selector).first
+    try:
+        locator.wait_for(state="visible", timeout=timeouts.page_load)
+        LOGGER.debug("Page anchor visible: %s", selector)
+    except Exception:
+        try:
+            count = page.locator(selector).count()
+            url = page.url
+        except Exception:
+            count, url = -1, "<unknown>"
+        if count > 0:
+            LOGGER.error(
+                "wait_page_anchor TIMEOUT: selector %r is in DOM (%d match%s) "
+                "but never became visible within %dms. URL=%s. "
+                "Likely the wrong anchor for this report — the element exists "
+                "but is hidden until a later action makes it visible.",
+                selector, count, "es" if count != 1 else "", timeouts.page_load, url,
+            )
+        else:
+            LOGGER.error(
+                "wait_page_anchor TIMEOUT: selector %r not found in DOM "
+                "within %dms. URL=%s. Likely the page did not load, "
+                "or the selector is misspelled / stale.",
+                selector, timeouts.page_load, url,
+            )
+        raise

@@ -137,12 +137,43 @@ _ITEM_COST_SPEC = QADReportSpec(
     excel_export=True,
 )
 
+_TRIAL_BALANCE_SPEC = QADReportSpec(
+    report_type="trial_balance",
+    url_option_key="trial_balance_url",
+    # Anchor on the advance-search BUTTON, not the popup itself.
+    # The popup is in the DOM but stays hidden until #btnSearchAdvance is
+    # clicked — which open_advanced_search() does later in the flow.
+    # Waiting on the popup directly times out on report pages where it does
+    # not auto-open (trial balance behaves this way; GL transaction also
+    # sometimes does depending on URL/state).  The button is always present
+    # and visible after page load, so it's the reliable anchor.
+    page_anchor_selector="#btnSearchAdvance",
+    domains=[
+        QADReportDomain("HSIOUSA, 6011", "HSIOUSA_TRIAL_BALANCE"),
+        QADReportDomain("HSIOCAN, 6978", "HSIOCAN_TRIAL_BALANCE"),
+    ],
+    clear_filters=True,
+    filters=[
+        QADFilter(
+            field_name="Year/GL Period",
+            operator="range",
+            value1="{report_month}",
+            value2="{report_month}",
+            numeric=True,
+        ),
+    ],
+    excel_export=True,
+ )
+
+
+
 
 _BUILT_IN_SPECS: dict[str, QADReportSpec] = {
     "revenue":        _REVENUE_SPEC,
     "backlog":        _BACKLOG_SPEC,
     "gl_transaction": _GL_TRANSACTION_SPEC,
-    "item_cost": _ITEM_COST_SPEC
+    "item_cost": _ITEM_COST_SPEC,
+    "trial_balance": _TRIAL_BALANCE_SPEC
 }
 
 
@@ -187,14 +218,28 @@ def resolve_report_spec(
     clear_filters = _parse_bool(options.get("clear_filters"), base.clear_filters)
     excel_export = _parse_bool(options.get("excel_export"), base.excel_export)
 
-    # Filters: use options.filters (JSON from settings.xlsx) when present,
-    # falling back to the built-in spec filters.  This allows per-row filter
-    # configuration without touching Python code.
+    # Filters: combine spec filters with options.filters (JSON from
+    # settings.xlsx) according to options.filters_mode:
+    #   "replace" (default) — options.filters fully replaces spec filters.
+    #                          When options.filters is empty, spec filters are
+    #                          used.  Matches historical behavior.
+    #   "append"            — spec filters first, then options.filters.
+    #                          Lets you add per-row filters without losing the
+    #                          built-in spec filters.
     raw_filters_json = options.get("filters", "").strip()
-    if raw_filters_json:
-        source_filters = _parse_filters_json(raw_filters_json)
-    else:
-        source_filters = base.filters
+    xlsx_filters = _parse_filters_json(raw_filters_json) if raw_filters_json else []
+
+    filters_mode = (options.get("filters_mode") or "replace").strip().lower()
+    if filters_mode not in {"replace", "append"}:
+        raise QADFileDownloadError(
+            f"options.filters_mode must be 'replace' or 'append' "
+            f"(got {filters_mode!r})."
+        )
+
+    if filters_mode == "append":
+        source_filters = list(base.filters) + xlsx_filters
+    else:  # replace
+        source_filters = xlsx_filters if xlsx_filters else base.filters
 
     # Substitute {report_month} placeholder in all filter values.
     yyyymm = (month or "").replace("-", "")[:6]

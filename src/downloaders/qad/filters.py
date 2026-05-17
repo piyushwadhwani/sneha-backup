@@ -134,15 +134,30 @@ def open_advanced_search(page: Page, timeouts: QADTimeouts) -> Locator:
     return container
 
 
-def clear_filters_if_available(page: Page, timeouts: QADTimeouts) -> None:
-    """Click the 'Clear All' filter button if present and visible."""
+def clear_filters_if_available(
+    scope,
+    timeouts: QADTimeouts,
+) -> None:
+    """
+    Click the 'Clear All' filter button if present and visible.
+
+    *scope* may be a Page (legacy callers) or a Locator (the popup container).
+    Pass the popup container when possible so the search is scoped — the
+    Clear button lives INSIDE #browseAdvanceSearchPopup and only becomes
+    visible once the popup is open.  Logs whether the click happened so a
+    silent no-op is visible in the console.
+    """
     try:
-        clear_btn = page.locator("#btnSearchClearAll")
+        clear_btn = scope.locator("#btnSearchClearAll")
         clear_btn.wait_for(state="visible", timeout=timeouts.short)
         clear_btn.click()
-        LOGGER.info("Existing search filters cleared.")
-    except Exception:
-        pass
+        LOGGER.info("Existing search filters cleared via #btnSearchClearAll.")
+    except Exception as exc:
+        LOGGER.warning(
+            "clear_filters: 'Clear All' button not actionable (%s). "
+            "Stale filter rows may remain in the popup.",
+            type(exc).__name__,
+        )
 
 
 def apply_filters(
@@ -155,7 +170,24 @@ def apply_filters(
 
     For multi-filter sets an 'Add' row click is inserted between filters.
     Range operators fill both value1 and value2.
+
+    Logs the popup row count before and after so a "stale rows left over
+    from a previous run" situation is visible without a debugger.  Existing
+    rows would cause apply_filters to overwrite their dropdowns row-by-row
+    — which is rarely what the caller wants — so a WARN is emitted when the
+    popup is not empty on entry.
     """
+    existing_rows = container.locator('tr[data-seq]').count()
+    if existing_rows > 0:
+        LOGGER.warning(
+            "apply_filters: popup already has %d row(s) on entry — clear_filters "
+            "did not run or had no effect. Filter rows will be overwritten in "
+            "sequence; any rows beyond the new filter count will remain stale.",
+            existing_rows,
+        )
+    else:
+        LOGGER.info("apply_filters: popup is empty on entry.")
+
     for i, f in enumerate(filters, start=1):
         row = _get_row(container, i)
         row.wait_for(state="visible", timeout=timeouts.short)
@@ -176,7 +208,17 @@ def apply_filters(
         if i < len(filters):
             _click_add_row(container, timeouts.short)
 
-    LOGGER.info("Applied %d filter(s).", len(filters))
+    final_rows = container.locator('tr[data-seq]').count()
+    LOGGER.info(
+        "Applied %d filter(s); popup now has %d row(s).",
+        len(filters), final_rows,
+    )
+    if final_rows > len(filters):
+        LOGGER.warning(
+            "apply_filters: popup has %d row(s) but only %d filter(s) were "
+            "configured — %d stale row(s) remain and will be sent with the search.",
+            final_rows, len(filters), final_rows - len(filters),
+        )
 
 
 def submit_search(page: Page, container: Locator, timeouts: QADTimeouts) -> None:
