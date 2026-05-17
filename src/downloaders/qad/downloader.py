@@ -505,14 +505,35 @@ class QADDownloader(BaseDownloader):
         profile_dir.mkdir(parents=True, exist_ok=True)
         download_dir.mkdir(parents=True, exist_ok=True)
 
+        # Clean up stale locks left by previous crashes or manual termination
+        # (Ctrl+C, kill, OS shutdown). Two sources:
+        #   1. Our own .lock next to the profile — created with O_EXCL below.
+        #   2. Chrome's SingletonLock/Cookie/Socket inside the profile, left
+        #      when the Chrome process itself died ungracefully.
+        # We assume a single concurrent instance (documented).
         lock_path = profile_dir.parent / ".lock"
+        if lock_path.exists():
+            LOGGER.warning("Removing stale QAD profile lock at %s.", lock_path)
+            try:
+                lock_path.unlink()
+            except OSError as exc:
+                raise QADSessionError(
+                    f"Could not remove stale lock at {lock_path}: {exc}. "
+                    "Delete the file manually and retry."
+                ) from exc
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            stale = profile_dir / name
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass  # best-effort; Chrome will recreate as needed
+
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.close(fd)
         except FileExistsError as exc:
             raise QADSessionError(
-                "QAD Chrome profile appears to be in use. Close other automation/browser sessions "
-                "or remove the stale lock file."
+                "QAD Chrome profile appears to be in use by another instance."
             ) from exc
 
         _step(f"Launching {browser_channel} browser (headless={headless}, profile={profile_dir})...")
