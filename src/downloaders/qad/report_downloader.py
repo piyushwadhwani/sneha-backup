@@ -171,7 +171,10 @@ class QADReportDownloader(QADDownloader):
                 page.url,
                 exc,
             )
-            self._try_capture_screenshot(page, config)
+            # Only screenshot on the final retry attempt to avoid producing
+            # one screenshot per attempt for the same file.
+            if (config.options or {}).get("_is_final_attempt", True):
+                self._try_capture_screenshot(page, config)
             return self._failed_result(config, t0, str(exc))
 
     # ------------------------------------------------------------------
@@ -194,9 +197,14 @@ class QADReportDownloader(QADDownloader):
         report_url = self._resolve_report_url(options, qad_settings, spec)
         download_dir = Path(self._session_defaults["download_dir"])
 
-        if domain:
+        if domain and not options.get("_skip_domain_switch"):
             LOGGER.info("Switching to domain: %s", domain)
             go_to_domain(page, domain, timeouts)
+        elif domain:
+            LOGGER.info(
+                "Skipping per-file domain switch (already switched on this tab): %s",
+                domain,
+            )
 
         LOGGER.info("Opening report URL: %s", report_url)
         page.goto(report_url, wait_until="domcontentloaded", timeout=timeouts.page_load)

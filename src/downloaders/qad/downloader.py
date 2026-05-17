@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import date
 import logging
 import os
@@ -199,6 +200,18 @@ class QADDownloader(BaseDownloader):
             error=error,
             note=note,
         )
+
+    @staticmethod
+    def _resolve_max_attempts(qad_settings: dict[str, str] | None) -> int:
+        """Return per-file max download attempts (default 3, min 1)."""
+        raw = ((qad_settings or {}).get("download_max_attempts", "") or "").strip()
+        if not raw:
+            return 3
+        try:
+            value = int(float(raw))
+        except ValueError:
+            return 3
+        return max(1, value)
 
     @staticmethod
     def _resolve_timeout_ms(
@@ -722,43 +735,197 @@ class QADDownloader(BaseDownloader):
                         for cfg in configs
                     ]
 
-                total = len(configs)
+                # Group configs by domain for ordering and log readability —
+                # all files for one domain run together — but each FILE gets
+                # its own fresh tab so that state (open inbox, popups, stuck
+                # filters) cannot leak between files.  Retries also get a
+                # fresh tab, since retrying on a poisoned tab is pointless.
+                groups: "OrderedDict[str, list[tuple[int, DownloadConfig]]]" = OrderedDict()
                 for index, cfg in enumerate(configs):
-                    if page is None or context is None:
-                        session_error = "QAD browser session is unavailable."
-                        results.append(cls._failed_result(cfg, time.time(), session_error))
-                        continue
+                    domain = ((cfg.options or {}).get("domain") or "").strip()
+                    groups.setdefault(domain, []).append((index, cfg))
+
+                max_attempts = cls._resolve_max_attempts(qad_settings)
+                _step(
+                    f"Grouped {len(configs)} file(s) into {len(groups)} domain "
+                    f"group(s); one tab per file; max {max_attempts} attempt(s) per file."
+                )
+
+                results_by_index: dict[int, DownloadResult] = {}
+                session_died = False
+                session_error_text = ""
+                total = len(configs)
+
+                from src.downloaders.qad.domains import go_to_domain
+                from src.downloaders.qad.timeouts import resolve_timeouts
+
+                def _open_fresh_tab() -> "tuple[object, str]":
+                    """
+                    Open a new tab in the existing context, navigate it onto a
+                    QAD URL so the shared session can rehydrate, then verify
+                    login.  Returns (tab, '') on success, (None, error_text)
+                    on failure.  Only a true context/login failure here counts
+                    as session death.
+
+                    NOTE: a fresh tab starts on about:blank.  We must navigate
+                    it explicitly — runner.do_login() short-circuits when
+                    runner._logged_in is already True, so without this goto()
+                    the tab would stay on about:blank and the downstream
+                    go_to_domain() call would fail against an empty page.
+                    """
+                    try:
+                        new_tab = context.new_page()
+                    except Exception as exc:
+                        return None, f"Could not open a new browser tab: {exc}"
+
+                    login_url = runner._session_defaults.get("login_url")
+                    login_timeout_ms = runner._get_login_timeout_ms()
+                    try:
+                        new_tab.goto(
+                            str(login_url),
+                            wait_until="domcontentloaded",
+                            timeout=login_timeout_ms,
+                        )
+                    except Exception as exc:
+                        try:
+                            new_tab.close()
+                        except Exception:
+                            pass
+                        return None, f"Could not navigate new tab to QAD: {exc}"
 
                     try:
-                        if hasattr(page, "is_closed") and page.is_closed():
-                            raise QADSessionError("QAD browser page closed unexpectedly.")
-                        if hasattr(context, "pages") and not context.pages:
-                            raise QADSessionError("QAD browser context has no active pages.")
+                        runner.do_login(new_tab)
+                    except Exception as exc:
+                        try:
+                            new_tab.close()
+                        except Exception:
+                            pass
+                        return None, f"Login on new tab failed: {exc}"
+                    return new_tab, ""
 
-                        _step(f"File {index + 1}/{total}: {cfg.file_key}")
-                        LOGGER.info("Downloading QAD file: %s", cfg.file_key)
-                        #can be QADReportDownloader
-                        result = runner._download_one_file(page, cfg, qad_settings)
-                        if result.status == "downloaded":
-                            _step(f"  -> downloaded ({result.size_bytes:,} bytes, {result.duration_seconds}s)")
-                            LOGGER.info("Download complete: %s", cfg.file_key)
-                        else:
-                            _step(f"  -> FAILED: {result.error}")
-                            LOGGER.error("Download failed: %s", cfg.file_key)
-                        results.append(result)
-                    except QADSessionError as exc:
-                        session_error = f"QAD browser session error: {exc}"
-                        LOGGER.error(session_error)
-                        results.append(cls._failed_result(cfg, time.time(), session_error))
-                        for remaining in configs[index + 1 :]:
-                            results.append(
-                                cls._failed_result(
-                                    remaining,
-                                    time.time(),
-                                    "QAD browser session became unusable; remaining files were not attempted.",
+                for domain, items in groups.items():
+                    if session_died:
+                        for idx, rem_cfg in items:
+                            if idx not in results_by_index:
+                                results_by_index[idx] = cls._failed_result(
+                                    rem_cfg, time.time(), session_error_text,
                                 )
+                        continue
+
+                    _step(
+                        f"--- Domain group: {domain or '(default)'} "
+                        f"({len(items)} file(s)) ---"
+                    )
+
+                    for idx, cfg in items:
+                        if session_died:
+                            results_by_index[idx] = cls._failed_result(
+                                cfg, time.time(), session_error_text,
                             )
-                        break
+                            continue
+
+                        last_result: DownloadResult | None = None
+                        for attempt in range(1, max_attempts + 1):
+                            is_final = attempt == max_attempts
+                            opts = dict(cfg.options or {})
+                            opts["_skip_domain_switch"] = True
+                            opts["_attempt"] = attempt
+                            opts["_is_final_attempt"] = is_final
+                            cfg.options = opts
+
+                            _step(
+                                f"File {idx + 1}/{total}: {cfg.file_key} "
+                                f"(attempt {attempt}/{max_attempts})"
+                            )
+                            LOGGER.info(
+                                "Downloading QAD file: %s (attempt %d/%d) on fresh tab.",
+                                cfg.file_key, attempt, max_attempts,
+                            )
+
+                            # 1. Fresh tab per attempt.
+                            tab, open_err = _open_fresh_tab()
+                            if tab is None:
+                                # Could not open or log in a new tab → context is dead.
+                                session_died = True
+                                session_error_text = open_err
+                                LOGGER.error(open_err)
+                                last_result = cls._failed_result(cfg, time.time(), open_err)
+                                break
+
+                            # 2. Switch domain on this fresh tab.
+                            if domain:
+                                try:
+                                    tmts = resolve_timeouts(cfg, qad_settings)
+                                    go_to_domain(tab, domain, tmts)
+                                except Exception as exc:
+                                    err = f"Domain switch failed for '{domain}': {exc}"
+                                    LOGGER.warning(err)
+                                    last_result = cls._failed_result(cfg, time.time(), err)
+                                    try:
+                                        tab.close()
+                                    except Exception:
+                                        pass
+                                    if not is_final:
+                                        _step(
+                                            f"  -> attempt {attempt}/{max_attempts} FAILED "
+                                            f"(domain switch): {exc}"
+                                        )
+                                        time.sleep(5)
+                                    continue
+
+                            # 3. Run the download on this fresh tab.
+                            try:
+                                last_result = runner._download_one_file(tab, cfg, qad_settings)
+                            except QADSessionError as exc:
+                                # Per-tab failure — verify the context is still alive.
+                                err = f"Tab-level session error: {exc}"
+                                LOGGER.warning(err)
+                                last_result = cls._failed_result(cfg, time.time(), err)
+                            except Exception as exc:
+                                err = f"Unexpected error during download: {exc}"
+                                LOGGER.warning(err)
+                                last_result = cls._failed_result(cfg, time.time(), err)
+                            finally:
+                                try:
+                                    tab.close()
+                                except Exception:
+                                    pass
+
+                            if last_result.status == "downloaded":
+                                _step(
+                                    f"  -> downloaded ({last_result.size_bytes:,} bytes, "
+                                    f"{last_result.duration_seconds}s)"
+                                )
+                                LOGGER.info("Download complete: %s", cfg.file_key)
+                                break
+
+                            _step(
+                                f"  -> attempt {attempt}/{max_attempts} FAILED: "
+                                f"{last_result.error}"
+                            )
+                            LOGGER.warning(
+                                "Download attempt %d/%d failed for %s: %s",
+                                attempt, max_attempts, cfg.file_key, last_result.error,
+                            )
+
+                            if not is_final:
+                                time.sleep(5)
+
+                        if last_result is not None:
+                            results_by_index[idx] = last_result
+
+                # Assemble results in original input order.
+                for i, cfg in enumerate(configs):
+                    if i in results_by_index:
+                        results.append(results_by_index[i])
+                    else:
+                        results.append(
+                            cls._failed_result(
+                                cfg,
+                                time.time(),
+                                "QAD download skipped: file was not attempted.",
+                            )
+                        )
 
         finally:
             _step("Closing QAD browser session.")
