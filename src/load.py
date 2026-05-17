@@ -11,9 +11,12 @@ Lifecycle (Phase 2)
 4. Register the prepared DataFrames + non-SCD reference lookups as DuckDB
    temp views, then execute the fact_revenue / fact_backlog / fact_gl /
    fact_misship_ledger transforms inside a single transaction.
-5. Compute affected_periods from the misship ledger rows being inserted and
-   log a Phase-3 stub message — rebuild not performed in this phase.
-6. UPSERT control_period (status=DRAFT) and INSERT audit_run.
+5. Compute affected_periods from the misship ledger rows being inserted.
+6. UPSERT control_period (status=DRAFT) and INSERT audit_run (run_type='load').
+7. After the load transaction commits, call rebuild_adjusted() for every
+   affected period — fact_revenue_adjusted is rebuilt with its own per-period
+   transactions and its own audit_run rows (run_type='adjusted_rebuild',
+   triggered_by_run_id=<load run_id>).
 
 CLI
 ---
@@ -35,6 +38,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from src import warehouse
+from src.adjusted import rebuild_adjusted
 from src.config import PipelineConfig, load_config
 from src.prepare_data import prepare as prepare_data
 
@@ -1157,19 +1161,25 @@ def load_period(
                 [period.replace("-", "")],
             ).fetchone()[0]
 
-            # 3f. Affected periods (Phase 3 will use this to rebuild adjusted)
+            # 3f. Affected periods — conservative simplification per Phase 3 spec:
+            # rebuild adjusted for {current_period} ∪ all distinct origin_period
+            # and deferred_to_period values present in the ledger AFTER this load.
+            # This may over-rebuild compared to a precise delta computation, but
+            # it is always correct: any (origin, deferred_to) combination that
+            # currently exists in the ledger could have shifted, so every such
+            # period needs a fresh adjusted projection.
             result.affected_periods.add(period)
-            if not ledger_df.empty:
-                for col in ("origin_period", "deferred_to_period"):
-                    for v in ledger_df[col].dropna().unique().tolist():
-                        v = str(v).strip()
-                        if v:
-                            result.affected_periods.add(v)
-
-            logger.info(
-                "Phase 3 stub: would rebuild fact_revenue_adjusted for periods %s",
-                sorted(result.affected_periods),
-            )
+            ledger_periods = conn.execute(
+                """
+                SELECT DISTINCT p FROM (
+                  SELECT origin_period      AS p FROM fact_misship_ledger
+                  UNION
+                  SELECT deferred_to_period AS p FROM fact_misship_ledger
+                ) WHERE p IS NOT NULL AND TRIM(p) <> ''
+                """
+            ).fetchall()
+            for (p_val,) in ledger_periods:
+                result.affected_periods.add(str(p_val).strip())
 
             # 3g. control_period UPSERT
             existing = conn.execute(
@@ -1239,6 +1249,32 @@ def load_period(
             conn.execute("ROLLBACK")
             raise
 
+        # ------------------------------------------------------------------
+        # Phase 3: rebuild fact_revenue_adjusted for every affected period.
+        # Runs OUTSIDE the load transaction — rebuild_adjusted manages its
+        # own per-period transactions and writes its own audit_run rows.
+        # Allowed on FINAL periods (adjusted is derived).
+        # ------------------------------------------------------------------
+        if not dry_run:
+            logger.info(
+                "rebuild_adjusted for periods: %s",
+                sorted(result.affected_periods),
+            )
+            adjusted_results = rebuild_adjusted(
+                conn,
+                sorted(result.affected_periods),
+                triggered_by_run_id=run_id,
+            )
+            for p, counts in adjusted_results.items():
+                key = f"fact_revenue_adjusted[{p}]"
+                result.rows_inserted[key] = counts["inserted"]
+                result.rows_deleted[key] = counts["deleted"]
+        else:
+            logger.info(
+                "dry_run=True — skipping rebuild_adjusted for %s",
+                sorted(result.affected_periods),
+            )
+
     return result
 
 
@@ -1271,7 +1307,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\nload_period {args.period} — run_id={result.run_id}")
     print("rows_inserted:")
     for tbl, n in result.rows_inserted.items():
-        print(f"  {tbl:<24s} {n:>10,d}")
+        print(f"  {tbl:<40s} {n:>10,d}")
     print("scd:")
     for s in result.scd_stats:
         print(f"  {s.table:<26s} inserted={s.inserted} changed={s.updated_attrs} "
