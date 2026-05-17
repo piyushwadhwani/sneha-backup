@@ -12,10 +12,6 @@ Required DownloadConfig.options keys:
   filename_prefix      e.g. "HSIOUSA_BACKLOG"
   reporting_yyyymm     e.g. "202604"  (injected by download_many when month= given)
 
-Optional timeout overrides (seconds unless noted):
-  timeout_page_load_seconds  timeout_search_seconds  timeout_export_seconds
-  timeout_inbox_minutes      timeout_inbox_poll_seconds
-
 Optional URL override:
   report_url           explicit report URL (bypasses qad_settings lookup)
   report_url_key       qad_settings key to use instead of spec.url_option_key
@@ -43,7 +39,7 @@ from src.downloaders.qad.filters import (
 )
 from src.downloaders.qad.inbox import open_inbox, poll_inbox_for_download
 from src.downloaders.qad.report_specs import QADReportSpec, resolve_report_spec
-from src.downloaders.qad.timeouts import QADTimeouts, resolve_timeouts
+from src.downloaders.qad.timeouts import QADTimeouts
 from src.downloaders.qad.waits import wait_no_qad_loading, wait_page_anchor
 from src.utils import sha256_file
 
@@ -123,7 +119,7 @@ class QADReportDownloader(QADDownloader):
                 self.do_login(page)
             LOGGER.info("Login confirmed for %s", config.file_key)
 
-            timeouts = resolve_timeouts(config, qad_settings)
+            timeouts = QADTimeouts()
             options = dict(config.options or {})
             month = options.get("reporting_yyyymm", "").strip()
             spec = resolve_report_spec(config, month=month)

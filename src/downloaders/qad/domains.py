@@ -74,7 +74,7 @@ def go_to_domain(page: Page, domain_name: str, timeouts: QADTimeouts) -> None:
     # Handle optional confirmation popup.
     confirm_btn = page.locator("#qModalDialogConfirm")
     try:
-        confirm_btn.wait_for(state="visible", timeout=8_000)
+        confirm_btn.wait_for(state="visible", timeout=30_000)
         try:
             with page.expect_navigation(
                 wait_until="domcontentloaded", timeout=timeouts.page_load

@@ -3,7 +3,7 @@ from .exceptions import QADDownloaderError, QADFileDownloadError, QADLoginError,
 from .filters import QADFilter
 from .report_downloader import QADReportDownloader
 from .report_specs import QADReportDomain, QADReportSpec, resolve_report_spec
-from .timeouts import QADTimeouts, resolve_timeouts
+from .timeouts import QADTimeouts
 
 __all__ = [
     # Downloaders
@@ -21,5 +21,4 @@ __all__ = [
     "resolve_report_spec",
     # Timeouts
     "QADTimeouts",
-    "resolve_timeouts",
 ]

@@ -757,7 +757,7 @@ class QADDownloader(BaseDownloader):
                 total = len(configs)
 
                 from src.downloaders.qad.domains import go_to_domain
-                from src.downloaders.qad.timeouts import resolve_timeouts
+                from src.downloaders.qad.timeouts import QADTimeouts
 
                 def _open_fresh_tab() -> "tuple[object, str]":
                     """
@@ -855,7 +855,7 @@ class QADDownloader(BaseDownloader):
                             # 2. Switch domain on this fresh tab.
                             if domain:
                                 try:
-                                    tmts = resolve_timeouts(cfg, qad_settings)
+                                    tmts = QADTimeouts()
                                     go_to_domain(tab, domain, tmts)
                                 except Exception as exc:
                                     err = f"Domain switch failed for '{domain}': {exc}"
