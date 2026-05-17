@@ -489,7 +489,7 @@ class ValidationRunner:
 
     def _check_misship_unresolved_invoices(self) -> None:
         """Check that every active row in the misship master ledger resolves to
-        an invoice in some month's curated revenue (mart_sqldb_original).
+        an invoice in some month's revenue fact table.
 
         Unresolved invoices typically mean a typo in the uploaded xlsx or that
         the source month for that invoice hasn't been loaded yet.  Reported as
@@ -603,6 +603,12 @@ def _get_threshold(thresholds: dict, keys: tuple[str, ...]) -> int | float | Non
 
 
 def _apply_month_to_config(config: dict, month: str) -> dict:
+    """Re-derive month-scoped paths for the given month.
+
+    Database-transformation initiative (Phase 2): only `raw_month_dir` and the
+    per-file raw paths remain — all other month-scoped folders have been
+    retired in favour of the single warehouse database.
+    """
     month = _require_month(month)
     updated = dict(config)
     updated_paths = dict(config.get("paths", {}))
@@ -610,24 +616,11 @@ def _apply_month_to_config(config: dict, month: str) -> dict:
 
     year, month_number = month.split("-")
     raw_root = Path(updated_paths["raw_root"])
-    raw_temp_root = Path(updated_paths["raw_temp_root"])
-    finalized_root = Path(updated_paths["finalized_root"])
-    snapshot_root = Path(updated_paths["snapshot_dir"]).parent.parent
-    curated_root = Path(updated_paths["curated_root"])
-    readable_root = Path(updated_paths["curated_readable_root"])
-    output_root = Path(updated_paths["output_root"])
-    run_version = updated["run_version"]
 
     updated_paths.update(
         {
-            "raw_temp_month_dir": str(raw_temp_root / year / month_number),
             "raw_month_dir": str(raw_root / year / month_number),
-            "finalized_month_dir": str(finalized_root / year / month_number),
-            "snapshot_dir": str(snapshot_root / year / month_number),
-            "curated_version_dir": str(curated_root / year / month_number / f"v{run_version}"),
-            "readable_version_dir": str(readable_root / year / month_number / f"v{run_version}"),
-            "output_version_dir": str(output_root / year / month_number / f"v{run_version}"),
-            "log_path": str(Path("logs") / year / month_number / f"v{run_version}_run.log"),
+            "log_path": str(Path("logs") / year / month_number / "run.log"),
             "raw_revenue_path": str(raw_root / year / month_number / updated_paths["revenue_filename"]),
             "raw_backlog_path": str(raw_root / year / month_number / updated_paths["backlog_filename"]),
             "raw_gl_path": str(raw_root / year / month_number / updated_paths["gl_filename"]),

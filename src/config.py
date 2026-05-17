@@ -32,43 +32,19 @@ from typing import Any
 MONTH_PATTERN = re.compile(r"^\d{4}-\d{2}$")
 RUN_VERSION_PATTERN = re.compile(r"^v(\d+)$")
 
-# Fields removed during the database-transformation initiative (Phase 1).
-# If a settings file still defines them, we log a deprecation warning instead
-# of crashing — old config files will be cleaned up later by the user.
-_DEPRECATED_FIELDS: frozenset[str] = frozenset({
-    "raw_temp_month_dir",
-    "prepared_dir",
-    "curated_dir",
-    "curated_version_dir",
-    "transform_db_path",
-    "finalized_month_dir",
-    "snapshot_dir",
-    "run_version",
-    # External-format aliases for the same concepts
-    "raw_temp_root",
-    "raw_temp_folder",
-    "curated_root",
-    "curated_readable_root",
-    "curated_data_folder",
-    "curated_readable_folder",
-    "finalized_root",
-    "finalized_data_folder",
+# Fields removed during the database-transformation initiative (Phase 2).
+# Old settings files may still reference these — we ignore them silently.
+# (Earlier we emitted DeprecationWarning; Phase 2 drops the verbose handling.)
+_RETIRED_LEGACY_KEYS: frozenset[str] = frozenset({
+    "legacy_month_dir",
+    "legacy_root",
+    "legacy_folder",
 })
 
 
 def _warn_deprecated(present: set[str], origin: str) -> None:
-    """Emit a single deprecation warning for any retired config fields."""
-    stale = sorted(present & _DEPRECATED_FIELDS)
-    if not stale:
-        return
-    warnings.warn(
-        f"{origin}: the following config fields are deprecated and ignored "
-        f"after the database-transformation initiative: {', '.join(stale)}. "
-        "Remove them from your settings file; they will be removed entirely "
-        "in a future release.",
-        DeprecationWarning,
-        stacklevel=3,
-    )
+    """No-op kept for backward import compatibility."""
+    return None
 
 
 class ConfigError(Exception):
@@ -273,10 +249,10 @@ class PipelineConfig:
     Call to_dict() for backward-compatible dict access used by existing modules.
 
     Database-transformation initiative (2026-05): per-month folder layout
-    (raw_temp / prepared / curated / curated/vN / finalized / snapshots) has
-    been retired in favour of a single DuckDB warehouse at `warehouse_path`.
-    The only month-scoped path that survives is `raw_month_dir`, which holds
-    the user's per-period raw uploads.
+    Per-month folder lifecycle (raw staging, prepared, curated, finalized,
+    snapshots) has been retired in favour of a single DuckDB warehouse at
+    `warehouse_path`.  The only month-scoped path that survives is
+    `raw_month_dir`, which holds the user's per-period raw uploads.
     """
     month: str
     title: str
@@ -602,12 +578,10 @@ def load_config(
     _optional_locations = {
         "Output Folder": "output_root",
     }
-    _deprecated_location_keys = {
-        "Raw Temp Folder": "raw_temp_root",
-        "Curated Data Folder": "curated_root",
-        "Curated Readable Folder": "curated_readable_root",
-        "Finalized Data Folder": "finalized_root",
-    }
+    # Legacy folder-style keys ("Raw Temp Folder", "Curated Data Folder",
+    # "Finalized Data Folder", etc.) from the old pipeline are silently ignored
+    # if still present in the Excel — the warehouse now owns all post-raw
+    # storage.
     locations: dict[str, str] = {}
     for sheet_key, cfg_key in _required_locations.items():
         val = _normalize(file_loc_raw.get(sheet_key, ""))
@@ -620,15 +594,6 @@ def load_config(
         val = _normalize(file_loc_raw.get(sheet_key, ""))
         if val:
             locations[cfg_key] = val
-
-    # Detect deprecated rows in the sheet so we can warn the user.
-    _deprecated_present: set[str] = {
-        cfg_key for sheet_key, cfg_key in _deprecated_location_keys.items()
-        if _normalize(file_loc_raw.get(sheet_key, ""))
-    }
-    if _normalize(run_raw.get("Run Version", "")):
-        _deprecated_present.add("run_version")
-    _warn_deprecated(_deprecated_present, f"{path.name} File Locations")
 
     ytd_start = _require_month(locations["ytd_start_month"], "YTD Start Month")
     locations["ytd_start_month"] = ytd_start
@@ -762,12 +727,8 @@ def load_config_from_yaml(
     _optional_yaml_loc_map = {
         "output_folder": "output_root",
     }
-    _deprecated_yaml_loc_keys = (
-        "raw_temp_folder",
-        "curated_data_folder",
-        "curated_readable_folder",
-        "finalized_data_folder",
-    )
+    # Legacy folder-style YAML keys are silently ignored if still present —
+    # see comment in load_config() (Excel loader) above.
     locations: dict[str, str] = {}
     for yaml_key, cfg_key in _required_yaml_loc_map.items():
         val = str(file_raw.get(yaml_key, "")).strip()
@@ -778,13 +739,6 @@ def load_config_from_yaml(
         val = str(file_raw.get(yaml_key, "")).strip()
         if val:
             locations[cfg_key] = val
-
-    _deprecated_present: set[str] = {
-        k for k in _deprecated_yaml_loc_keys if str(file_raw.get(k, "")).strip()
-    }
-    if str(run_raw.get("run_version", "")).strip():
-        _deprecated_present.add("run_version")
-    _warn_deprecated(_deprecated_present, f"{path.name} file_locations")
 
     ytd_start = _require_month(locations["ytd_start_month"], "file_locations.ytd_start_month")
     locations["ytd_start_month"] = ytd_start

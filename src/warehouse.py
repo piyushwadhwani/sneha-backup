@@ -4,8 +4,8 @@ Warehouse module — the single DuckDB store for the post-transformation pipelin
 Background
 ----------
 The database-transformation initiative (started 2026-05-17) replaces the prior
-per-month folder layout (raw_temp / prepared / curated / curated/vN / finalized /
-mappings/snapshots) with one DuckDB database partitioned by `report_period`
+per-month folder layout (raw staging / prepared / curated / curated-vN /
+finalized / mappings/snapshots) with one DuckDB database partitioned by `report_period`
 (VARCHAR 'YYYY-MM').  See [[database-transformation]] for the full spec.
 
 Phase 1 scope (this file)
@@ -21,8 +21,8 @@ Phase 1 scope (this file)
 
 Design notes
 ------------
-* `fact_revenue` columns mirror `src/sqlmesh_project/models/marts/mart_sqldb_original.sql`
-  (the 63 SQL-DB-2026 business columns + the audit columns it appends).
+* `fact_revenue` columns mirror the legacy SQL DB 2026 mart
+  (the 63 SQL-DB-2026 business columns + the audit columns appended by load).
 * `fact_revenue_adjusted` is identical to `fact_revenue` plus the misship
   bookkeeping columns: `original_inv_yyyymm`, `misship_flag`, `misship_source_period`.
 * `fact_backlog` and `fact_gl` columns are derived from the raw input schema
@@ -86,8 +86,9 @@ WAREHOUSE_PATH: str = _default_warehouse_path()
 # Table DDL
 # ---------------------------------------------------------------------------
 
-# Business columns of `fact_revenue` mirror mart_sqldb_original (63 business
-# cols + audit cols).  `report_period` is prepended as the partition key.
+# Business columns of `fact_revenue` mirror the legacy SQL DB 2026 mart
+# (63 business cols + audit cols).  `report_period` is prepended as the
+# partition key.
 _FACT_REVENUE_COLUMNS: list[tuple[str, str]] = [
     # Partition key — always first.
     ("report_period",                   "VARCHAR NOT NULL"),
