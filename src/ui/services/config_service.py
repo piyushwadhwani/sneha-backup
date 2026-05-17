@@ -1,4 +1,15 @@
-"""Thin wrapper around src.config / src.config_loader for the UI layer."""
+"""Thin wrapper around src.config / src.config_loader for the UI layer.
+
+The Phase 4 UI no longer needs a sidebar month picker — each page (Period
+Operations, Dashboard, Export) selects a period in-page from
+control_period. So this module only exposes the three calls the UI uses:
+
+    load_pipeline_config()      → dict
+    validate_pipeline_config()  → list[str]
+    render_pipeline_config()    → str (YAML)
+
+Plus the small `_project_cwd` / `get_project_root` helpers.
+"""
 from __future__ import annotations
 
 import os
@@ -30,9 +41,9 @@ def load_pipeline_config(settings_path: str = "config/settings.xlsx") -> dict[st
     import sys
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
-    from src.config_loader import load_settings
+    from src.config import load_config
     with _project_cwd():
-        return load_settings(settings_path)
+        return load_config(settings_path).to_dict()
 
 
 def validate_pipeline_config(settings_path: str = "config/settings.xlsx") -> list[str]:
@@ -56,83 +67,10 @@ def render_pipeline_config(settings_path: str = "config/settings.xlsx") -> str:
     import sys
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
-    from src.config import ConfigError, load_config, render_config
+    from src.config import load_config, render_config
     with _project_cwd():
         try:
             cfg = load_config(settings_path)
             return render_config(cfg)
         except Exception as exc:
             return f"Error loading config: {exc}"
-
-
-def get_available_months(config: dict[str, Any]) -> list[str]:
-    """Return YYYY-MM strings for the month dropdown.
-
-    Union of:
-      - finalized months (have data/finalized/YYYY/MM/finalized_meta.json)
-      - raw months (have a folder under data/raw/YYYY/MM/)
-      - the month currently configured in settings
-      - today's month and the next month (so downloads can target a fresh
-        month before its raw folder exists)
-    """
-    import sys
-    from datetime import date
-    if str(PROJECT_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJECT_ROOT))
-    from src.utils import list_finalized_months, list_raw_months
-    with _project_cwd():
-        try:
-            finalized = list_finalized_months(config)
-        except Exception:
-            finalized = []
-        try:
-            raw = list_raw_months(config)
-        except Exception:
-            raw = []
-
-    today = date.today()
-    current_month_str = f"{today.year:04d}-{today.month:02d}"
-    next_year = today.year + (1 if today.month == 12 else 0)
-    next_month_num = 1 if today.month == 12 else today.month + 1
-    next_month_str = f"{next_year:04d}-{next_month_num:02d}"
-
-    configured = config.get("month", "")
-    pool: set[str] = set(finalized) | set(raw) | {current_month_str, next_month_str}
-    if configured:
-        pool.add(configured)
-
-    return sorted(pool, reverse=True)
-
-
-def patch_config_month(config: dict[str, Any], month: str) -> dict[str, Any]:
-    """Return a deep copy of config with month overridden and ALL derived paths
-    + run_version recomputed for the new month.
-
-    Delegates to src.config._derive_paths / _resolve_run_version so this stays
-    consistent with the canonical loaders.
-    """
-    import sys, copy
-    if str(PROJECT_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJECT_ROOT))
-    from src.config import (
-        ConfigError,
-        MONTH_PATTERN,
-        _derive_paths,
-        _resolve_run_version,
-    )
-
-    if not MONTH_PATTERN.fullmatch(month):
-        raise ConfigError(f"month must use YYYY-MM format (got '{month}').")
-
-    cfg = copy.deepcopy(config)
-    cfg["month"] = month
-
-    with _project_cwd():
-        output_root = Path(cfg["paths"]["output_root"])
-        run_version = _resolve_run_version("auto", output_root, month)
-        cfg["run_version"] = run_version
-        # cfg["paths"] already contains all the location keys _derive_paths needs.
-        # _derive_paths copies them, then overwrites the month/version-derived keys.
-        cfg["paths"] = _derive_paths(cfg["paths"], month, run_version)
-
-    return cfg

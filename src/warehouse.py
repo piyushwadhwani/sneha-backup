@@ -40,9 +40,8 @@ Design notes
 
 Lazy config import
 ------------------
-This module deliberately avoids importing the legacy pipeline modules
-(`prepare_data.py`, `promote.py`, `finalize.py`, etc.) that were intentionally
-left broken at the end of Phase 1.  `WAREHOUSE_PATH` is resolved by reading
+This module deliberately avoids importing legacy pipeline modules that were
+intentionally left broken at the end of Phase 1.  `WAREHOUSE_PATH` is resolved by reading
 `src.config.PipelineConfig.warehouse_path` directly, and falls back to the
 default `'data/warehouse.duckdb'` if a settings file cannot be loaded — which
 keeps `python -m src.warehouse init` working in any environment.
@@ -516,6 +515,387 @@ def assert_writable(conn, period: str) -> None:
             f"report_period {period!r} is FINAL — refuse to write. "
             "Run an unfinalize step first if this is intentional."
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 — finalize / unfinalize / mapping diff preview
+# ---------------------------------------------------------------------------
+
+def _ensure_mapping_sha_column(conn) -> None:
+    """ALTER TABLE control_period ADD COLUMN mapping_sha256_json if missing.
+
+    DuckDB supports ADD COLUMN IF NOT EXISTS in newer versions; we wrap in
+    try/except for older versions and existing-column races.
+    """
+    try:
+        conn.execute(
+            "ALTER TABLE control_period "
+            "ADD COLUMN IF NOT EXISTS mapping_sha256_json VARCHAR"
+        )
+    except Exception:
+        # Older DuckDB (< IF NOT EXISTS support) — try a plain ADD and swallow.
+        try:
+            conn.execute("ALTER TABLE control_period ADD COLUMN mapping_sha256_json VARCHAR")
+        except Exception:
+            pass  # already exists
+
+
+def finalize_period(period: str, user: str, config) -> dict:
+    """
+    Set control_period.status='FINAL' for `period`, recording finalized_at,
+    finalized_by, and the SHA256 of every mappings/current/*.xlsx file.
+
+    Insert audit_run row run_type='finalize'.
+
+    Args:
+        period: 'YYYY-MM'.
+        user: identifier of the actor performing the finalize.
+        config: PipelineConfig or dict — used to resolve mappings_current_dir.
+
+    Returns:
+        dict with keys: run_id, period, status, finalized_at, mapping_sha256.
+
+    Raises:
+        ValueError if status is already FINAL or period doesn't exist in
+        control_period.
+    """
+    import hashlib
+    import json
+    import uuid
+    from datetime import datetime as _dt
+
+    cfg_dict = config.to_dict() if hasattr(config, "to_dict") else config
+    paths = cfg_dict.get("paths", {}) if isinstance(cfg_dict, dict) else {}
+    mappings_dir = Path(paths.get("mappings_current_dir", "mappings/current"))
+
+    run_id = str(uuid.uuid4())
+    started_at = _dt.now()
+
+    with connect() as conn:
+        init_schema(conn)
+        _ensure_mapping_sha_column(conn)
+
+        row = conn.execute(
+            "SELECT status FROM control_period WHERE report_period = ?",
+            [period],
+        ).fetchone()
+        if not row:
+            raise ValueError(
+                f"period {period!r} does not exist in control_period — "
+                "load it first before finalizing."
+            )
+        if row[0] == "FINAL":
+            raise ValueError(f"period {period!r} is already FINAL.")
+
+        # SHA every xlsx under mappings/current/
+        sha_map: dict[str, str] = {}
+        if mappings_dir.exists():
+            for p in sorted(mappings_dir.glob("*.xlsx")):
+                h = hashlib.sha256()
+                with p.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+                sha_map[p.name] = h.hexdigest()
+
+        sha_json = json.dumps(sha_map, sort_keys=True)
+        now = _dt.now()
+
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.execute(
+                """
+                UPDATE control_period
+                   SET status = 'FINAL',
+                       finalized_at = ?,
+                       finalized_by = ?,
+                       mapping_sha256_json = ?,
+                       updated_at = ?
+                 WHERE report_period = ?
+                """,
+                [now, user, sha_json, now, period],
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_run
+                  (run_id, report_period, run_type, started_at, ended_at,
+                   rows_deleted, rows_inserted, sha256_inputs_json, notes)
+                VALUES (?, ?, 'finalize', ?, CURRENT_TIMESTAMP, 0, 0, ?, ?)
+                """,
+                [run_id, period, started_at, sha_json, f"finalized_by={user}"],
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "run_id": run_id,
+        "period": period,
+        "status": "FINAL",
+        "finalized_at": now.isoformat(),
+        "finalized_by": user,
+        "mapping_sha256": sha_map,
+    }
+
+
+def unfinalize_period(period: str, user: str, reason: str, config) -> dict:
+    """
+    Set control_period.status='DRAFT' for `period`.
+
+    Insert audit_run row with run_type='unfinalize' and the reason in notes.
+
+    Raises:
+        ValueError if status is not FINAL.
+    """
+    import uuid
+    from datetime import datetime as _dt
+
+    run_id = str(uuid.uuid4())
+    started_at = _dt.now()
+
+    with connect() as conn:
+        init_schema(conn)
+        _ensure_mapping_sha_column(conn)
+
+        row = conn.execute(
+            "SELECT status FROM control_period WHERE report_period = ?",
+            [period],
+        ).fetchone()
+        if not row:
+            raise ValueError(
+                f"period {period!r} does not exist in control_period."
+            )
+        if row[0] != "FINAL":
+            raise ValueError(
+                f"period {period!r} is not FINAL (current status={row[0]!r}) — "
+                "cannot unfinalize."
+            )
+
+        now = _dt.now()
+        notes = f"unfinalized_by={user}; reason={reason or '(no reason given)'}"
+
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.execute(
+                """
+                UPDATE control_period
+                   SET status = 'DRAFT',
+                       finalized_at = NULL,
+                       finalized_by = NULL,
+                       updated_at = ?
+                 WHERE report_period = ?
+                """,
+                [now, period],
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_run
+                  (run_id, report_period, run_type, started_at, ended_at,
+                   rows_deleted, rows_inserted, sha256_inputs_json, notes)
+                VALUES (?, ?, 'unfinalize', ?, CURRENT_TIMESTAMP, 0, 0, ?, ?)
+                """,
+                [run_id, period, started_at, None, notes],
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "run_id": run_id,
+        "period": period,
+        "status": "DRAFT",
+        "unfinalized_by": user,
+        "reason": reason,
+    }
+
+
+def preview_mapping_diff(period: str, config) -> dict[str, dict]:
+    """
+    READ-ONLY preview of the SCD diff that would be applied for each mapping.
+
+    For each MappingSpec registered in src.load, reads
+    mappings/current/<file>.xlsx, compares it against the currently-open rows
+    in the corresponding dim_*_mapping table, and returns a summary:
+
+      {
+        '<mapping_table>': {
+            'filename':     str,
+            'new':          int,
+            'changed':      int,
+            'removed':      int,
+            'new_rows':     [up to 10 dicts of new business-key + attrs],
+            'changed_rows': [up to 10 dicts of {key, before, after}],
+            'removed_rows': [up to 10 dicts of old business-key + attrs],
+        },
+        ...
+      }
+
+    No SCD writes are performed.  The connection is opened read_only.
+    """
+    import pandas as _pd
+    # Lazy import to avoid circulars; load.py imports warehouse.py.
+    from src.load import (
+        _MAPPING_REGISTRY,
+        _read_mapping_xlsx,
+    )
+
+    cfg_dict = config.to_dict() if hasattr(config, "to_dict") else config
+    paths = cfg_dict.get("paths", {}) if isinstance(cfg_dict, dict) else {}
+    mappings_dir = Path(paths.get("mappings_current_dir", "mappings/current"))
+
+    summary: dict[str, dict] = {}
+
+    with connect(read_only=True) as conn:
+        for spec in _MAPPING_REGISTRY:
+            entry: dict = {
+                "filename": spec.filename,
+                "new": 0,
+                "changed": 0,
+                "removed": 0,
+                "new_rows": [],
+                "changed_rows": [],
+                "removed_rows": [],
+                "missing_file": False,
+            }
+            src_path = mappings_dir / spec.filename
+            if not src_path.exists():
+                entry["missing_file"] = True
+                summary[spec.table] = entry
+                continue
+
+            src = _read_mapping_xlsx(src_path, col_renames=spec.col_renames)
+            expected_cols = list(spec.business_keys) + list(spec.attr_cols)
+            for c in expected_cols:
+                if c not in src.columns:
+                    src[c] = None
+            src = src[expected_cols].copy()
+            for bk in spec.business_keys:
+                src = src[src[bk].notna() & (src[bk].astype(str).str.strip() != "")]
+            src = src.drop_duplicates(subset=list(spec.business_keys), keep="first")
+
+            select_cols_csv = ", ".join(spec.business_keys)
+            if spec.attr_cols:
+                select_cols_csv += ", " + ", ".join(spec.attr_cols)
+            open_rows = conn.execute(
+                f"SELECT {select_cols_csv} FROM {spec.table} "
+                f"WHERE valid_to_period IS NULL"
+            ).fetchdf()
+
+            def _key_tuple(row, keys=spec.business_keys):
+                return tuple(
+                    "" if _pd.isna(row[bk]) else str(row[bk])
+                    for bk in keys
+                )
+
+            open_by_key: dict[tuple, dict] = {}
+            for _, row in open_rows.iterrows():
+                open_by_key[_key_tuple(row)] = {
+                    c: (None if _pd.isna(row[c]) else row[c])
+                    for c in spec.attr_cols
+                }
+
+            src_by_key: dict[tuple, dict] = {}
+            for _, row in src.iterrows():
+                src_by_key[_key_tuple(row)] = {
+                    c: (None if _pd.isna(row[c]) else row[c])
+                    for c in spec.attr_cols
+                }
+
+            def _vals_equal(a: dict, b: dict, attrs=spec.attr_cols) -> bool:
+                for c in attrs:
+                    av = a.get(c)
+                    bv = b.get(c)
+                    a_null = av is None or (isinstance(av, float) and _pd.isna(av))
+                    b_null = bv is None or (isinstance(bv, float) and _pd.isna(bv))
+                    if a_null and b_null:
+                        continue
+                    if a_null or b_null:
+                        return False
+                    try:
+                        if abs(float(av) - float(bv)) < 1e-9:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                    if str(av).strip() != str(bv).strip():
+                        return False
+                return True
+
+            new_keys = set(src_by_key) - set(open_by_key)
+            removed_keys = set(open_by_key) - set(src_by_key)
+            common_keys = set(src_by_key) & set(open_by_key)
+
+            for k in new_keys:
+                entry["new"] += 1
+                if len(entry["new_rows"]) < 10:
+                    row_dict = {bk: kv for bk, kv in zip(spec.business_keys, k)}
+                    row_dict.update(src_by_key[k])
+                    entry["new_rows"].append(row_dict)
+
+            for k in removed_keys:
+                entry["removed"] += 1
+                if len(entry["removed_rows"]) < 10:
+                    row_dict = {bk: kv for bk, kv in zip(spec.business_keys, k)}
+                    row_dict.update(open_by_key[k])
+                    entry["removed_rows"].append(row_dict)
+
+            for k in common_keys:
+                if _vals_equal(open_by_key[k], src_by_key[k]):
+                    continue
+                entry["changed"] += 1
+                if len(entry["changed_rows"]) < 10:
+                    key_dict = {bk: kv for bk, kv in zip(spec.business_keys, k)}
+                    entry["changed_rows"].append({
+                        "key": key_dict,
+                        "before": dict(open_by_key[k]),
+                        "after": dict(src_by_key[k]),
+                    })
+
+            summary[spec.table] = entry
+
+    return summary
+
+
+def apply_mapping_diff(period: str, config) -> dict[str, dict]:
+    """
+    Apply the SCD diff transaction for the given period.
+
+    Reuses `src.load._apply_scd_diff` for each registered mapping inside a
+    single transaction.  This is the same routine `load_period` invokes when
+    update_mappings=True — Phase 4 simply exposes it as a standalone verb so
+    the UI can split mapping promotion from the rest of the load.
+
+    Returns:
+        Mapping of {dim_table: {'inserted', 'changed', 'closed_missing',
+                                'in_place_updated', 'noop'}}.
+    """
+    from src.load import _MAPPING_REGISTRY, _apply_scd_diff
+
+    cfg_dict = config.to_dict() if hasattr(config, "to_dict") else config
+    paths = cfg_dict.get("paths", {}) if isinstance(cfg_dict, dict) else {}
+    mappings_dir = Path(paths.get("mappings_current_dir", "mappings/current"))
+
+    results: dict[str, dict] = {}
+    with connect() as conn:
+        init_schema(conn)
+        assert_writable(conn, period)
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            for spec in _MAPPING_REGISTRY:
+                stats = _apply_scd_diff(conn, spec, period, mappings_dir)
+                results[spec.table] = {
+                    "inserted": stats.inserted,
+                    "changed": stats.updated_attrs,
+                    "closed_missing": stats.closed_missing,
+                    "in_place_updated": stats.in_place_updated,
+                    "noop": stats.noop,
+                }
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    return results
 
 
 # ---------------------------------------------------------------------------

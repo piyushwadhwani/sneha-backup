@@ -26,10 +26,9 @@ def render(config: dict[str, Any]) -> None:
     # ------------------------------------------------------------------ #
     st.subheader("Active Configuration")
 
-    meta_cols = st.columns(3)
+    meta_cols = st.columns(2)
     meta_cols[0].metric("Month", config.get("month", "—"))
-    meta_cols[1].metric("Run Version", f"v{config.get('run_version', '?')}")
-    meta_cols[2].metric("Company", config.get("company", "—"))
+    meta_cols[1].metric("Company", config.get("company", "—"))
 
     # Transform parameters
     transform = config.get("transform", {})

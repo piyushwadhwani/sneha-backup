@@ -1,6 +1,6 @@
 """
-Warehouse load pipeline — replaces the foldered snapshot/promote/curated/finalized
-lifecycle with a single `load <period>` verb against data/warehouse.duckdb.
+Warehouse load pipeline — single `load <period>` verb against
+data/warehouse.duckdb.  Supersedes the legacy foldered lifecycle.
 
 Lifecycle (Phase 2)
 -------------------
