@@ -4,17 +4,17 @@ __pycache__/
 *.pyo
 .DS_Store
 
-# Pipeline runtime data (generated each run)
-data/raw_temp/
-data/raw/
-data/curated/
-data/curated_readable/
-data/finalized/
-data/prepared/
-data/transform/
-data/anonymized_raw_temp/
+# Data directories — warehouse + raw uploads (new model).
+# Ignore all contents but keep the directory anchor itself tracked.
+data/*
+!data/.gitkeep
+
+# Preserved reference snapshot of the old per-month folder world.
+# Read-only — do NOT commit new files into it.
+data_back/
+
+# Pipeline runtime data (generated each run) — legacy paths kept for safety
 output/
-data/validation/
 logs/
 
 # Config generated files
@@ -33,10 +33,17 @@ runtime/browser-profiles/
 
 # SQLMesh state cache
 .sqlmesh/
+.sqlmesh-cache/
 
 # DuckDB database files
 *.db
 *.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+
+# Mapping snapshots — obsolete after database-transformation initiative.
+# mappings/current/ remains tracked.
+mappings/snapshots/
 
 # Test caches
 .pytest_cache/
@@ -44,5 +51,3 @@ runtime/browser-profiles/
 **/code.zip
 temp/**
 temp/
-!mappings/snapshots/**/*.json/**
-mappings/snapshots/

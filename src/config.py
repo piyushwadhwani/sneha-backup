@@ -24,12 +24,51 @@ TRANSFORM PARAMETERS:
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 MONTH_PATTERN = re.compile(r"^\d{4}-\d{2}$")
 RUN_VERSION_PATTERN = re.compile(r"^v(\d+)$")
+
+# Fields removed during the database-transformation initiative (Phase 1).
+# If a settings file still defines them, we log a deprecation warning instead
+# of crashing — old config files will be cleaned up later by the user.
+_DEPRECATED_FIELDS: frozenset[str] = frozenset({
+    "raw_temp_month_dir",
+    "prepared_dir",
+    "curated_dir",
+    "curated_version_dir",
+    "transform_db_path",
+    "finalized_month_dir",
+    "snapshot_dir",
+    "run_version",
+    # External-format aliases for the same concepts
+    "raw_temp_root",
+    "raw_temp_folder",
+    "curated_root",
+    "curated_readable_root",
+    "curated_data_folder",
+    "curated_readable_folder",
+    "finalized_root",
+    "finalized_data_folder",
+})
+
+
+def _warn_deprecated(present: set[str], origin: str) -> None:
+    """Emit a single deprecation warning for any retired config fields."""
+    stale = sorted(present & _DEPRECATED_FIELDS)
+    if not stale:
+        return
+    warnings.warn(
+        f"{origin}: the following config fields are deprecated and ignored "
+        f"after the database-transformation initiative: {', '.join(stale)}. "
+        "Remove them from your settings file; they will be removed entirely "
+        "in a future release.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 class ConfigError(Exception):
@@ -232,17 +271,23 @@ class PipelineConfig:
 
     Obtain via load_config() (from Excel) or load_config_from_yaml() (from YAML).
     Call to_dict() for backward-compatible dict access used by existing modules.
+
+    Database-transformation initiative (2026-05): per-month folder layout
+    (raw_temp / prepared / curated / curated/vN / finalized / snapshots) has
+    been retired in favour of a single DuckDB warehouse at `warehouse_path`.
+    The only month-scoped path that survives is `raw_month_dir`, which holds
+    the user's per-period raw uploads.
     """
     month: str
     title: str
     company: str
     template_version: str
-    run_version: int
     paths: dict[str, str]
     thresholds: dict[str, Any]
     cumulative: dict[str, CumulativeTableConfig]
     download_sources: dict[str, dict]
     transform: TransformConfig
+    warehouse_path: str = "data/warehouse.duckdb"
     schema: SchemaConfig = field(default_factory=lambda: DEFAULT_SCHEMA)
 
     def to_dict(self) -> dict[str, Any]:
@@ -250,14 +295,13 @@ class PipelineConfig:
         Serialize to the legacy flat dict expected by all existing pipeline modules.
 
         All keys match what config_loader.load_settings() previously returned.
-        New keys (transform, schema) are also included so callers can opt in.
+        New keys (transform, schema, warehouse_path) are also included.
         """
         return {
             "month": self.month,
             "title": self.title,
             "company": self.company,
             "template_version": self.template_version,
-            "run_version": self.run_version,
             "paths": self.paths,
             "thresholds": self.thresholds,
             "cumulative": {
@@ -269,6 +313,7 @@ class PipelineConfig:
                 "fx_rate": self.transform.fx_rate,
                 "excel_data_sheet": self.transform.excel_data_sheet,
             },
+            "warehouse_path": self.warehouse_path,
         }
 
 
@@ -339,10 +384,9 @@ def validate_config(config: PipelineConfig) -> list[str]:
         if val is not None and (not isinstance(val, (int, float)) or val < 0):
             errors.append(f"thresholds.{key} must be a non-negative number (got {val!r}).")
 
-    # Required paths
+    # Required paths (only the survivors after database-transformation)
     required_path_keys = [
-        "raw_temp_root", "raw_root", "output_root", "curated_root", "finalized_root",
-        "revenue_filename", "backlog_filename", "gl_filename",
+        "raw_root", "revenue_filename", "backlog_filename", "gl_filename",
     ]
     for key in required_path_keys:
         if not config.paths.get(key, "").strip():
@@ -370,63 +414,32 @@ def validate_config(config: PipelineConfig) -> list[str]:
 def _derive_paths(
     locations: dict[str, str],
     report_month: str,
-    run_version: int,
 ) -> dict[str, str]:
     """
-    Derive all month- and version-scoped paths from root locations.
+    Derive month-scoped paths from root locations.
 
-    This is the only place where the path derivation formula lives.
-    Both Excel and YAML loaders call this function.
+    Database-transformation initiative: the only surviving month-scoped path
+    is `raw_month_dir` (where per-period raw uploads live). `mappings_current_dir`
+    is also exposed but is NOT month-scoped. All curated/finalized/snapshot
+    folders have been replaced by the single warehouse DB.
     """
     year, month_num = report_month.split("-")
-    raw_temp_root = Path(locations["raw_temp_root"])
     raw_root = Path(locations["raw_root"])
-    output_root = Path(locations["output_root"])
-    curated_root = Path(locations["curated_root"])
-    curated_readable_root = Path(locations.get("curated_readable_root", "data/curated_readable"))
-    finalized_root = Path(locations["finalized_root"])
+    output_root = Path(locations.get("output_root", "output"))
 
     paths: dict[str, str] = dict(locations)
-    paths["curated_readable_root"] = str(curated_readable_root)
     paths.update(
         {
-            "raw_temp_month_dir": str(raw_temp_root / year / month_num),
             "raw_month_dir": str(raw_root / year / month_num),
-            "finalized_month_dir": str(finalized_root / year / month_num),
-            "snapshot_dir": str(Path("mappings") / "snapshots" / year / month_num),
-            "curated_version_dir": str(curated_root / year / month_num / f"v{run_version}"),
-            "readable_version_dir": str(curated_readable_root / year / month_num / f"v{run_version}"),
-            "output_version_dir": str(output_root / year / month_num / f"v{run_version}"),
-            "log_path": str(Path("logs") / year / month_num / f"v{run_version}_run.log"),
+            "mappings_current_dir": str(Path("mappings") / "current"),
+            "output_root": str(output_root),
+            "log_path": str(Path("logs") / year / month_num / "run.log"),
             "raw_revenue_path": str(raw_root / year / month_num / locations["revenue_filename"]),
             "raw_backlog_path": str(raw_root / year / month_num / locations["backlog_filename"]),
             "raw_gl_path": str(raw_root / year / month_num / locations["gl_filename"]),
-            "reporting_db": str(Path("data") / "reporting" / "reporting.db"),
         }
     )
     return paths
-
-
-def _resolve_run_version(run_value: str, output_root: Path, report_month: str) -> int:
-    if run_value.lower() != "auto":
-        try:
-            return int(run_value)
-        except ValueError as exc:
-            raise ConfigError("Run Version must be 'auto' or a whole number.") from exc
-
-    year, month = report_month.split("-")
-    month_root = output_root / year / month
-    if not month_root.exists():
-        return 1
-
-    versions: list[int] = []
-    for child in month_root.iterdir():
-        if not child.is_dir():
-            continue
-        m = RUN_VERSION_PATTERN.fullmatch(child.name)
-        if m:
-            versions.append(int(m.group(1)))
-    return max(versions, default=0) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -572,8 +585,10 @@ def load_config(
 
     # --- File Locations ---
     file_loc_raw = _read_kv_sheet(wb["File Locations"])
-    _file_location_map = {
-        "Raw Temp Folder": "raw_temp_root",
+    # Only the survivors after the database-transformation initiative are required.
+    # Removed roots (Raw Temp Folder, Curated Data Folder, Finalized Data Folder)
+    # are accepted but ignored with a deprecation warning.
+    _required_locations = {
         "Raw Data Folder": "raw_root",
         "QAD Revenue Filename": "revenue_filename",
         "QAD Backlog Filename": "backlog_filename",
@@ -582,28 +597,47 @@ def load_config(
         "Account Mapping": "account_mapping",
         "Item Mapping": "item_mapping",
         "Site Mapping": "site_mapping",
-        "Output Folder": "output_root",
-        "Curated Data Folder": "curated_root",
-        "Finalized Data Folder": "finalized_root",
         "YTD Start Month": "ytd_start_month",
     }
+    _optional_locations = {
+        "Output Folder": "output_root",
+    }
+    _deprecated_location_keys = {
+        "Raw Temp Folder": "raw_temp_root",
+        "Curated Data Folder": "curated_root",
+        "Curated Readable Folder": "curated_readable_root",
+        "Finalized Data Folder": "finalized_root",
+    }
     locations: dict[str, str] = {}
-    for sheet_key, cfg_key in _file_location_map.items():
+    for sheet_key, cfg_key in _required_locations.items():
         val = _normalize(file_loc_raw.get(sheet_key, ""))
         if not val:
             raise ConfigError(
                 f"File Locations → '{sheet_key}' cannot be blank in {path.name}."
             )
         locations[cfg_key] = val
+    for sheet_key, cfg_key in _optional_locations.items():
+        val = _normalize(file_loc_raw.get(sheet_key, ""))
+        if val:
+            locations[cfg_key] = val
+
+    # Detect deprecated rows in the sheet so we can warn the user.
+    _deprecated_present: set[str] = {
+        cfg_key for sheet_key, cfg_key in _deprecated_location_keys.items()
+        if _normalize(file_loc_raw.get(sheet_key, ""))
+    }
+    if _normalize(run_raw.get("Run Version", "")):
+        _deprecated_present.add("run_version")
+    _warn_deprecated(_deprecated_present, f"{path.name} File Locations")
 
     ytd_start = _require_month(locations["ytd_start_month"], "YTD Start Month")
     locations["ytd_start_month"] = ytd_start
 
-    output_root_path = Path(locations["output_root"])
-    run_version_raw = _normalize(run_raw.get("Run Version", "auto")) or "auto"
-    run_version = _resolve_run_version(run_version_raw, output_root_path, report_month)
+    paths = _derive_paths(locations, report_month)
 
-    paths = _derive_paths(locations, report_month, run_version)
+    warehouse_path = _normalize(
+        file_loc_raw.get("Warehouse Path", "")
+    ) or _normalize(run_raw.get("Warehouse Path", "")) or "data/warehouse.duckdb"
 
     # --- Validation Thresholds ---
     threshold_raw = _read_kv_sheet(wb["Validation Thresholds"])
@@ -636,12 +670,12 @@ def load_config(
         title=title,
         company=company,
         template_version=template_version,
-        run_version=run_version,
         paths=paths,
         thresholds=thresholds,
         cumulative=cumulative,
         download_sources=download_sources,
         transform=transform_cfg,
+        warehouse_path=warehouse_path,
         schema=DEFAULT_SCHEMA,
     )
 
@@ -714,8 +748,7 @@ def load_config_from_yaml(
     excel_data_sheet = str(transform_raw.get("excel_data_sheet", "Sheet1"))
     transform_cfg = TransformConfig(fx_rate=fx_rate, excel_data_sheet=excel_data_sheet)
 
-    _yaml_loc_map = {
-        "raw_temp_folder": "raw_temp_root",
+    _required_yaml_loc_map = {
         "raw_data_folder": "raw_root",
         "qad_revenue_filename": "revenue_filename",
         "qad_backlog_filename": "backlog_filename",
@@ -724,25 +757,43 @@ def load_config_from_yaml(
         "account_mapping": "account_mapping",
         "item_mapping": "item_mapping",
         "site_mapping": "site_mapping",
-        "output_folder": "output_root",
-        "curated_data_folder": "curated_root",
-        "finalized_data_folder": "finalized_root",
         "ytd_start_month": "ytd_start_month",
     }
+    _optional_yaml_loc_map = {
+        "output_folder": "output_root",
+    }
+    _deprecated_yaml_loc_keys = (
+        "raw_temp_folder",
+        "curated_data_folder",
+        "curated_readable_folder",
+        "finalized_data_folder",
+    )
     locations: dict[str, str] = {}
-    for yaml_key, cfg_key in _yaml_loc_map.items():
+    for yaml_key, cfg_key in _required_yaml_loc_map.items():
         val = str(file_raw.get(yaml_key, "")).strip()
         if not val:
             raise ConfigError(f"file_locations.{yaml_key} is required in {path.name}.")
         locations[cfg_key] = val
+    for yaml_key, cfg_key in _optional_yaml_loc_map.items():
+        val = str(file_raw.get(yaml_key, "")).strip()
+        if val:
+            locations[cfg_key] = val
+
+    _deprecated_present: set[str] = {
+        k for k in _deprecated_yaml_loc_keys if str(file_raw.get(k, "")).strip()
+    }
+    if str(run_raw.get("run_version", "")).strip():
+        _deprecated_present.add("run_version")
+    _warn_deprecated(_deprecated_present, f"{path.name} file_locations")
 
     ytd_start = _require_month(locations["ytd_start_month"], "file_locations.ytd_start_month")
     locations["ytd_start_month"] = ytd_start
 
-    run_version_raw = str(run_raw.get("run_version", "auto")).strip()
-    run_version = _resolve_run_version(run_version_raw, Path(locations["output_root"]), report_month)
+    paths = _derive_paths(locations, report_month)
 
-    paths = _derive_paths(locations, report_month, run_version)
+    warehouse_path = str(run_raw.get("warehouse_path", "")).strip() \
+        or str(file_raw.get("warehouse_path", "")).strip() \
+        or "data/warehouse.duckdb"
 
     thresholds = {
         "minimum_revenue_rows": int(threshold_raw.get("minimum_revenue_rows", 50)),
@@ -786,12 +837,12 @@ def load_config_from_yaml(
         title=title,
         company=company,
         template_version=template_version,
-        run_version=run_version,
         paths=paths,
         thresholds=thresholds,
         cumulative=cumulative,
         download_sources=download_sources,
         transform=transform_cfg,
+        warehouse_path=warehouse_path,
         schema=DEFAULT_SCHEMA,
     )
 
@@ -858,7 +909,7 @@ def render_config(cfg: PipelineConfig) -> str:
     }
     lines = [
         "─" * 60,
-        f"  Resolved Pipeline Config — {cfg.month}  (v{cfg.run_version})",
+        f"  Resolved Pipeline Config — {cfg.month}",
         "─" * 60,
         yaml.dump(display, default_flow_style=False, allow_unicode=True).rstrip(),
         "─" * 60,

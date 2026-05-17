@@ -1,0 +1,555 @@
+"""
+Warehouse module — the single DuckDB store for the post-transformation pipeline.
+
+Background
+----------
+The database-transformation initiative (started 2026-05-17) replaces the prior
+per-month folder layout (raw_temp / prepared / curated / curated/vN / finalized /
+mappings/snapshots) with one DuckDB database partitioned by `report_period`
+(VARCHAR 'YYYY-MM').  See [[database-transformation]] for the full spec.
+
+Phase 1 scope (this file)
+-------------------------
+* `WAREHOUSE_PATH` constant derived from `PipelineConfig.warehouse_path`.
+* `connect()` — context manager yielding a duckdb connection.
+* `init_schema(conn)` — idempotent `CREATE TABLE IF NOT EXISTS` for every
+  table named in the spec.  Subsequent phases (Phase 2 load, Phase 3 misship,
+  Phase 4 UI) will populate them.
+* `period_status(conn, period)` / `assert_writable(conn, period)` — helpers
+  used by the load pipeline to enforce the FINAL-period write guard.
+* CLI entry point: `python -m src.warehouse init` initialises the schema.
+
+Design notes
+------------
+* `fact_revenue` columns mirror `src/sqlmesh_project/models/marts/mart_sqldb_original.sql`
+  (the 63 SQL-DB-2026 business columns + the audit columns it appends).
+* `fact_revenue_adjusted` is identical to `fact_revenue` plus the misship
+  bookkeeping columns: `original_inv_yyyymm`, `misship_flag`, `misship_source_period`.
+* `fact_backlog` and `fact_gl` columns are derived from the raw input schema
+  (`DEFAULT_SCHEMA` in `src.config`) — no mart exists yet.  We snake_case the
+  Excel headers so callers can write SQL without quoting.
+* `fact_misship_ledger` mirrors the existing `data/curated/misship_ledger.parquet`
+  schema, with `report_period` added as the canonical partition key (it equals
+  the ledger row's `source_month_yyyymm`).
+* `dim_*` tables follow the column layout of the corresponding Excel files in
+  `mappings/current/`, with SCD bookkeeping appended:
+  `valid_from_period VARCHAR`, `valid_to_period VARCHAR NULL`, `source_sha256 VARCHAR`.
+* `control_period.status` is CHECK-constrained to ('EMPTY','DRAFT','FINAL').
+* `audit_run.run_type` is CHECK-constrained to ('load','adjusted_rebuild',
+  'finalize','unfinalize').
+
+Lazy config import
+------------------
+This module deliberately avoids importing the legacy pipeline modules
+(`prepare_data.py`, `promote.py`, `finalize.py`, etc.) that were intentionally
+left broken at the end of Phase 1.  `WAREHOUSE_PATH` is resolved by reading
+`src.config.PipelineConfig.warehouse_path` directly, and falls back to the
+default `'data/warehouse.duckdb'` if a settings file cannot be loaded — which
+keeps `python -m src.warehouse init` working in any environment.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import logging
+import sys
+from pathlib import Path
+from typing import Iterator
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Default warehouse path resolution (lazy / fault-tolerant)
+# ---------------------------------------------------------------------------
+
+def _default_warehouse_path() -> str:
+    """
+    Resolve the warehouse path from PipelineConfig.warehouse_path's default.
+
+    We import only `PipelineConfig` from `src.config` — that module is
+    self-contained.  We do NOT call any config loader here, because legacy
+    pipeline modules referenced by config-loading code paths may be broken
+    during the Phase 1 → Phase 2 transition.
+    """
+    try:
+        from src.config import PipelineConfig  # local import; avoids package init cost
+        return PipelineConfig.__dataclass_fields__["warehouse_path"].default
+    except Exception:  # pragma: no cover — defensive fallback
+        return "data/warehouse.duckdb"
+
+
+WAREHOUSE_PATH: str = _default_warehouse_path()
+
+
+# ---------------------------------------------------------------------------
+# Table DDL
+# ---------------------------------------------------------------------------
+
+# Business columns of `fact_revenue` mirror mart_sqldb_original (63 business
+# cols + audit cols).  `report_period` is prepended as the partition key.
+_FACT_REVENUE_COLUMNS: list[tuple[str, str]] = [
+    # Partition key — always first.
+    ("report_period",                   "VARCHAR NOT NULL"),
+
+    # 1-4 Period / date
+    ("inv_yyyymm",                      "VARCHAR"),
+    ("inv_date",                        "DATE"),
+    ("ord_yyyymm",                      "VARCHAR"),
+    ("ord_date",                        "DATE"),
+
+    # 5-8 Customer identification
+    ("end_cust",                        "VARCHAR"),
+    ("bill_to",                         "VARCHAR"),
+    ("name",                            "VARCHAR"),
+    ("cust_type",                       "VARCHAR"),
+
+    # 9-13 Order references
+    ("order_icoe",                      "VARCHAR"),
+    ("sales_order",                     "VARCHAR"),
+    ("icoe",                            "VARCHAR"),
+    ("customer_po",                     "VARCHAR"),
+    ("ord_type",                        "VARCHAR"),
+
+    # 14 Invoice
+    ("invoice_number",                  "VARCHAR"),
+
+    # 15-20 Product
+    ("pc",                              "VARCHAR"),
+    ("pg",                              "VARCHAR"),
+    ("item_group",                      "VARCHAR"),
+    ("item_number",                     "VARCHAR"),
+    ("pn_nohyphen",                     "VARCHAR"),
+    ("customer_item",                   "VARCHAR"),
+
+    # 21-22 Quantity / value (USD)
+    ("qty_invoiced",                    "DOUBLE"),
+    ("ext_inv_val",                     "DOUBLE"),
+
+    # 23-26 Ship-to
+    ("ship_to",                         "VARCHAR"),
+    ("ship_to_cust",                    "VARCHAR"),
+    ("ship_to_country",                 "VARCHAR"),
+    ("ship_to_city",                    "VARCHAR"),
+
+    # 27-33 Pricing / cost (USD + original currency)
+    ("so_price",                        "DOUBLE"),
+    ("cost",                            "DOUBLE"),
+    ("ext_gm",                          "DOUBLE"),
+    ("ext_inv_val_original_currency",   "DOUBLE"),
+    ("price_original_currency",         "DOUBLE"),
+    ("std_cost_original_currency",      "DOUBLE"),
+    ("ext_gm_original_currency",        "DOUBLE"),
+
+    # 34-43 Item / supplier metadata
+    ("description",                     "VARCHAR"),
+    ("site",                            "VARCHAR"),
+    ("emt_supplier",                    "VARCHAR"),
+    ("emt_supplier2",                   "VARCHAR"),
+    ("emt_type",                        "VARCHAR"),
+    ("user_id",                         "VARCHAR"),
+    ("item_added",                      "VARCHAR"),
+    ("design_group",                    "VARCHAR"),
+    ("remarks",                         "VARCHAR"),
+    ("exch_rates",                      "DOUBLE"),
+
+    # 44-45 Domain / currency
+    ("domain",                          "VARCHAR"),
+    ("currency_original",               "VARCHAR"),
+
+    # 46-55 Consol SM / cost breakdown
+    ("consol_sm_usd",                   "DOUBLE"),
+    ("dm_usd",                          "DOUBLE"),
+    ("dl",                              "DOUBLE"),
+    ("burden",                          "DOUBLE"),
+    ("landing",                         "DOUBLE"),
+    ("consol_cost",                     "DOUBLE"),
+    ("calc_consol_cost",                "DOUBLE"),
+    ("calc_sm",                         "DOUBLE"),
+    ("diff_cost",                       "DOUBLE"),
+    ("tor_total",                       "DOUBLE"),
+
+    # 56 Date booked
+    ("date_booked",                     "VARCHAR"),
+
+    # 57-63 Source / OEM / channel / RE lookups
+    ("source",                          "VARCHAR"),
+    ("oem_re",                          "VARCHAR"),
+    ("billto_cust_name_re",             "VARCHAR"),
+    ("channel",                         "VARCHAR"),
+    ("country_re",                      "VARCHAR"),
+    ("wh_re",                           "VARCHAR"),
+    ("prod_series_re",                  "VARCHAR"),
+
+    # Audit columns (after the 63 business columns)
+    ("item_cost_match_status",          "VARCHAR"),
+    ("country_mapping_status",          "VARCHAR"),
+    ("oem_mapping_status",              "VARCHAR"),
+    ("item_cost_fx_rate",               "DOUBLE"),
+    ("item_cost_fx_rate_status",        "VARCHAR"),
+    ("item_cost_total_usd_unit",        "DOUBLE"),
+
+    # Provenance (warehouse-level)
+    ("load_run_id",                     "VARCHAR"),
+    ("loaded_at",                       "TIMESTAMP"),
+]
+
+# `fact_revenue_adjusted` adds misship bookkeeping.  `inv_yyyymm` here is the
+# *effective* reporting month (possibly deferred); `original_inv_yyyymm`
+# preserves the QAD source month.
+_FACT_REVENUE_ADJUSTED_EXTRA: list[tuple[str, str]] = [
+    ("original_inv_yyyymm",             "VARCHAR"),
+    ("misship_flag",                    "INTEGER"),
+    ("misship_source_period",           "VARCHAR"),
+    ("rebuild_run_id",                  "VARCHAR"),
+    ("rebuilt_at",                      "TIMESTAMP"),
+]
+
+# Raw backlog columns — snake_cased from DEFAULT_SCHEMA.order_backlog.
+_FACT_BACKLOG_COLUMNS: list[tuple[str, str]] = [
+    ("report_period",                   "VARCHAR NOT NULL"),
+    ("order_line",                      "VARCHAR"),
+    ("sales_order",                     "VARCHAR"),
+    ("line",                            "VARCHAR"),
+    ("ord_type",                        "VARCHAR"),
+    ("due_yyyymm",                      "VARCHAR"),
+    ("req_yyyymm",                      "VARCHAR"),
+    ("ord_yyyymm",                      "VARCHAR"),
+    ("prom_yyyymm",                     "VARCHAR"),
+    ("due_date",                        "DATE"),
+    ("reqd_date",                       "DATE"),
+    ("ord_date",                        "DATE"),
+    ("prom_date",                       "DATE"),
+    ("end_cust",                        "VARCHAR"),
+    ("pc",                              "VARCHAR"),
+    ("pg",                              "VARCHAR"),
+    ("item_group",                      "VARCHAR"),
+    ("item_number",                     "VARCHAR"),
+    ("pn_no_hyphen",                    "VARCHAR"),
+    ("customer_item",                   "VARCHAR"),
+    ("bill_to",                         "VARCHAR"),
+    ("customer_name",                   "VARCHAR"),
+    ("cust_type",                       "VARCHAR"),
+    ("backlog_qty",                     "BIGINT"),
+    ("ext_backlog_val_usd",             "DOUBLE"),
+    ("buyer_planner",                   "VARCHAR"),
+    ("purchase_order",                  "VARCHAR"),
+    ("ship_to",                         "VARCHAR"),
+    ("ship_to_cust",                    "VARCHAR"),
+    ("ship_to_cntry",                   "VARCHAR"),
+    ("city",                            "VARCHAR"),
+    ("price_usd",                       "DOUBLE"),
+    ("std_cost_usd",                    "DOUBLE"),
+    ("ext_margin_usd",                  "DOUBLE"),
+    ("ext_backlog_val_original",        "DOUBLE"),
+    ("price_original",                  "DOUBLE"),
+    ("std_cost_original",               "DOUBLE"),
+    ("ext_margin_original",             "DOUBLE"),
+    ("description",                     "VARCHAR"),
+    ("emt_supplier",                    "VARCHAR"),
+    ("emt_supplier2",                   "VARCHAR"),
+    ("emt_type",                        "VARCHAR"),
+    ("remarks",                         "VARCHAR"),
+    ("qty_ordered",                     "BIGINT"),
+    ("quantity_shipped",                "BIGINT"),
+    ("qty_invoiced",                    "BIGINT"),
+    ("entered_by",                      "VARCHAR"),
+    ("category",                        "VARCHAR"),
+    ("exch_rates",                      "DOUBLE"),
+    ("domain",                          "VARCHAR"),
+    ("currency_original",               "VARCHAR"),
+    ("load_run_id",                     "VARCHAR"),
+    ("loaded_at",                       "TIMESTAMP"),
+]
+
+# Raw GL columns — snake_cased from DEFAULT_SCHEMA.gl.
+_FACT_GL_COLUMNS: list[tuple[str, str]] = [
+    ("report_period",                   "VARCHAR NOT NULL"),
+    ("date",                            "DATE"),
+    ("account_code",                    "VARCHAR"),
+    ("description",                     "VARCHAR"),
+    ("debit",                           "DOUBLE"),
+    ("credit",                          "DOUBLE"),
+    ("reference",                       "VARCHAR"),
+    ("period",                          "VARCHAR"),
+    ("journal_type",                    "VARCHAR"),
+    ("load_run_id",                     "VARCHAR"),
+    ("loaded_at",                       "TIMESTAMP"),
+]
+
+# Misship ledger — single cross-month table.  Mirrors the existing
+# `data/curated/misship_ledger.parquet` columns; `report_period` equals
+# `source_month_yyyymm` (the period whose load wrote this ledger row).
+_FACT_MISSHIP_LEDGER_COLUMNS: list[tuple[str, str]] = [
+    ("report_period",                   "VARCHAR NOT NULL"),
+    ("invoice_number",                  "VARCHAR"),
+    ("domain",                          "VARCHAR"),
+    ("original_inv_yyyymm",             "VARCHAR"),
+    ("effective_inv_yyyymm",            "VARCHAR"),
+    ("origin_period",                   "VARCHAR"),
+    ("deferred_to_period",              "VARCHAR"),
+    ("reason",                          "VARCHAR"),
+    ("notes",                           "VARCHAR"),
+    ("source_month_yyyymm",             "VARCHAR"),
+    ("load_run_id",                     "VARCHAR"),
+    ("loaded_at",                       "TIMESTAMP"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Dimension (SCD) tables — column layout matches the corresponding xlsx in
+# mappings/current/, plus the three SCD bookkeeping columns.
+# ---------------------------------------------------------------------------
+
+_SCD_TAIL: list[tuple[str, str]] = [
+    ("valid_from_period",               "VARCHAR NOT NULL"),
+    ("valid_to_period",                 "VARCHAR"),  # nullable — NULL = currently open
+    ("source_sha256",                   "VARCHAR"),
+]
+
+_DIM_CUSTOMER_MAPPING_COLUMNS: list[tuple[str, str]] = [
+    ("customer_code",                   "VARCHAR NOT NULL"),
+    ("customer_name",                   "VARCHAR"),
+    ("region",                          "VARCHAR"),
+    ("segment",                         "VARCHAR"),
+    ("sales_rep",                       "VARCHAR"),
+    ("active",                          "VARCHAR"),
+] + _SCD_TAIL
+
+_DIM_ITEM_MAPPING_COLUMNS: list[tuple[str, str]] = [
+    ("item_code",                       "VARCHAR NOT NULL"),
+    ("item_name",                       "VARCHAR"),
+    ("product_family",                  "VARCHAR"),
+    ("product_line",                    "VARCHAR"),
+    ("unit_of_measure",                 "VARCHAR"),
+    ("standard_cost",                   "DOUBLE"),
+] + _SCD_TAIL
+
+# Source: mappings/current/item_cost_lookup.xlsx
+# Business key = (warehouse_code, item_number).
+_DIM_ITEM_COST_COLUMNS: list[tuple[str, str]] = [
+    ("warehouse_code",                  "VARCHAR NOT NULL"),
+    ("item_number",                     "VARCHAR NOT NULL"),
+    ("consol_usd_dm_unit",              "DOUBLE"),
+    ("consol_usd_dl_unit",              "DOUBLE"),
+    ("consol_usd_burden_unit",          "DOUBLE"),
+    ("tor_landing_unit",                "DOUBLE"),
+    ("tor_total_unit",                  "DOUBLE"),
+] + _SCD_TAIL
+
+_DIM_ACCOUNT_MAPPING_COLUMNS: list[tuple[str, str]] = [
+    ("account_code",                    "VARCHAR NOT NULL"),
+    ("account_name",                    "VARCHAR"),
+    ("category",                        "VARCHAR"),
+    ("subcategory",                     "VARCHAR"),
+    ("reporting_line",                  "VARCHAR"),
+    ("active",                          "VARCHAR"),
+] + _SCD_TAIL
+
+# No site_mapping.xlsx exists under mappings/current/ today, but DEFAULT_SCHEMA
+# defines its column layout.  We honour that shape so a future site mapping
+# upload slots in cleanly.
+_DIM_SITE_MAPPING_COLUMNS: list[tuple[str, str]] = [
+    ("site_code",                       "VARCHAR NOT NULL"),
+    ("site_name",                       "VARCHAR"),
+    ("region",                          "VARCHAR"),
+    ("country",                         "VARCHAR"),
+] + _SCD_TAIL
+
+# Source: mappings/current/ItemGroupMapping.xlsx — business key = (pc, pg).
+_DIM_ITEM_GROUP_MAPPING_COLUMNS: list[tuple[str, str]] = [
+    ("pc",                              "VARCHAR NOT NULL"),
+    ("pg",                              "VARCHAR NOT NULL"),
+    ("item_group",                      "VARCHAR"),
+] + _SCD_TAIL
+
+# Source: mappings/current/BillToExclude.xlsx
+# Business key = (domain, bill_to_exclude).
+_DIM_BILLTO_EXCLUDE_COLUMNS: list[tuple[str, str]] = [
+    ("domain",                          "VARCHAR NOT NULL"),
+    ("bill_to_exclude",                 "VARCHAR NOT NULL"),
+] + _SCD_TAIL
+
+# Source: mappings/current/CustTypeMapping.xlsx — business key = cust_type.
+_DIM_CUST_TYPE_MAPPING_COLUMNS: list[tuple[str, str]] = [
+    ("cust_type",                       "VARCHAR NOT NULL"),
+    ("channel",                         "VARCHAR"),
+] + _SCD_TAIL
+
+
+# ---------------------------------------------------------------------------
+# Control / audit tables
+# ---------------------------------------------------------------------------
+
+_CONTROL_PERIOD_DDL = """
+CREATE TABLE IF NOT EXISTS control_period (
+    report_period           VARCHAR PRIMARY KEY,
+    status                  VARCHAR NOT NULL DEFAULT 'EMPTY'
+                              CHECK (status IN ('EMPTY','DRAFT','FINAL')),
+    finalized_at            TIMESTAMP,
+    finalized_by            VARCHAR,
+    last_load_run_id        VARCHAR,
+    control_total_revenue   DOUBLE,
+    control_total_gl        DOUBLE,
+    updated_at              TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+)
+"""
+
+_AUDIT_RUN_DDL = """
+CREATE TABLE IF NOT EXISTS audit_run (
+    run_id                  VARCHAR PRIMARY KEY,
+    report_period           VARCHAR NOT NULL,
+    run_type                VARCHAR NOT NULL
+                              CHECK (run_type IN ('load','adjusted_rebuild','finalize','unfinalize')),
+    started_at              TIMESTAMP NOT NULL,
+    ended_at                TIMESTAMP,
+    rows_deleted            BIGINT,
+    rows_inserted           BIGINT,
+    triggered_by_run_id     VARCHAR,
+    sha256_inputs_json      VARCHAR,
+    notes                   VARCHAR
+)
+"""
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _columns_ddl(name: str, columns: list[tuple[str, str]]) -> str:
+    cols_sql = ",\n    ".join(f"{cn} {ct}" for cn, ct in columns)
+    return f"CREATE TABLE IF NOT EXISTS {name} (\n    {cols_sql}\n)"
+
+
+# Ordered (name, ddl) pairs — init_schema runs them in this sequence.
+def _all_table_ddl() -> list[tuple[str, str]]:
+    fact_revenue_adjusted_cols = _FACT_REVENUE_COLUMNS + _FACT_REVENUE_ADJUSTED_EXTRA
+    return [
+        ("fact_revenue",            _columns_ddl("fact_revenue", _FACT_REVENUE_COLUMNS)),
+        ("fact_revenue_adjusted",   _columns_ddl("fact_revenue_adjusted", fact_revenue_adjusted_cols)),
+        ("fact_backlog",            _columns_ddl("fact_backlog", _FACT_BACKLOG_COLUMNS)),
+        ("fact_gl",                 _columns_ddl("fact_gl", _FACT_GL_COLUMNS)),
+        ("fact_misship_ledger",     _columns_ddl("fact_misship_ledger", _FACT_MISSHIP_LEDGER_COLUMNS)),
+        ("dim_customer_mapping",    _columns_ddl("dim_customer_mapping", _DIM_CUSTOMER_MAPPING_COLUMNS)),
+        ("dim_item_mapping",        _columns_ddl("dim_item_mapping", _DIM_ITEM_MAPPING_COLUMNS)),
+        ("dim_item_cost",           _columns_ddl("dim_item_cost", _DIM_ITEM_COST_COLUMNS)),
+        ("dim_account_mapping",     _columns_ddl("dim_account_mapping", _DIM_ACCOUNT_MAPPING_COLUMNS)),
+        ("dim_site_mapping",        _columns_ddl("dim_site_mapping", _DIM_SITE_MAPPING_COLUMNS)),
+        ("dim_item_group_mapping",  _columns_ddl("dim_item_group_mapping", _DIM_ITEM_GROUP_MAPPING_COLUMNS)),
+        ("dim_billto_exclude",      _columns_ddl("dim_billto_exclude", _DIM_BILLTO_EXCLUDE_COLUMNS)),
+        ("dim_cust_type_mapping",   _columns_ddl("dim_cust_type_mapping", _DIM_CUST_TYPE_MAPPING_COLUMNS)),
+        ("control_period",          _CONTROL_PERIOD_DDL),
+        ("audit_run",               _AUDIT_RUN_DDL),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def connect(path: str | Path | None = None, read_only: bool = False) -> Iterator["duckdb.DuckDBPyConnection"]:  # type: ignore[name-defined]
+    """
+    Context manager yielding a duckdb connection to the warehouse.
+
+    Args:
+        path: override the warehouse location.  Defaults to `WAREHOUSE_PATH`.
+        read_only: if True, opens the database in read-only mode.
+
+    The parent directory of the database file is created automatically.
+    """
+    import duckdb  # local import — keeps this module importable without duckdb
+
+    db_path = Path(path) if path is not None else Path(WAREHOUSE_PATH)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    conn = duckdb.connect(str(db_path), read_only=read_only)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def init_schema(conn) -> list[str]:
+    """
+    Idempotent CREATE TABLE IF NOT EXISTS for every spec'd table.
+
+    Returns the list of table names that the DDL targets.  Safe to call
+    repeatedly on the same database.
+    """
+    tables: list[str] = []
+    for table_name, ddl in _all_table_ddl():
+        conn.execute(ddl)
+        tables.append(table_name)
+    logger.info("warehouse: init_schema applied %d table DDLs", len(tables))
+    return tables
+
+
+def period_status(conn, period: str) -> str:
+    """
+    Return the lifecycle status for `period` ('YYYY-MM').
+
+    Returns 'EMPTY' if no row exists.  Possible return values: 'EMPTY',
+    'DRAFT', 'FINAL'.
+    """
+    row = conn.execute(
+        "SELECT status FROM control_period WHERE report_period = ?",
+        [period],
+    ).fetchone()
+    return row[0] if row else "EMPTY"
+
+
+def assert_writable(conn, period: str) -> None:
+    """
+    Raise `ValueError` if `period` is FINAL.
+
+    Phase 2 load code should call this before any DELETE / INSERT on
+    fact_revenue / fact_backlog / fact_gl / fact_misship_ledger.  Note that
+    `fact_revenue_adjusted` is intentionally exempt — adjusted is derived and
+    may be rebuilt even for FINAL periods (only the immutable source facts
+    require the write guard).
+    """
+    status = period_status(conn, period)
+    if status == "FINAL":
+        raise ValueError(
+            f"report_period {period!r} is FINAL — refuse to write. "
+            "Run an unfinalize step first if this is intentional."
+        )
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+def _cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m src.warehouse",
+        description="Warehouse maintenance commands.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Create all warehouse tables if they don't exist.")
+    p_init.add_argument(
+        "--path",
+        default=None,
+        help=f"Warehouse path (defaults to {WAREHOUSE_PATH!r}).",
+    )
+
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+    if args.command == "init":
+        target = args.path or WAREHOUSE_PATH
+        with connect(target) as conn:
+            tables = init_schema(conn)
+        print(f"warehouse initialised at {target}")
+        print("tables: " + ", ".join(tables))
+        return 0
+
+    parser.error(f"unknown command: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(_cli())
