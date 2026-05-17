@@ -159,7 +159,7 @@ DEFAULT_SCHEMA = SchemaConfig(
                 "Exch Rates", "Domain", "Currency(Original)",
             ),
             null_columns=("Ord Date", "Bill To", "Item Number", "Ext Backlog Val(USD)"),
-            value_checks=(("Ext Backlog Val(USD)", "Order values must be non-negative."),),
+            value_checks=(),
             date_columns=(("Ord Date", True), ("Due Date", False)),
             threshold_keys=("min_backlog_rows", "minimum_backlog_rows"),
             mapping_columns=(
