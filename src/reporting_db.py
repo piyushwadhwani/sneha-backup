@@ -51,7 +51,9 @@ def build_reporting_db(
         else _month_range(ytd_start_yyyymm, report_yyyymm)
     )
 
-    rev_sources, ic_sources = _resolve_sources(scan_yyyymm, finalized_root, curated_root)
+    rev_sources, ic_sources = _resolve_sources(
+        scan_yyyymm, finalized_root, curated_root, report_yyyymm=report_yyyymm
+    )
 
     reporting_dir = _db_path().parent
     reporting_dir.mkdir(parents=True, exist_ok=True)
@@ -126,6 +128,7 @@ def _resolve_sources(
     scan_yyyymm: list[str],
     finalized_root: Path,
     curated_root: Path,
+    report_yyyymm: str | None = None,
 ) -> tuple[list[_RevSource], list[_IcSource]]:
     rev_sources: list[_RevSource] = []
     ic_sources:  list[_IcSource]  = []
@@ -139,15 +142,27 @@ def _resolve_sources(
     for yyyymm in scan_yyyymm:
         year, mm = yyyymm[:4], yyyymm[4:]
 
-        # Revenue: finalized first, then highest curated version
+        # Revenue source priority:
+        #   * Current report month: prefer the latest curated v{N} parquet over
+        #     the finalized parquet. The finalize step snapshots the curated
+        #     output at a point in time and never re-runs on its own; so if a
+        #     misship ledger entry is added (or the model is updated) after a
+        #     finalize, the freshly rebuilt curated/v{N+1}/mart_sqldb.parquet
+        #     is the authoritative version. Without this, reporting.db would
+        #     keep showing pre-deferral inv_yyyymm values until the user
+        #     remembers to re-finalize.
+        #   * Prior YTD months: finalized first (immutable), curated fallback.
+        is_current = (report_yyyymm is not None and yyyymm == report_yyyymm)
         fin_rev = finalized_root / year / mm / "mart_sqldb.parquet"
-        if fin_rev.is_file():
+        cur_path = _find_highest_curated(curated_root / year / mm)
+        if is_current and cur_path is not None:
+            ver = cur_path.parent.name  # e.g. "v5"
+            rev_sources.append((cur_path.as_posix(), yyyymm, False, f"curated/{ver}"))
+        elif fin_rev.is_file():
             rev_sources.append((fin_rev.as_posix(), yyyymm, True, "finalized"))
-        else:
-            cur_path = _find_highest_curated(curated_root / year / mm)
-            if cur_path:
-                ver = cur_path.parent.name  # e.g. "v5"
-                rev_sources.append((cur_path.as_posix(), yyyymm, False, f"curated/{ver}"))
+        elif cur_path is not None:
+            ver = cur_path.parent.name
+            rev_sources.append((cur_path.as_posix(), yyyymm, False, f"curated/{ver}"))
 
         # Item cost: finalized first, prepared/ as fallback so the table is
         # populated even before finalize runs.
@@ -197,7 +212,10 @@ def _create_revenue_table(con: duckdb.DuckDBPyConnection, sources: list[_RevSour
         f"FROM read_parquet('{path}')"
         for path, yyyymm, is_fin, src_ver in sources
     ]
-    con.execute("CREATE TABLE all_revenue AS\n" + "\nUNION ALL\n".join(parts))
+    # UNION ALL BY NAME aligns columns across sources whose schemas drifted
+    # over time (e.g. older finalized parquets predate the misship_flag /
+    # original_inv_yyyymm columns added when the misship ledger shipped).
+    con.execute("CREATE TABLE all_revenue AS\n" + "\nUNION ALL BY NAME\n".join(parts))
 
 
 def _create_item_cost_table(con: duckdb.DuckDBPyConnection, sources: list[_IcSource]) -> None:
@@ -208,7 +226,7 @@ def _create_item_cost_table(con: duckdb.DuckDBPyConnection, sources: list[_IcSou
         f"SELECT *, '{yyyymm}' AS finalized_yyyymm FROM read_parquet('{path}')"
         for path, yyyymm in sources
     ]
-    con.execute("CREATE TABLE all_item_cost AS\n" + "\nUNION ALL\n".join(parts))
+    con.execute("CREATE TABLE all_item_cost AS\n" + "\nUNION ALL BY NAME\n".join(parts))
 
 
 # ── incremental helpers ───────────────────────────────────────────────────────
@@ -219,10 +237,43 @@ def _delete_months(con: duckdb.DuckDBPyConnection, months: list[str]) -> None:
         con.execute("DELETE FROM all_item_cost WHERE finalized_yyyymm = ?", [m])
 
 
+def _existing_columns(con: duckdb.DuckDBPyConnection, table: str) -> dict[str, str]:
+    rows = con.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_name = ?",
+        [table],
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def _align_schema_from_parquet(
+    con: duckdb.DuckDBPyConnection, table: str, parquet_path: str
+) -> None:
+    """ALTER the target table to add any columns present in *parquet_path* but
+    missing from *table*. Required for incremental inserts when an older
+    snapshot of the DB was created before some columns existed in the source
+    parquets (e.g. misship_flag added when the misship ledger shipped).
+    """
+    existing = _existing_columns(con, table)
+    src_cols = con.execute(
+        f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM "
+        f"read_parquet('{parquet_path}')) AS d"
+    ).fetchall()
+    for col_name, col_type in src_cols:
+        if col_name not in existing:
+            con.execute(f'ALTER TABLE {table} ADD COLUMN "{col_name}" {col_type}')
+            existing[col_name] = col_type
+
+
 def _insert_revenue(con: duckdb.DuckDBPyConnection, sources: list[_RevSource]) -> None:
+    # INSERT BY NAME aligns each source's columns to the existing all_revenue
+    # schema, filling missing columns with NULL. Required because finalized
+    # parquets from older months may lack columns added in later mart_sqldb
+    # revisions (e.g. misship_flag, original_inv_yyyymm).
     for path, yyyymm, is_fin, src_ver in sources:
+        _align_schema_from_parquet(con, "all_revenue", path)
         con.execute(
-            f"INSERT INTO all_revenue "
+            f"INSERT INTO all_revenue BY NAME "
             f"SELECT *, '{yyyymm}' AS finalized_yyyymm, "
             f"{'TRUE' if is_fin else 'FALSE'} AS is_finalized, "
             f"'{src_ver}' AS source_version "
@@ -232,8 +283,9 @@ def _insert_revenue(con: duckdb.DuckDBPyConnection, sources: list[_RevSource]) -
 
 def _insert_item_cost(con: duckdb.DuckDBPyConnection, sources: list[_IcSource]) -> None:
     for path, yyyymm in sources:
+        _align_schema_from_parquet(con, "all_item_cost", path)
         con.execute(
-            f"INSERT INTO all_item_cost "
+            f"INSERT INTO all_item_cost BY NAME "
             f"SELECT *, '{yyyymm}' AS finalized_yyyymm FROM read_parquet('{path}')"
         )
 
