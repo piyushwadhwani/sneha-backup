@@ -17,6 +17,7 @@ from src.ui.components.status import section_header, warning_banner
 from src.ui.services.misship_service import (
     MASTER_PARQUET_RELPATH,
     MISSHIP_RAW_FILENAME,
+    build_master_ledger,
     enrich_with_revenue,
     load_master_ledger,
     read_misship_xlsx,
@@ -44,31 +45,111 @@ def _master_parquet_path(config: dict[str, Any]) -> Path:
     return _data_root(config) / "curated" / "misship_ledger.parquet"
 
 
+def _raw_root(config: dict[str, Any]) -> Path:
+    paths_cfg = config.get("paths", {}) or {}
+    return Path(paths_cfg.get("raw_root", _data_root(config) / "raw"))
+
+
+def _stale_raw_misship_files(config: dict[str, Any]) -> list[Path]:
+    """Return promoted misship.xlsx files newer than the master ledger parquet.
+
+    The View tab reads the curated parquet, which is only rebuilt by the
+    pipeline. If the user promoted a new upload but hasn't re-run the
+    pipeline, the view would silently show stale effective months. This
+    helper lets the UI surface that gap and offer an in-place rebuild.
+    """
+    raw_root = _raw_root(config)
+    master_path = _master_parquet_path(config)
+    if not raw_root.is_dir():
+        return []
+    master_mtime = master_path.stat().st_mtime if master_path.is_file() else 0.0
+    newer: list[Path] = []
+    for year_dir in raw_root.iterdir():
+        if not year_dir.is_dir() or not year_dir.name.isdigit():
+            continue
+        for month_dir in year_dir.iterdir():
+            if not month_dir.is_dir() or not month_dir.name.isdigit():
+                continue
+            f = month_dir / MISSHIP_RAW_FILENAME
+            if f.is_file() and f.stat().st_mtime > master_mtime:
+                newer.append(f)
+    return newer
+
+
+def _rebuild_master_ledger(config: dict[str, Any]):
+    """Rebuild data/curated/misship_ledger.parquet from data/raw/.
+
+    Mirrors what run_sqlmesh.py does in its step 1b, but without invoking
+    SQLMesh — used by the View tab's "Rebuild ledger now" button so users
+    can see their just-promoted xlsx without waiting for the full pipeline.
+    The downstream mart_sqldb stays on the previous ledger until the next
+    pipeline run, which is the trade-off the user accepted by clicking.
+    """
+    from src.run_sqlmesh import _build_misship_original_month_lookup
+
+    raw_root = _raw_root(config)
+    master_path = _master_parquet_path(config)
+    lookup = _build_misship_original_month_lookup(config)
+    return build_master_ledger(raw_root, master_path, lookup_original_month=lookup)
+
+
 def _candidate_revenue_parquets(config: dict[str, Any]) -> list[Path]:
-    """All mart_sqldb_original parquets (curated current + all finalized months)."""
+    """Best mart_sqldb_original parquet per (year, month).
+
+    Resolution per month, in priority order:
+      1. finalized/YYYY/MM/mart_sqldb_original.parquet
+      2. finalized/YYYY/MM/mart_sqldb.parquet (legacy filename)
+      3. curated/YYYY/MM/v<N>/mart_sqldb_original.parquet (highest N)
+      4. curated/YYYY/MM/v<N>/mart_sqldb.parquet           (highest N, legacy)
+
+    De-duping by month matters because SUM(ext_inv_val) in the lookup
+    would otherwise double-count any invoice that appears in both a
+    finalized parquet and its (often identical) curated source — which is
+    exactly what was producing 2x amounts in the ledger view.
+    """
     paths_cfg = config.get("paths", {}) or {}
     data_root = _data_root(config)
 
-    found: list[Path] = []
+    def _version_num(version_dir_name: str) -> int:
+        # 'v5' -> 5, 'vfoo' / unparseable -> -1 (loses to any real version).
+        try:
+            return int(version_dir_name.lstrip("v"))
+        except ValueError:
+            return -1
+
+    chosen: dict[tuple[str, str], Path] = {}
+
     finalized_root = Path(paths_cfg.get("finalized_root", data_root / "finalized"))
     if finalized_root.is_dir():
         for parquet in finalized_root.glob("*/*/mart_sqldb_original.parquet"):
-            found.append(parquet)
+            key = (parquet.parent.parent.name, parquet.parent.name)
+            chosen[key] = parquet
         for legacy in finalized_root.glob("*/*/mart_sqldb.parquet"):
-            sibling = legacy.parent / "mart_sqldb_original.parquet"
-            if not sibling.is_file():
-                found.append(legacy)
+            key = (legacy.parent.parent.name, legacy.parent.name)
+            chosen.setdefault(key, legacy)
 
     curated_root = Path(paths_cfg.get("curated_root", data_root / "curated"))
     if curated_root.is_dir():
+        # Per-month: pick the highest curated version, preferring the
+        # mart_sqldb_original.parquet name over the legacy mart_sqldb.parquet.
+        per_month: dict[tuple[str, str], tuple[int, int, Path]] = {}
+        # tuple ordering: (version_num, name_priority, path)
+        # name_priority 1 = mart_sqldb_original (preferred), 0 = mart_sqldb (legacy)
         for parquet in curated_root.glob("*/*/v*/mart_sqldb_original.parquet"):
-            found.append(parquet)
+            key = (parquet.parent.parent.parent.name, parquet.parent.parent.name)
+            cand = (_version_num(parquet.parent.name), 1, parquet)
+            if key not in per_month or cand > per_month[key]:
+                per_month[key] = cand
         for legacy in curated_root.glob("*/*/v*/mart_sqldb.parquet"):
-            sibling = legacy.parent / "mart_sqldb_original.parquet"
-            if not sibling.is_file():
-                found.append(legacy)
+            key = (legacy.parent.parent.parent.name, legacy.parent.parent.name)
+            cand = (_version_num(legacy.parent.name), 0, legacy)
+            if key not in per_month or cand > per_month[key]:
+                per_month[key] = cand
+        for key, (_v, _p, path) in per_month.items():
+            # Curated only fills in months that finalized doesn't already cover.
+            chosen.setdefault(key, path)
 
-    return found
+    return list(chosen.values())
 
 
 def _build_revenue_lookup(config: dict[str, Any]):
@@ -107,8 +188,27 @@ def _build_revenue_lookup(config: dict[str, Any]):
                 normalised_months.add(m_str)
             elif _MONTH_RE.match(m_str):
                 normalised_months.add(m_str.replace("-", ""))
+
+        # Pick the customer-name column that's actually present across the
+        # parquet set. Older finalized/curated mart_sqldb parquets expose `name`;
+        # the current mart_sqldb_original model emits `customer_name`. Referencing
+        # one that isn't present in ANY file raises a Binder error and breaks
+        # every lookup — which validate.py would mask as "unresolved".
+        union_cols = {
+            row[0]
+            for row in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet({paths_sql}, union_by_name=true)"
+            ).fetchall()
+        }
     finally:
         con.close()
+
+    if "customer_name" in union_cols:
+        customer_expr = "ANY_VALUE(customer_name)"
+    elif "name" in union_cols:
+        customer_expr = "ANY_VALUE(name)"
+    else:
+        customer_expr = "CAST(NULL AS VARCHAR)"
 
     def lookup(invoice: str, domain: str, original_yyyymm: str) -> dict[str, Any] | None:
         if not invoice or not original_yyyymm:
@@ -118,7 +218,7 @@ def _build_revenue_lookup(config: dict[str, Any]):
         try:
             sql = f"""
               SELECT
-                ANY_VALUE(customer_name) AS customer_name,
+                {customer_expr} AS customer_name,
                 SUM(TRY_CAST(ext_inv_val AS DOUBLE)) AS amount
               FROM read_parquet({paths_sql}, union_by_name=true)
               WHERE UPPER(TRIM(CAST(invoice_number AS VARCHAR))) = ?
@@ -153,12 +253,45 @@ def _row_style(row_unresolved: bool, no_revenue_yet: bool) -> str:
 
 def _render_view_tab(config: dict[str, Any]) -> None:
     master_path = _master_parquet_path(config)
-    rows = load_master_ledger(master_path)
 
     st.caption(
         f"Master ledger: `{master_path}` — rebuilt automatically each pipeline run "
         f"by appending every promoted `data/raw/YYYY/MM/{MISSHIP_RAW_FILENAME}`."
     )
+
+    # If the user promoted a new misship.xlsx but hasn't re-run the pipeline,
+    # the ledger parquet (and therefore this view) is stale. Offer an in-place
+    # rebuild so they can see their updated effective months immediately.
+    stale = _stale_raw_misship_files(config)
+    if stale:
+        rel = ", ".join(str(p.relative_to(_data_root(config).parent)) for p in stale[:5])
+        more = "" if len(stale) <= 5 else f" (+{len(stale) - 5} more)"
+        st.warning(
+            f"{len(stale)} promoted misship file(s) are newer than the ledger: "
+            f"{rel}{more}. The view below still reflects the LAST pipeline run. "
+            f"Click below to rebuild the ledger from `data/raw/` now."
+        )
+        if st.button("Rebuild ledger from raw uploads", key="misship_rebuild_now", type="primary"):
+            try:
+                res = _rebuild_master_ledger(config)
+            except Exception as exc:
+                st.error(f"Rebuild failed: {exc}")
+            else:
+                st.success(
+                    f"Rebuilt ledger: {res.row_count} row(s) from "
+                    f"{len(res.source_files)} file(s); "
+                    f"{res.duplicates_overridden} latest-wins override(s); "
+                    f"{res.resolved_original_count} original-month auto-resolved; "
+                    f"{len(res.unresolved_original)} unresolved, "
+                    f"{len(res.ambiguous_original)} ambiguous. "
+                    f"Note: mart_sqldb won't pick this up until the next pipeline run."
+                )
+                if res.errors:
+                    with st.expander(f"{len(res.errors)} build issue(s)"):
+                        for e in res.errors[:50]:
+                            st.write(f"- {e}")
+
+    rows = load_master_ledger(master_path)
 
     if not rows:
         st.info(

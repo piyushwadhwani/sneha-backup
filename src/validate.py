@@ -532,6 +532,7 @@ class ValidationRunner:
             return
 
         unresolved: list[str] = []
+        first_lookup_error: Exception | None = None
         for r in rows:
             inv = str(r.get("invoice_number", "")).strip().upper()
             dom = str(r.get("domain", "") or "").strip().upper()
@@ -540,10 +541,23 @@ class ValidationRunner:
                 continue
             try:
                 match = lookup(inv, dom, orig)
-            except Exception:
-                match = None
+            except Exception as exc:
+                # Schema mismatch / broken parquet — surface as a real warning
+                # instead of silently treating every row as unresolved.
+                if first_lookup_error is None:
+                    first_lookup_error = exc
+                continue
             if match is None:
                 unresolved.append(f"{inv} (domain={dom or 'any'}, orig={orig})")
+
+        if first_lookup_error is not None:
+            self._emit_warn(
+                check_name,
+                f"revenue lookup raised {type(first_lookup_error).__name__}: "
+                f"{first_lookup_error}",
+                "lookup broken",
+            )
+            return
 
         if not unresolved:
             self._emit_pass(check_name, f"{len(rows)} rows OK")

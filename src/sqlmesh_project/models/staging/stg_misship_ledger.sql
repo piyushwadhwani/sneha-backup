@@ -5,11 +5,12 @@
 -- Columns:
 --   invoice_number              VARCHAR  (UPPER/TRIM)
 --   domain                      VARCHAR  (UPPER/TRIM, NULL if blank in CSV)
---   original_inv_yyyymm         VARCHAR  (YYYYMM, e.g. '202604')
---   effective_inv_yyyymm        VARCHAR  (YYYYMM, e.g. '202605')
+--   original_inv_yyyymm         INTEGER  (YYYYMM, e.g. 202604)
+--   effective_inv_yyyymm        INTEGER  (YYYYMM, e.g. 202605)
 --
--- The CSV stores months as 'YYYY-MM'; we strip the dash so the column lines up
--- with mart_sqldb.inv_yyyymm (VARCHAR YYYYMM).  When the file does not exist
+-- The xlsx stores months as 'YYYY-MM'; we strip the dash and cast to INTEGER
+-- so the column lines up with mart_sqldb.inv_yyyymm (INTEGER YYYYMM produced
+-- by TRY_CAST in the stg_*_revenue models).  When the ledger does not exist
 -- (fresh repo, no ledger entries) the macro returns a zero-row SELECT of the
 -- same shape — safe at plan time without any conditional Python in the pipeline.
 

@@ -11,8 +11,8 @@ _EMPTY_LEDGER_SQL = """
 SELECT
   CAST(NULL AS VARCHAR) AS invoice_number,
   CAST(NULL AS VARCHAR) AS domain,
-  CAST(NULL AS VARCHAR) AS original_inv_yyyymm,
-  CAST(NULL AS VARCHAR) AS effective_inv_yyyymm
+  CAST(NULL AS INTEGER) AS original_inv_yyyymm,
+  CAST(NULL AS INTEGER) AS effective_inv_yyyymm
 WHERE 1=0
 """
 
@@ -162,12 +162,17 @@ def misship_ledger_select(evaluator) -> exp.Expression:
         return sqlglot.parse_one(_EMPTY_LEDGER_SQL, dialect="duckdb")
 
     resolved = str(ledger_path.resolve()).replace("\\", "/")
+    # The month columns are emitted as INTEGER (e.g. 202604, 202605) to match
+    # the type produced by staging revenue models (TRY_CAST(... AS INTEGER))
+    # and the finalized prior-month parquets. Without this cast, the COALESCE
+    # in mart_sqldb / curated_revenue_monthly raises a Binder error:
+    # "Cannot mix values of type VARCHAR and INTEGER in COALESCE".
     sql = f"""
     SELECT
       UPPER(TRIM(CAST(invoice_number AS VARCHAR))) AS invoice_number,
       NULLIF(UPPER(TRIM(CAST(domain AS VARCHAR))), '') AS domain,
-      REPLACE(CAST(original_inv_yyyymm  AS VARCHAR), '-', '') AS original_inv_yyyymm,
-      REPLACE(CAST(effective_inv_yyyymm AS VARCHAR), '-', '') AS effective_inv_yyyymm
+      TRY_CAST(REPLACE(CAST(original_inv_yyyymm  AS VARCHAR), '-', '') AS INTEGER) AS original_inv_yyyymm,
+      TRY_CAST(REPLACE(CAST(effective_inv_yyyymm AS VARCHAR), '-', '') AS INTEGER) AS effective_inv_yyyymm
     FROM read_parquet('{resolved}')
     WHERE NULLIF(TRIM(CAST(invoice_number AS VARCHAR)), '') IS NOT NULL
     """

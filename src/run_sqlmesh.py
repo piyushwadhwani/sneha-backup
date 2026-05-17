@@ -313,6 +313,11 @@ def _run_sqlmesh_plan(
     from sqlmesh import Context
     from sqlmesh.core.config import Config, GatewayConfig
     from sqlmesh.core.config.connection import DuckDBConnectionConfig
+    from sqlmesh.core.console import (
+        create_console,
+        get_console,
+        set_console,
+    )
 
     sm_config = Config(
         gateways={
@@ -325,9 +330,17 @@ def _run_sqlmesh_plan(
         default_target_environment="prod",
     )
 
+    # When SQLMesh is instantiated programmatically (no CLI bootstrap), the
+    # global console defaults to NoopConsole — which silently swallows the
+    # "Failed models" detail that follows a BinderException, leaving only the
+    # generic "Plan application failed." message. Install a real terminal
+    # console so the underlying model error reaches stdout.
+    prev_console = get_console()
+    set_console(create_console())
+
     ctx = Context(paths=[str(sm_project_path)], config=sm_config)
     try:
-        logger.info("Running SQLMesh plan → apply (environment: prod)")
+        logger.info("Running SQLMesh plan -> apply (environment: prod)")
         ctx.plan(
             environment="prod",
             auto_apply=True,
@@ -337,6 +350,7 @@ def _run_sqlmesh_plan(
         logger.info("SQLMesh plan completed successfully")
     finally:
         ctx.close()
+        set_console(prev_console)
 
 
 def _build_compatibility_views(con: duckdb.DuckDBPyConnection, result: TransformResult) -> None:
