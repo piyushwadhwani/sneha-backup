@@ -125,6 +125,7 @@ class ValidationRunner:
         self._check_mapping_columns()
         self._check_mapping_duplicates()
         self._check_referential_integrity()
+        self._check_misship_unresolved_invoices()
 
         report = self.build_report()
         self._print_summary(report)
@@ -485,6 +486,76 @@ class ValidationRunner:
                     f"Add these codes to {mapping_path.as_posix()}"
                 )
                 self._emit_warn(check_name, message, f"{len(unknown)} unknown", message)
+
+    def _check_misship_unresolved_invoices(self) -> None:
+        """Check that every active row in the misship master ledger resolves to
+        an invoice in some month's curated revenue (mart_sqldb_original).
+
+        Unresolved invoices typically mean a typo in the uploaded xlsx or that
+        the source month for that invoice hasn't been loaded yet.  Reported as
+        an ERROR so the user has to consciously address them.
+
+        # TODO(misship-validation): the broader validation pass (see
+        # misship_service.py header) should also cover:
+        #   * multi-domain ambiguity when DOMAIN is blank in an upload
+        #   * amount mismatch between upload and revenue table
+        #   * duplicate invoice+domain across months (latest-wins warn)
+        #   * malformed YYYY-MM in any month column
+        """
+        check_name = "MisShip unresolved invoices"
+        try:
+            from src.ui.services.misship_service import (
+                MASTER_PARQUET_RELPATH,
+                load_master_ledger,
+            )
+        except Exception as exc:
+            self._emit_warn(check_name, f"misship_service import failed: {exc}", "skipped")
+            return
+
+        misship_cfg = self.config.get("misship", {}) or {}
+        master_path = Path(misship_cfg.get(
+            "ledger_path",
+            str(Path("data") / "curated" / "misship_ledger.parquet"),
+        ))
+        rows = load_master_ledger(master_path)
+        if not rows:
+            self._emit_pass(check_name, "no entries")
+            return
+
+        # Use the same parquet discovery the misship page uses — keeps both
+        # surfaces consistent about what "available revenue" means.
+        try:
+            from src.ui.pages.misship import _build_revenue_lookup
+            lookup, _months = _build_revenue_lookup(self.config)
+        except Exception as exc:
+            self._emit_warn(check_name, f"revenue lookup unavailable: {exc}", "skipped")
+            return
+
+        unresolved: list[str] = []
+        for r in rows:
+            inv = str(r.get("invoice_number", "")).strip().upper()
+            dom = str(r.get("domain", "") or "").strip().upper()
+            orig = str(r.get("original_inv_yyyymm", "")).strip()
+            if not inv or not orig:
+                continue
+            try:
+                match = lookup(inv, dom, orig)
+            except Exception:
+                match = None
+            if match is None:
+                unresolved.append(f"{inv} (domain={dom or 'any'}, orig={orig})")
+
+        if not unresolved:
+            self._emit_pass(check_name, f"{len(rows)} rows OK")
+            return
+
+        examples = "; ".join(unresolved[:5])
+        message = (
+            f"{len(unresolved)} misship invoice(s) not found in any revenue table. "
+            f"Examples: {examples}. Fix the uploaded misship.xlsx for the affected "
+            f"source month(s) and re-promote."
+        )
+        self._emit_error(check_name, message, f"{len(unresolved)} unresolved", message)
 
     def _print_summary(self, report: ValidationReport) -> None:
         status_color = Fore.GREEN if report.passed else Fore.RED

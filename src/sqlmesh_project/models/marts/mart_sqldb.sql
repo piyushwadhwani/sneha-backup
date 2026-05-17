@@ -20,8 +20,9 @@
 --
 -- The ledger join uses (invoice_number, domain).  When a ledger row has a
 -- NULL domain it matches every domain for that invoice (used when invoice
--- numbers are globally unique).  Domain conflicts are prevented at import time
--- by misship_service.MisShipLedger.import_csv().
+-- numbers are globally unique).  The master ledger parquet is built by
+-- misship_service.build_master_ledger() from monthly raw uploads, with
+-- latest-month-wins dedupe on (invoice_number, domain).
 
 MODEL (
   name reporting_automation.mart_sqldb,

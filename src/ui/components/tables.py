@@ -58,30 +58,3 @@ def currency(value: float) -> str:
     return f"${value:,.2f}"
 
 
-def show_misship_table(entries: list[Any], include_closed: bool = False) -> None:
-    if not entries:
-        st.info("No MisShip entries found.")
-        return
-    rows = []
-    for e in entries:
-        if not include_closed and e.status == "closed":
-            continue
-        rows.append({
-            "Invoice #": e.invoice_number,
-            "Domain": getattr(e, "domain", "") or "(any)",
-            "Customer": e.customer,
-            "Amount": currency(e.amount),
-            "Original Month": e.original_inv_yyyymm,
-            "Effective Month": e.effective_inv_yyyymm,
-            "Status": e.status,
-            "Reason": e.reason,
-            "Notes": e.notes,
-            "Updated": e.updated_at[:10] if e.updated_at else "",
-            "row_id": e.row_id,
-        })
-    if not rows:
-        st.info("No entries to display.")
-        return
-    display_cols = [c for c in rows[0] if c != "row_id"]
-    display_rows = [{k: r[k] for k in display_cols} for r in rows]
-    st.dataframe(display_rows, use_container_width=True, hide_index=True)

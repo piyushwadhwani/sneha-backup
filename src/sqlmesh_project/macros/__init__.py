@@ -134,23 +134,29 @@ def ytd_prior_months_union(evaluator) -> exp.Expression:
 def misship_ledger_select(evaluator) -> exp.Expression:
     """Return the SELECT body for stg_misship_ledger.
 
-    Reads the mis-ship ledger CSV at MISSHIP_LEDGER_PATH (default:
-    data/misship_ledger.csv).  Returns a zero-row, correctly-shaped SELECT
-    when the file is missing so the model is still materialisable on a fresh
-    repository with no ledger entries yet.
+    Reads the mis-ship ledger parquet at MISSHIP_LEDGER_PATH (default:
+    data/curated/misship_ledger.parquet).  Returns a zero-row, correctly-shaped
+    SELECT when the file is missing so the model is still materialisable on a
+    fresh repository with no ledger entries yet.
 
-    CSV column conventions (written by src/ui/services/misship_service.py):
-      invoice_number, domain, original_inv_yyyymm, effective_inv_yyyymm, status, ...
+    The parquet is built by src/ui/services/misship_service.build_master_ledger()
+    by appending all promoted monthly raws under data/raw/YYYY/MM/misship.xlsx
+    with latest-month-wins dedupe on (invoice_number, domain).
+
+    Parquet columns (written by misship_service):
+      invoice_number, domain, original_inv_yyyymm, effective_inv_yyyymm,
+      reason, notes, source_month_yyyymm
     Where original_inv_yyyymm / effective_inv_yyyymm are 'YYYY-MM' strings.
     The macro normalises invoice_number / domain (UPPER+TRIM) and strips the
     dash from the month columns so they line up with mart_sqldb.inv_yyyymm
-    (VARCHAR 'YYYYMM').  Only rows with status='active' are returned.
+    (VARCHAR 'YYYYMM').  There is no status concept — every uploaded row is
+    treated as active; corrections happen by re-uploading the source month.
     """
     ledger_path_var = evaluator.var("MISSHIP_LEDGER_PATH", None)
     if ledger_path_var:
         ledger_path = Path(str(ledger_path_var))
     else:
-        ledger_path = Path("data") / "misship_ledger.csv"
+        ledger_path = Path("data") / "curated" / "misship_ledger.parquet"
 
     if not ledger_path.is_file():
         return sqlglot.parse_one(_EMPTY_LEDGER_SQL, dialect="duckdb")
@@ -162,8 +168,7 @@ def misship_ledger_select(evaluator) -> exp.Expression:
       NULLIF(UPPER(TRIM(CAST(domain AS VARCHAR))), '') AS domain,
       REPLACE(CAST(original_inv_yyyymm  AS VARCHAR), '-', '') AS original_inv_yyyymm,
       REPLACE(CAST(effective_inv_yyyymm AS VARCHAR), '-', '') AS effective_inv_yyyymm
-    FROM read_csv_auto('{resolved}', header=true, all_varchar=true)
-    WHERE LOWER(TRIM(CAST(status AS VARCHAR))) = 'active'
-      AND NULLIF(TRIM(CAST(invoice_number AS VARCHAR)), '') IS NOT NULL
+    FROM read_parquet('{resolved}')
+    WHERE NULLIF(TRIM(CAST(invoice_number AS VARCHAR)), '') IS NOT NULL
     """
     return sqlglot.parse_one(sql, dialect="duckdb")

@@ -56,14 +56,14 @@ from src.ui.services.config_service import (  # noqa: E402
 # ---------------------------------------------------------------------------
 PAGES = {
     "📊 Dashboard": dashboard,
-    "📈 Analytics": analytics,
     "⚙️ Configuration": configuration,
     "⬇️ Downloads": downloads,
+    "🚢 MisShip Ledger": misship,
     "📁 Files / Promote": files,
     "🔄 Transform / Database": transform,
     "✅ Validation": validation,
-    "🚢 MisShip Ledger": misship,
     "📄 Excel Reports": excel_refresh,
+    "📈 Analytics": analytics,
     "🕵️ Anonymization": anonymization,
     "📋 Logs / Diagnostics": logs,
     "🔧 Advanced": advanced,

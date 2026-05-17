@@ -1,328 +1,304 @@
-"""Tests for MisShip ledger validation rules and CRUD operations."""
+"""Tests for the misship xlsx reader and master parquet appender."""
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
 import pytest
+from openpyxl import Workbook
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.ui.services.misship_service import MisShipEntry, MisShipLedger
+from src.ui.services.misship_service import (
+    MISSHIP_RAW_FILENAME,
+    XlsxRow,
+    build_master_ledger,
+    enrich_with_revenue,
+    load_master_ledger,
+    read_misship_xlsx,
+    save_uploaded_misship,
+)
 
 
-def make_entry(**kwargs) -> MisShipEntry:
-    defaults = dict(
-        invoice_number="INV-001",
-        original_inv_yyyymm="202501",
-        effective_inv_yyyymm="202502",
-        customer="Acme",
-        amount=1000.0,
-        reason="Late shipment",
-        status="active",
+# -------------------------------------------------------------------------
+# xlsx helpers
+# -------------------------------------------------------------------------
+
+def _write_misship_xlsx(path: Path, rows: list[dict]) -> None:
+    wb = Workbook()
+    ws = wb.active
+    headers = ["INVOICE_NUMBER", "EFFECTIVE_MONTH", "DOMAIN", "ORIGINAL_MONTH", "REASON", "NOTES"]
+    ws.append(headers)
+    for r in rows:
+        ws.append([r.get(h, "") for h in headers])
+    wb.save(path)
+
+
+def _seed_raw_misship(raw_root: Path, yyyymm: str, rows: list[dict]) -> Path:
+    year, month = yyyymm[:4], yyyymm[4:]
+    folder = raw_root / year / month
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / MISSHIP_RAW_FILENAME
+    _write_misship_xlsx(path, rows)
+    return path
+
+
+# -------------------------------------------------------------------------
+# read_misship_xlsx
+# -------------------------------------------------------------------------
+
+def test_read_basic(tmp_path):
+    p = tmp_path / "m.xlsx"
+    _write_misship_xlsx(p, [
+        {"INVOICE_NUMBER": "INV-1", "EFFECTIVE_MONTH": "2026-06", "DOMAIN": "HSIOUSA"},
+        {"INVOICE_NUMBER": "inv-2", "EFFECTIVE_MONTH": "202607",  "DOMAIN": ""},
+    ])
+    result = read_misship_xlsx(p, upload_yyyymm="2026-05")
+    assert result.ok, result.errors
+    assert len(result.rows) == 2
+    assert result.rows[0].invoice_number == "INV-1"
+    assert result.rows[0].domain == "HSIOUSA"
+    assert result.rows[1].invoice_number == "INV-2"
+    assert result.rows[1].domain == ""
+    assert result.rows[1].effective_inv_yyyymm == "2026-07"
+    # ORIGINAL_MONTH absent in the xlsx — left empty for build-time resolution
+    # against revenue tables (no longer defaulted to upload month).
+    assert result.rows[0].original_inv_yyyymm == ""
+    assert result.rows[1].original_inv_yyyymm == ""
+
+
+def test_read_explicit_original_month_preserved(tmp_path):
+    p = tmp_path / "m.xlsx"
+    _write_misship_xlsx(p, [
+        {"INVOICE_NUMBER": "INV-1", "EFFECTIVE_MONTH": "2026-06",
+         "DOMAIN": "HSIOUSA", "ORIGINAL_MONTH": "2026-04"},
+    ])
+    result = read_misship_xlsx(p, upload_yyyymm="2026-05")
+    assert result.ok, result.errors
+    assert result.rows[0].original_inv_yyyymm == "2026-04"
+
+
+def test_blank_invoice_is_error(tmp_path):
+    p = tmp_path / "m.xlsx"
+    _write_misship_xlsx(p, [{"INVOICE_NUMBER": "", "EFFECTIVE_MONTH": "2026-06"}])
+    result = read_misship_xlsx(p, upload_yyyymm="2026-05")
+    assert not result.ok
+    assert any("INVOICE_NUMBER" in e for e in result.errors)
+
+
+def test_invalid_effective_month_is_error(tmp_path):
+    p = tmp_path / "m.xlsx"
+    _write_misship_xlsx(p, [{"INVOICE_NUMBER": "INV-1", "EFFECTIVE_MONTH": "06-2026"}])
+    result = read_misship_xlsx(p, upload_yyyymm="2026-05")
+    assert not result.ok
+    assert any("EFFECTIVE_MONTH" in e for e in result.errors)
+
+
+def test_effective_before_original_is_error(tmp_path):
+    p = tmp_path / "m.xlsx"
+    _write_misship_xlsx(p, [{
+        "INVOICE_NUMBER": "INV-1",
+        "EFFECTIVE_MONTH": "2026-04",
+        "ORIGINAL_MONTH": "2026-06",
+    }])
+    result = read_misship_xlsx(p, upload_yyyymm="2026-05")
+    assert not result.ok
+    assert any("EFFECTIVE_MONTH" in e for e in result.errors)
+
+
+def test_missing_required_column_is_error(tmp_path):
+    p = tmp_path / "m.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["INVOICE_NUMBER", "DOMAIN"])
+    ws.append(["INV-1", "HSIOUSA"])
+    wb.save(p)
+    result = read_misship_xlsx(p, upload_yyyymm="2026-05")
+    assert not result.ok
+    assert any("EFFECTIVE_MONTH" in e for e in result.errors)
+
+
+# -------------------------------------------------------------------------
+# build_master_ledger
+# -------------------------------------------------------------------------
+
+def test_build_master_appends_and_dedupes_latest_wins(tmp_path):
+    raw_root = tmp_path / "raw"
+    master_path = tmp_path / "curated" / "misship_ledger.parquet"
+
+    _seed_raw_misship(raw_root, "202604", [
+        {"INVOICE_NUMBER": "INV-A", "EFFECTIVE_MONTH": "2026-05", "DOMAIN": "HSIOUSA"},
+        {"INVOICE_NUMBER": "INV-B", "EFFECTIVE_MONTH": "2026-06", "DOMAIN": "HSIOCHN"},
+    ])
+    # Same (INV-A, HSIOUSA) reappears in May with a different effective month —
+    # latest source month wins.
+    _seed_raw_misship(raw_root, "202605", [
+        {"INVOICE_NUMBER": "INV-A", "EFFECTIVE_MONTH": "2026-08", "DOMAIN": "HSIOUSA"},
+        {"INVOICE_NUMBER": "INV-C", "EFFECTIVE_MONTH": "2026-07", "DOMAIN": ""},
+    ])
+
+    result = build_master_ledger(raw_root, master_path)
+    assert master_path.is_file()
+    assert result.row_count == 3  # A (from May), B (from Apr), C (from May)
+    assert result.duplicates_overridden == 1
+    assert len(result.source_files) == 2
+
+    rows = load_master_ledger(master_path)
+    by_key = {(r["invoice_number"], r["domain"]): r for r in rows}
+    assert by_key[("INV-A", "HSIOUSA")]["effective_inv_yyyymm"] == "2026-08"
+    assert by_key[("INV-A", "HSIOUSA")]["source_month_yyyymm"] == "202605"
+    assert by_key[("INV-B", "HSIOCHN")]["effective_inv_yyyymm"] == "2026-06"
+    assert by_key[("INV-C", "")]["effective_inv_yyyymm"] == "2026-07"
+
+
+def test_build_master_writes_empty_parquet_when_no_files(tmp_path):
+    raw_root = tmp_path / "raw"
+    raw_root.mkdir()
+    master_path = tmp_path / "curated" / "misship_ledger.parquet"
+
+    result = build_master_ledger(raw_root, master_path)
+    assert master_path.is_file()
+    assert result.row_count == 0
+    assert load_master_ledger(master_path) == []
+
+
+def test_build_master_resolves_blank_original_via_lookup(tmp_path):
+    raw_root = tmp_path / "raw"
+    master_path = tmp_path / "curated" / "misship_ledger.parquet"
+
+    _seed_raw_misship(raw_root, "202605", [
+        {"INVOICE_NUMBER": "INV-A", "EFFECTIVE_MONTH": "2026-08", "DOMAIN": "HSIOUSA"},
+    ])
+
+    calls = []
+    def lookup(invoice, domain):
+        calls.append((invoice, domain))
+        return ["2026-04"]  # invoice was billed in April per revenue tables
+
+    result = build_master_ledger(raw_root, master_path, lookup_original_month=lookup)
+    assert calls == [("INV-A", "HSIOUSA")]
+    assert result.resolved_original_count == 1
+    assert not result.unresolved_original
+    assert not result.ambiguous_original
+    rows = load_master_ledger(master_path)
+    assert rows[0]["original_inv_yyyymm"] == "2026-04"
+
+
+def test_build_master_records_unresolved_when_lookup_finds_nothing(tmp_path):
+    raw_root = tmp_path / "raw"
+    master_path = tmp_path / "curated" / "misship_ledger.parquet"
+
+    _seed_raw_misship(raw_root, "202605", [
+        {"INVOICE_NUMBER": "INV-X", "EFFECTIVE_MONTH": "2026-08", "DOMAIN": "HSIOUSA"},
+    ])
+    result = build_master_ledger(raw_root, master_path, lookup_original_month=lambda i, d: [])
+    assert len(result.unresolved_original) == 1
+    assert "INV-X" in result.unresolved_original[0]
+    rows = load_master_ledger(master_path)
+    # Row still written with empty original so it shows up in the ledger.
+    assert rows[0]["original_inv_yyyymm"] == ""
+
+
+def test_build_master_records_ambiguous_when_lookup_returns_multiple(tmp_path):
+    raw_root = tmp_path / "raw"
+    master_path = tmp_path / "curated" / "misship_ledger.parquet"
+
+    _seed_raw_misship(raw_root, "202605", [
+        {"INVOICE_NUMBER": "INV-D", "EFFECTIVE_MONTH": "2026-08", "DOMAIN": "HSIOUSA"},
+    ])
+    result = build_master_ledger(
+        raw_root, master_path,
+        lookup_original_month=lambda i, d: ["2026-02", "2026-04"],
     )
-    defaults.update(kwargs)
-    return MisShipEntry(**defaults)
+    assert len(result.ambiguous_original) == 1
+    inv_tag, cands = result.ambiguous_original[0]
+    assert "INV-D" in inv_tag
+    assert cands == ["2026-02", "2026-04"]
+    rows = load_master_ledger(master_path)
+    assert rows[0]["original_inv_yyyymm"] == ""
 
 
-# ---------------------------------------------------------------------------
-# Validation rule tests
-# ---------------------------------------------------------------------------
+def test_build_master_explicit_original_skips_lookup(tmp_path):
+    raw_root = tmp_path / "raw"
+    master_path = tmp_path / "curated" / "misship_ledger.parquet"
 
-def test_blank_invoice_number():
-    entry = make_entry(invoice_number="")
-    errors = entry.validate()
-    assert any("Invoice number" in e for e in errors)
+    _seed_raw_misship(raw_root, "202605", [
+        {"INVOICE_NUMBER": "INV-E", "EFFECTIVE_MONTH": "2026-08",
+         "DOMAIN": "HSIOUSA", "ORIGINAL_MONTH": "2026-03"},
+    ])
+    calls = []
+    def lookup(invoice, domain):
+        calls.append((invoice, domain))
+        return ["2026-01"]
 
-
-def test_invalid_status():
-    entry = make_entry(status="unknown")
-    errors = entry.validate()
-    assert any("Status" in e for e in errors)
-
-
-def test_effective_before_original():
-    entry = make_entry(original_inv_yyyymm="202503", effective_inv_yyyymm="202501")
-    errors = entry.validate()
-    assert any("Effective month" in e for e in errors)
-
-
-def test_effective_equals_original_is_ok():
-    entry = make_entry(original_inv_yyyymm="202501", effective_inv_yyyymm="202501")
-    errors = entry.validate()
-    assert not errors
+    result = build_master_ledger(raw_root, master_path, lookup_original_month=lookup)
+    # Lookup must NOT be called when xlsx already has ORIGINAL_MONTH.
+    assert calls == []
+    assert result.resolved_original_count == 0
+    rows = load_master_ledger(master_path)
+    assert rows[0]["original_inv_yyyymm"] == "2026-03"
 
 
-def test_effective_after_original_is_ok():
-    entry = make_entry(original_inv_yyyymm="202501", effective_inv_yyyymm="202506")
-    errors = entry.validate()
-    assert not errors
+def test_build_master_collects_row_errors_but_continues(tmp_path):
+    raw_root = tmp_path / "raw"
+    master_path = tmp_path / "curated" / "misship_ledger.parquet"
+
+    _seed_raw_misship(raw_root, "202605", [
+        {"INVOICE_NUMBER": "INV-OK", "EFFECTIVE_MONTH": "2026-06", "DOMAIN": ""},
+        {"INVOICE_NUMBER": "",        "EFFECTIVE_MONTH": "2026-06", "DOMAIN": ""},  # bad
+    ])
+    result = build_master_ledger(raw_root, master_path)
+    assert result.row_count == 1
+    assert any("INVOICE_NUMBER" in e for e in result.errors)
 
 
-def test_duplicate_active_blocked(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e1 = make_entry(invoice_number="INV-DUP")
-    errs = ledger.add(e1)
-    assert not errs
+# -------------------------------------------------------------------------
+# save_uploaded_misship
+# -------------------------------------------------------------------------
 
-    e2 = make_entry(invoice_number="INV-DUP")
-    errs2 = ledger.add(e2)
-    assert any("already exists" in e for e in errs2)
-
-
-def test_closed_entry_not_blocking_duplicate(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e1 = make_entry(invoice_number="INV-CLOSE")
-    ledger.add(e1)
-    ledger.deactivate(e1.row_id, "closed")
-
-    e2 = make_entry(invoice_number="INV-CLOSE")
-    errs = ledger.add(e2)
-    assert not errs, f"Expected no errors but got: {errs}"
+def test_save_uploaded_writes_to_month_folder(tmp_path):
+    payload = b"fake-xlsx-bytes"
+    raw_temp = tmp_path / "raw_temp"
+    target = save_uploaded_misship(payload, raw_temp, "2026-05")
+    assert target == raw_temp / "2026" / "05" / MISSHIP_RAW_FILENAME
+    assert target.read_bytes() == payload
 
 
-# ---------------------------------------------------------------------------
-# CRUD tests
-# ---------------------------------------------------------------------------
-
-def test_add_and_load(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e = make_entry(invoice_number="INV-100")
-    errs = ledger.add(e)
-    assert not errs
-    entries = ledger.load()
-    assert len(entries) == 1
-    assert entries[0].invoice_number == "INV-100"
+def test_save_uploaded_rejects_bad_month(tmp_path):
+    with pytest.raises(ValueError):
+        save_uploaded_misship(b"x", tmp_path, yyyymm="2026-13")
 
 
-def test_update_effective_month(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e = make_entry(invoice_number="INV-200")
-    ledger.add(e)
-    errs = ledger.update(e.row_id, {"effective_inv_yyyymm": "202506"})
-    assert not errs
-    updated = ledger.load()[0]
-    assert updated.effective_inv_yyyymm == "202506"
+# -------------------------------------------------------------------------
+# enrich_with_revenue
+# -------------------------------------------------------------------------
+
+def test_enrich_marks_unresolved_when_lookup_returns_none():
+    rows = [{
+        "invoice_number": "INV-X",
+        "domain": "HSIOUSA",
+        "original_inv_yyyymm": "2026-05",
+        "effective_inv_yyyymm": "2026-06",
+    }]
+    enriched = enrich_with_revenue(rows, lookup=lambda i, d, o: None)
+    assert enriched[0]["amount"] == 0.0
+    assert enriched[0]["customer"] == ""
+    assert enriched[0]["_unresolved"] is True
 
 
-def test_deactivate(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e = make_entry(invoice_number="INV-300")
-    ledger.add(e)
-    errs = ledger.deactivate(e.row_id, "closed")
-    assert not errs
-    entry = ledger.load()[0]
-    assert entry.status == "closed"
-
-
-def test_entries_for_month(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e1 = make_entry(invoice_number="INV-A", effective_inv_yyyymm="202503")
-    e2 = make_entry(invoice_number="INV-B", effective_inv_yyyymm="202504")
-    ledger.add(e1)
-    ledger.add(e2)
-    march = ledger.entries_for_month("202503")
-    assert len(march) == 1
-    assert march[0].invoice_number == "INV-A"
-
-
-def test_delete(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e = make_entry(invoice_number="INV-DEL")
-    ledger.add(e)
-    ledger.delete(e.row_id)
-    assert ledger.load() == []
-
-
-def test_import_candidates(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    candidates = [
-        {"invoice_number": "INV-C1", "customer": "Cust A", "amount": "500.00"},
-        {"invoice_number": "INV-C2", "customer": "Cust B", "amount": "1200.00"},
-        {"invoice_number": "", "customer": "Bad", "amount": "0"},  # blank — should skip
-    ]
-    added, skipped, errors = ledger.import_candidates(candidates, "202501", "202502")
-    assert added == 2
-    assert skipped == 1
-    assert len(ledger.load()) == 2
-
-
-def test_import_skips_existing(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e = make_entry(invoice_number="INV-EXIST")
-    ledger.add(e)
-    candidates = [{"invoice_number": "INV-EXIST", "customer": "X", "amount": "100"}]
-    added, skipped, errors = ledger.import_candidates(candidates, "202501", "202502")
-    assert added == 0
-    assert skipped == 1
-
-
-# ---------------------------------------------------------------------------
-# Domain handling tests
-# ---------------------------------------------------------------------------
-
-def test_domain_field_roundtrips_through_csv(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e = make_entry(invoice_number="INV-DOM", domain="HSIOUSA")
-    assert not ledger.add(e)
-    loaded = ledger.load()
-    assert len(loaded) == 1
-    assert loaded[0].domain == "HSIOUSA"
-
-
-def test_duplicate_allowed_across_different_domains(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e1 = make_entry(invoice_number="INV-SHARED", domain="HSIOUSA")
-    e2 = make_entry(invoice_number="INV-SHARED", domain="HSIOCHN")
-    assert not ledger.add(e1)
-    assert not ledger.add(e2)
-    assert len(ledger.load()) == 2
-
-
-def test_duplicate_blocked_within_same_domain(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e1 = make_entry(invoice_number="INV-CONFLICT", domain="HSIOUSA")
-    e2 = make_entry(invoice_number="INV-CONFLICT", domain="HSIOUSA")
-    assert not ledger.add(e1)
-    errs = ledger.add(e2)
-    assert any("already exists" in e for e in errs)
-
-
-def test_blank_domain_conflicts_with_specific_domain(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e1 = make_entry(invoice_number="INV-MIX", domain="HSIOUSA")
-    assert not ledger.add(e1)
-    # A blank-domain (wildcard) entry would create an ambiguous join
-    e2 = make_entry(invoice_number="INV-MIX", domain="")
-    errs = ledger.add(e2)
-    assert any("already exists" in e for e in errs)
-
-
-def test_blank_domain_conflicts_with_blank_domain(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    e1 = make_entry(invoice_number="INV-BL", domain="")
-    assert not ledger.add(e1)
-    e2 = make_entry(invoice_number="INV-BL", domain="")
-    errs = ledger.add(e2)
-    assert any("already exists" in e for e in errs)
-
-
-# ---------------------------------------------------------------------------
-# CSV import tests
-# ---------------------------------------------------------------------------
-
-def _csv(text: str) -> bytes:
-    return text.encode("utf-8")
-
-
-def test_import_csv_happy_path_with_lookup(tmp_path):
-    def lookup(invoice):
-        data = {"INV001": [("HSIOUSA", "2026-04")]}
-        return data.get(invoice.upper(), [])
-
-    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
-    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV001,2026-05,\n"
-    result = ledger.import_csv(_csv(csv_text))
-
-    assert result.added == 1
-    assert result.skipped == 0
-    assert result.errors == []
-    rows = ledger.load()
-    assert rows[0].domain == "HSIOUSA"
-    assert rows[0].original_inv_yyyymm == "2026-04"
-    assert rows[0].effective_inv_yyyymm == "2026-05"
-
-
-def test_import_csv_multi_domain_flags_invoice(tmp_path):
-    def lookup(invoice):
-        return [("HSIOUSA", "2026-04"), ("HSIOCHN", "2026-04")]
-
-    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
-    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-AMBIG,2026-05,\n"
-    result = ledger.import_csv(_csv(csv_text))
-
-    assert result.added == 0
-    assert result.skipped == 1
-    assert result.multi_domain_invoices, "expected multi-domain invoice to be flagged"
-    inv, doms = result.multi_domain_invoices[0]
-    assert inv == "INV-AMBIG"
-    assert set(doms) == {"HSIOUSA", "HSIOCHN"}
-    assert any("multiple domains" in e for e in result.errors)
-
-
-def test_import_csv_unknown_invoice_with_lookup(tmp_path):
-    def lookup(invoice):
-        return []
-
-    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
-    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-UNKNOWN,2026-05,\n"
-    result = ledger.import_csv(_csv(csv_text))
-
-    assert result.added == 0
-    assert result.skipped == 1
-    assert any("not found in any domain" in e for e in result.errors)
-
-
-def test_import_csv_with_explicit_domain_no_lookup(tmp_path):
-    # No domain_lookup passed; DOMAIN must be in the CSV.
-    ledger = MisShipLedger(tmp_path)
-    csv_text = (
-        "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\n"
-        "INV-X,2026-05,HSIOUSA\n"
-        "INV-Y,2026-05,HSIOCHN\n"
+def test_enrich_fills_amount_and_customer_on_match():
+    rows = [{
+        "invoice_number": "INV-X",
+        "domain": "HSIOUSA",
+        "original_inv_yyyymm": "2026-05",
+        "effective_inv_yyyymm": "2026-06",
+    }]
+    enriched = enrich_with_revenue(
+        rows,
+        lookup=lambda i, d, o: {"amount": 1234.5, "customer": "Acme"},
     )
-    result = ledger.import_csv(_csv(csv_text))
-    assert result.added == 2
-    rows = sorted(ledger.load(), key=lambda r: r.invoice_number)
-    assert rows[0].domain == "HSIOUSA"
-    assert rows[1].domain == "HSIOCHN"
-
-
-def test_import_csv_effective_before_original_rejected(tmp_path):
-    def lookup(invoice):
-        return [("HSIOUSA", "2026-06")]
-
-    ledger = MisShipLedger(tmp_path, domain_lookup=lookup)
-    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-PAST,2026-05,\n"
-    result = ledger.import_csv(_csv(csv_text))
-    assert result.added == 0
-    assert result.skipped == 1
-    assert any("must be >=" in e for e in result.errors)
-
-
-def test_import_csv_skips_duplicate_invoice_domain(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    csv_text = (
-        "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\n"
-        "INV-DUP,2026-05,HSIOUSA\n"
-        "INV-DUP,2026-05,HSIOUSA\n"  # second row is a duplicate
-    )
-    result = ledger.import_csv(_csv(csv_text))
-    assert result.added == 1
-    assert result.skipped == 1
-
-
-def test_import_csv_bad_effective_month_rejected(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-BAD,bad-month,HSIOUSA\n"
-    result = ledger.import_csv(_csv(csv_text))
-    assert result.added == 0
-    assert result.skipped == 1
-    assert any("must be YYYY-MM" in e for e in result.errors)
-
-
-def test_import_csv_accepts_yyyymm_no_dash(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    csv_text = "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\nINV-PLAIN,202605,HSIOUSA\n"
-    result = ledger.import_csv(_csv(csv_text))
-    assert result.added == 1
-    assert ledger.load()[0].effective_inv_yyyymm == "2026-05"
-
-
-def test_import_csv_empty_file_reports_error(tmp_path):
-    ledger = MisShipLedger(tmp_path)
-    result = ledger.import_csv(_csv(""))
-    assert result.added == 0
-    assert result.errors
+    assert enriched[0]["amount"] == 1234.5
+    assert enriched[0]["customer"] == "Acme"
+    assert enriched[0]["_unresolved"] is False

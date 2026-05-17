@@ -1,43 +1,64 @@
-"""MisShip Ledger page — manage deferred invoice entries."""
+"""MisShip Ledger page — view the curated master + upload a monthly xlsx.
+
+Edits and per-row close/status changes are intentionally NOT supported here.
+Adjustments are made by re-uploading a corrected misship.xlsx for the affected
+month and rerunning the pipeline.  See src/ui/services/misship_service.py for
+the data model.
+"""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import streamlit as st
 
-from src.ui.components.status import danger_banner, section_header, warning_banner
-from src.ui.components.tables import show_misship_table
-from src.ui.services.misship_service import MisShipEntry, MisShipLedger, VALID_STATUSES
+from src.ui.components.status import section_header, warning_banner
+from src.ui.services.misship_service import (
+    MASTER_PARQUET_RELPATH,
+    MISSHIP_RAW_FILENAME,
+    enrich_with_revenue,
+    load_master_ledger,
+    read_misship_xlsx,
+    save_uploaded_misship,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
-# Known revenue domains — used as dropdown options on the Add Entry form.
-# The blank choice means "match any domain for this invoice" (the ledger join
-# treats NULL domain as a wildcard).
-KNOWN_DOMAINS = ["", "HSIOUSA", "HSIOCHN", "HSIOCFC", "HSIOCAN"]
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
-def _candidate_parquet_paths(config: dict[str, Any]) -> list[Path]:
-    """Return mart_sqldb_original parquets to scan for invoice lookups:
-    current curated dir (if any) + all finalized monthly snapshots."""
+# -------------------------------------------------------------------------
+# Path helpers
+# -------------------------------------------------------------------------
+
+def _data_root(config: dict[str, Any]) -> Path:
+    return Path(config.get("paths", {}).get("data_root", str(PROJECT_ROOT / "data")))
+
+
+def _master_parquet_path(config: dict[str, Any]) -> Path:
+    misship_cfg = config.get("misship", {}) or {}
+    override = misship_cfg.get("ledger_path")
+    if override:
+        return Path(override)
+    return _data_root(config) / "curated" / "misship_ledger.parquet"
+
+
+def _candidate_revenue_parquets(config: dict[str, Any]) -> list[Path]:
+    """All mart_sqldb_original parquets (curated current + all finalized months)."""
     paths_cfg = config.get("paths", {}) or {}
-    data_root = Path(paths_cfg.get("data_root", str(PROJECT_ROOT / "data")))
+    data_root = _data_root(config)
 
     found: list[Path] = []
-
-    # Finalized monthly snapshots
     finalized_root = Path(paths_cfg.get("finalized_root", data_root / "finalized"))
     if finalized_root.is_dir():
         for parquet in finalized_root.glob("*/*/mart_sqldb_original.parquet"):
             found.append(parquet)
-        # Fall back to legacy filename for months finalized before the rename.
         for legacy in finalized_root.glob("*/*/mart_sqldb.parquet"):
             sibling = legacy.parent / "mart_sqldb_original.parquet"
             if not sibling.is_file():
                 found.append(legacy)
 
-    # Current curated output (latest version per month) — only if pipeline has run
     curated_root = Path(paths_cfg.get("curated_root", data_root / "curated"))
     if curated_root.is_dir():
         for parquet in curated_root.glob("*/*/v*/mart_sqldb_original.parquet"):
@@ -50,274 +71,310 @@ def _candidate_parquet_paths(config: dict[str, Any]) -> list[Path]:
     return found
 
 
-def _build_domain_lookup(config: dict[str, Any]):
-    """Return a callable invoice_number -> list of (domain, yyyymm) tuples
-    by scanning available mart_sqldb_original parquets via DuckDB.
+def _build_revenue_lookup(config: dict[str, Any]):
+    """Return (lookup_fn, available_months_set).
 
-    Returns None when no parquets are available (in which case CSV import
-    will require DOMAIN to be present in the upload)."""
-    paths = _candidate_parquet_paths(config)
+    lookup_fn(invoice, domain, original_yyyymm) -> dict|None with
+      {'amount': float, 'customer': str}
+
+    available_months_set is the set of YYYYMM strings for which any revenue
+    data is present — used by the UI to highlight rows whose effective_month
+    has no curated revenue yet.
+    """
+    paths = _candidate_revenue_parquets(config)
     if not paths:
-        return None
+        return (lambda inv, dom, orig: None), set()
 
     import duckdb
 
     posix_paths = [str(p.resolve()).replace("\\", "/") for p in paths]
+    paths_sql = "[" + ", ".join(f"'{p}'" for p in posix_paths) + "]"
 
-    def lookup(invoice_number: str) -> list[tuple[str, str]]:
-        if not invoice_number:
-            return []
+    con = duckdb.connect()
+    try:
+        months = {
+            str(r[0])
+            for r in con.execute(
+                f"SELECT DISTINCT CAST(inv_yyyymm AS VARCHAR) FROM "
+                f"read_parquet({paths_sql}, union_by_name=true)"
+            ).fetchall()
+            if r[0] is not None
+        }
+        normalised_months = set()
+        for m in months:
+            m_str = str(m)
+            if len(m_str) == 6 and m_str.isdigit():
+                normalised_months.add(m_str)
+            elif _MONTH_RE.match(m_str):
+                normalised_months.add(m_str.replace("-", ""))
+    finally:
+        con.close()
+
+    def lookup(invoice: str, domain: str, original_yyyymm: str) -> dict[str, Any] | None:
+        if not invoice or not original_yyyymm:
+            return None
+        yyyymm_plain = original_yyyymm.replace("-", "")
         con = duckdb.connect()
         try:
-            paths_sql = "[" + ", ".join(f"'{p}'" for p in posix_paths) + "]"
-            rows = con.execute(
-                f"""
-                SELECT DISTINCT
-                  UPPER(TRIM(CAST(domain AS VARCHAR))) AS domain,
-                  CAST(inv_yyyymm AS VARCHAR)         AS inv_yyyymm
-                FROM read_parquet({paths_sql}, union_by_name=true)
-                WHERE UPPER(TRIM(CAST(invoice_number AS VARCHAR))) = ?
-                """,
-                [invoice_number.strip().upper()],
-            ).fetchall()
+            sql = f"""
+              SELECT
+                ANY_VALUE(customer_name) AS customer_name,
+                SUM(TRY_CAST(ext_inv_val AS DOUBLE)) AS amount
+              FROM read_parquet({paths_sql}, union_by_name=true)
+              WHERE UPPER(TRIM(CAST(invoice_number AS VARCHAR))) = ?
+                AND REPLACE(CAST(inv_yyyymm AS VARCHAR), '-', '') = ?
+                {"AND UPPER(TRIM(CAST(domain AS VARCHAR))) = ?" if domain else ""}
+            """
+            params = [invoice, yyyymm_plain]
+            if domain:
+                params.append(domain)
+            row = con.execute(sql, params).fetchone()
         finally:
             con.close()
 
-        out: list[tuple[str, str]] = []
-        for dom, ym in rows:
-            ym_str = str(ym) if ym is not None else ""
-            if len(ym_str) == 6 and ym_str.isdigit():
-                ym_str = f"{ym_str[:4]}-{ym_str[4:]}"
-            out.append((dom or "", ym_str))
-        return out
+        if not row or row[1] is None:
+            return None
+        return {"customer": row[0] or "", "amount": float(row[1] or 0)}
 
-    return lookup
+    return lookup, normalised_months
 
 
-def _get_ledger(config: dict[str, Any]) -> MisShipLedger:
-    data_root = config.get("paths", {}).get("data_root", str(PROJECT_ROOT / "data"))
-    return MisShipLedger(data_root, domain_lookup=_build_domain_lookup(config))
+# -------------------------------------------------------------------------
+# Rendering
+# -------------------------------------------------------------------------
 
+def _row_style(row_unresolved: bool, no_revenue_yet: bool) -> str:
+    if row_unresolved:
+        return "background-color: #fce8e6;"  # red-ish — invoice not found
+    if no_revenue_yet:
+        return "background-color: #fff4ce;"  # yellow — effective month not loaded
+    return ""
+
+
+def _render_view_tab(config: dict[str, Any]) -> None:
+    master_path = _master_parquet_path(config)
+    rows = load_master_ledger(master_path)
+
+    st.caption(
+        f"Master ledger: `{master_path}` — rebuilt automatically each pipeline run "
+        f"by appending every promoted `data/raw/YYYY/MM/{MISSHIP_RAW_FILENAME}`."
+    )
+
+    if not rows:
+        st.info(
+            "Master ledger is empty (or has not been built yet). Upload a "
+            f"`{MISSHIP_RAW_FILENAME}` and run the pipeline to populate it."
+        )
+        return
+
+    lookup, available_months = _build_revenue_lookup(config)
+    enriched = enrich_with_revenue(rows, lookup)
+
+    total = sum(r.get("amount", 0) for r in enriched)
+    unresolved = sum(1 for r in enriched if r.get("_unresolved"))
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Active rows", len(enriched))
+    c2.metric("Total revenue (enriched)", f"${total:,.2f}")
+    c3.metric(
+        "Unresolved invoices",
+        unresolved,
+        help="Invoices not found in any month's revenue table.",
+    )
+
+    if unresolved:
+        st.warning(
+            f"{unresolved} invoice(s) could not be resolved against any "
+            "available revenue data — see the red rows below. Fix the source "
+            "xlsx and re-upload, or wait for the relevant source month to be "
+            "loaded."
+        )
+
+    display = []
+    for r in enriched:
+        eff_plain = (r.get("effective_inv_yyyymm") or "").replace("-", "")
+        no_rev_yet = bool(eff_plain) and eff_plain not in available_months
+        display.append({
+            "Invoice #":        r.get("invoice_number", ""),
+            "Domain":           r.get("domain", "") or "(any)",
+            "Customer":         r.get("customer", ""),
+            "Amount":           f"${r.get('amount', 0):,.2f}",
+            "Original Month":   r.get("original_inv_yyyymm", ""),
+            "Effective Month":  r.get("effective_inv_yyyymm", ""),
+            "Source File":      r.get("source_month_yyyymm", ""),
+            "Reason":           r.get("reason", ""),
+            "Notes":            r.get("notes", ""),
+            "_unresolved":      bool(r.get("_unresolved")),
+            "_no_revenue_yet":  no_rev_yet,
+        })
+
+    try:
+        import pandas as pd
+        df = pd.DataFrame(display)
+        styled = df.style.apply(
+            lambda row: [
+                _row_style(row["_unresolved"], row["_no_revenue_yet"])
+            ] * len(row),
+            axis=1,
+        ).hide(axis="columns", subset=["_unresolved", "_no_revenue_yet"])
+        st.dataframe(styled, use_container_width=True, hide_index=True)
+    except Exception:
+        # Fallback if pandas styling fails for any reason — still show data.
+        cleaned = [
+            {k: v for k, v in r.items() if not k.startswith("_")}
+            for r in display
+        ]
+        st.dataframe(cleaned, use_container_width=True, hide_index=True)
+
+    st.caption(
+        "🟥 red = invoice not found in any revenue table (likely typo or wrong number). "
+        "🟨 yellow = effective month has no curated revenue yet — will apply once "
+        "that month is loaded."
+    )
+
+
+def _render_upload_tab(config: dict[str, Any], month: str) -> None:
+    st.subheader(f"Upload MisShip xlsx for {month or '(select a month first)'}")
+
+    st.caption(
+        f"Expected columns (header row, case-insensitive): "
+        f"**INVOICE_NUMBER**, **EFFECTIVE_MONTH** (YYYY-MM), "
+        f"DOMAIN (optional), ORIGINAL_MONTH (optional — defaults to upload month), "
+        f"REASON (optional), NOTES (optional)."
+    )
+
+    with st.expander("xlsx format example"):
+        st.code(
+            "INVOICE_NUMBER  EFFECTIVE_MONTH  DOMAIN     ORIGINAL_MONTH  REASON           NOTES\n"
+            "INV001          2026-06          HSIOUSA    2026-05         shipped late\n"
+            "INV002          2026-07                     2026-05         deferred\n",
+            language="text",
+        )
+
+    if not month or not _MONTH_RE.match(month):
+        st.warning("Pick a month in the sidebar first — the upload lands under that month.")
+        return
+
+    raw_temp_root = Path(config.get("paths", {}).get("raw_temp_root", _data_root(config) / "raw_temp"))
+    existing = raw_temp_root / month[:4] / month[5:7] / MISSHIP_RAW_FILENAME
+    if existing.is_file():
+        st.info(
+            f"A misship.xlsx is already staged at `{existing}` — uploading will "
+            f"overwrite it. Promote via **Files / Promote** when ready."
+        )
+
+    uploaded = st.file_uploader(
+        "MisShip xlsx",
+        type=["xlsx"],
+        key="misship_xlsx_upload",
+        help=f"File will be saved to data/raw_temp/{month[:4]}/{month[5:7]}/{MISSHIP_RAW_FILENAME}.",
+    )
+
+    if uploaded is None:
+        return
+
+    # Pre-validate before writing — show the user what will land.
+    import tempfile
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
+        tmp.write(uploaded.getvalue())
+        tmp_path = Path(tmp.name)
+    try:
+        preview = read_misship_xlsx(tmp_path, upload_yyyymm=month)
+    finally:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+
+    st.markdown(f"**Parsed {len(preview.rows)} row(s).**")
+    if preview.errors:
+        st.error(f"{len(preview.errors)} row(s) had errors and would be skipped on build:")
+        for e in preview.errors[:20]:
+            st.write(f"- {e}")
+        if len(preview.errors) > 20:
+            st.write(f"... {len(preview.errors) - 20} more.")
+
+    if preview.rows:
+        preview_rows = []
+        n_auto = 0
+        for r in preview.rows[:50]:
+            d = r.to_dict()
+            # Empty original_inv_yyyymm is resolved from revenue tables at
+            # master-build time — show '(auto)' so the user knows the value
+            # they see in View Ledger after running pipeline is the real one.
+            if not d.get("original_inv_yyyymm"):
+                d["original_inv_yyyymm"] = "(auto — resolved from revenue)"
+                n_auto += 1
+            preview_rows.append({
+                "Invoice #":       d["invoice_number"],
+                "Domain":          d["domain"] or "(any)",
+                "Original Month":  d["original_inv_yyyymm"],
+                "Effective Month": d["effective_inv_yyyymm"],
+                "Reason":          d["reason"],
+                "Notes":           d["notes"],
+            })
+        st.dataframe(preview_rows, use_container_width=True, hide_index=True)
+        if len(preview.rows) > 50:
+            st.caption(f"Showing first 50 of {len(preview.rows)} rows.")
+        if n_auto:
+            st.caption(
+                f"ℹ️ {n_auto} row(s) have no ORIGINAL_MONTH in the xlsx — "
+                f"the actual month will be looked up from the revenue tables "
+                f"when the master ledger is rebuilt by the pipeline. Rows that "
+                f"can't be resolved (invoice not found, or found in multiple "
+                f"months) will be reported in **Validation**."
+            )
+
+    can_save = bool(preview.rows)
+    if not can_save:
+        st.error("No valid rows in the file — nothing to save.")
+        return
+
+    if st.button("Save to raw_temp", type="primary"):
+        try:
+            target = save_uploaded_misship(
+                uploaded.getvalue(),
+                raw_temp_root,
+                yyyymm=month,
+            )
+        except Exception as exc:
+            st.error(f"Save failed: {exc}")
+            return
+        st.success(
+            f"Saved to `{target}`. Go to **Files / Promote** to promote this "
+            f"month's files, then **Run Pipeline** to rebuild the master ledger."
+        )
+
+
+# -------------------------------------------------------------------------
+# Entry point
+# -------------------------------------------------------------------------
 
 def render(config: dict[str, Any]) -> None:
     section_header(
         "MisShip Ledger",
-        "Track invoices shipped but not delivered — defer to a future reporting month.",
+        "Track invoices shipped but not yet delivered — defer revenue to a future month.",
     )
 
     warning_banner(
-        "<strong>Business rule:</strong> MisShip invoices are counted in revenue "
-        "for their <em>effective_inv_yyyymm</em>. The original invoice month is "
-        "always preserved as <code>original_inv_yyyymm</code>. Cost and revenue "
-        "both shift to the effective month — cost values are computed against the "
-        "original-month item-cost snapshot and travel with the row."
+        "<strong>Data flow:</strong> Upload a <code>misship.xlsx</code> for the "
+        "selected reporting month → promote via Files / Promote → run the "
+        "pipeline. The master ledger at "
+        "<code>data/curated/misship_ledger.parquet</code> is rebuilt every "
+        "pipeline run by appending every promoted month's file "
+        "(latest-month-wins on duplicate invoice+domain). "
+        "<strong>Edits are not supported here</strong> — adjust by re-uploading "
+        "a corrected file for the relevant source month."
     )
 
     month = config.get("month", "")
-    yyyymm = month if month and "-" in month else (
-        f"{month[:4]}-{month[4:]}" if len(month) == 6 and month.isdigit() else ""
-    )
-    ledger = _get_ledger(config)
+    if month and "-" not in month and len(month) == 6 and month.isdigit():
+        month = f"{month[:4]}-{month[4:]}"
 
-    tab_view, tab_add, tab_edit, tab_import = st.tabs(
-        ["View Ledger", "Add Entry", "Edit / Close", "Import CSV"]
-    )
+    tab_view, tab_upload = st.tabs(["View Ledger", "Upload"])
 
-    # ------------------------------------------------------------------ #
-    # Tab 1: View
-    # ------------------------------------------------------------------ #
     with tab_view:
-        st.subheader("All MisShip Entries")
-        show_closed = st.checkbox("Include closed entries", value=False)
-        entries = ledger.load()
-        if not entries:
-            st.info("Ledger is empty. Use **Add Entry** or **Import CSV** to begin.")
-        else:
-            show_misship_table(entries, include_closed=show_closed)
+        _render_view_tab(config)
 
-        if yyyymm:
-            st.subheader(f"Active Entries Effective in {yyyymm}")
-            for_month = ledger.entries_for_month(yyyymm)
-            if for_month:
-                total = sum(e.amount for e in for_month)
-                st.metric("Total MisShip Revenue (info)", f"${total:,.2f}")
-                show_misship_table(for_month, include_closed=False)
-            else:
-                st.info(f"No active MisShip entries effective for {yyyymm}.")
-
-    # ------------------------------------------------------------------ #
-    # Tab 2: Add
-    # ------------------------------------------------------------------ #
-    with tab_add:
-        st.subheader("Add New MisShip Entry")
-
-        with st.form("add_misship"):
-            inv_num = st.text_input("Invoice Number *", placeholder="e.g. INV-2025-001234")
-            c_dom, c_cust = st.columns([1, 2])
-            dom_idx = 0
-            domain = c_dom.selectbox(
-                "Domain",
-                KNOWN_DOMAINS,
-                index=dom_idx,
-                help="Leave blank to match any domain for this invoice. "
-                     "Required when the invoice number is not globally unique.",
-            )
-            customer = c_cust.text_input("Customer")
-            amount = st.number_input("Amount ($)", min_value=0.0, step=0.01, format="%.2f")
-
-            c1, c2 = st.columns(2)
-            orig_month = c1.text_input(
-                "Original Invoice Month (YYYY-MM) *",
-                value=yyyymm,
-                help="The month the invoice was originally billed (QAD source month).",
-            )
-            eff_month = c2.text_input(
-                "Effective Invoice Month (YYYY-MM) *",
-                value=yyyymm,
-                help="The reporting month this revenue should count toward. Must be >= original.",
-            )
-
-            reason = st.text_input("Reason", placeholder="e.g. Shipped late, customer not available")
-            notes = st.text_area("Notes", height=80)
-
-            submitted = st.form_submit_button("Add Entry", type="primary")
-
-        if submitted:
-            entry = MisShipEntry(
-                invoice_number=inv_num.strip(),
-                domain=domain.strip(),
-                customer=customer.strip(),
-                amount=amount,
-                original_inv_yyyymm=orig_month.strip(),
-                effective_inv_yyyymm=eff_month.strip(),
-                reason=reason.strip(),
-                notes=notes.strip(),
-            )
-            errors = ledger.add(entry)
-            if errors:
-                for e in errors:
-                    st.error(e)
-            else:
-                st.success(f"Entry added for invoice {inv_num}.")
-                st.rerun()
-
-    # ------------------------------------------------------------------ #
-    # Tab 3: Edit / Close
-    # ------------------------------------------------------------------ #
-    with tab_edit:
-        st.subheader("Edit or Close an Entry")
-        entries = ledger.load()
-        active = [e for e in entries if e.status != "closed"]
-
-        if not active:
-            st.info("No active entries to edit.")
-        else:
-            options = {
-                f"{e.invoice_number} [{e.domain or 'any'}] — {e.customer} ({e.effective_inv_yyyymm})": e.row_id
-                for e in active
-            }
-            selected_label = st.selectbox("Select entry", list(options.keys()))
-            row_id = options[selected_label]
-            target = next(e for e in active if e.row_id == row_id)
-
-            with st.form("edit_misship"):
-                new_eff_month = st.text_input(
-                    "Effective Month (YYYY-MM)",
-                    value=target.effective_inv_yyyymm,
-                )
-                new_status = st.selectbox(
-                    "Status",
-                    list(VALID_STATUSES),
-                    index=list(VALID_STATUSES).index(target.status)
-                    if target.status in VALID_STATUSES else 0,
-                )
-                new_reason = st.text_input("Reason", value=target.reason)
-                new_notes = st.text_area("Notes", value=target.notes, height=80)
-                new_amount = st.number_input("Amount ($)", value=float(target.amount),
-                                             min_value=0.0, step=0.01, format="%.2f")
-
-                save_btn = st.form_submit_button("Save Changes", type="primary")
-
-            if save_btn:
-                errors = ledger.update(row_id, {
-                    "effective_inv_yyyymm": new_eff_month.strip(),
-                    "status": new_status,
-                    "reason": new_reason.strip(),
-                    "notes": new_notes.strip(),
-                    "amount": new_amount,
-                })
-                if errors:
-                    for e in errors:
-                        st.error(e)
-                else:
-                    st.success("Entry updated.")
-                    st.rerun()
-
-            st.divider()
-            danger_banner("Danger zone — closing an entry removes it from future revenue calculations.")
-            if st.button("Close this entry", type="secondary"):
-                errors = ledger.deactivate(row_id, "closed")
-                if errors:
-                    for e in errors:
-                        st.error(e)
-                else:
-                    st.success("Entry closed.")
-                    st.rerun()
-
-    # ------------------------------------------------------------------ #
-    # Tab 4: Import CSV
-    # ------------------------------------------------------------------ #
-    with tab_import:
-        st.subheader("Import Mis-Ship Invoices from CSV")
-        st.caption(
-            "Upload a CSV with header row containing columns: "
-            "**INVOICE_NUMBER**, **EFFECTIVE_MONTH** (YYYY-MM), **DOMAIN** (optional). "
-            "Original month is auto-resolved from the revenue data. "
-            "Rows already in the ledger (by invoice + domain) are skipped silently. "
-            "If DOMAIN is blank but the invoice exists in multiple domains, the row "
-            "is flagged and skipped — re-upload it with DOMAIN filled in."
-        )
-
-        with st.expander("CSV format example"):
-            st.code(
-                "INVOICE_NUMBER,EFFECTIVE_MONTH,DOMAIN\n"
-                "INV001,2026-05,HSIOUSA\n"
-                "INV002,2026-06,\n"
-                "INV003,2026-05,HSIOCHN\n",
-                language="csv",
-            )
-
-        uploaded = st.file_uploader("Upload CSV", type=["csv"], key="misship_csv_upload")
-        if uploaded:
-            content = uploaded.read()
-            if st.button("Import", type="primary"):
-                result = ledger.import_csv(content)
-                if result.added:
-                    st.success(
-                        f"Imported {result.added} new entry(ies). "
-                        f"{result.skipped} skipped."
-                    )
-                else:
-                    st.info(f"Imported 0 entries. {result.skipped} skipped.")
-
-                if result.multi_domain_invoices:
-                    st.warning(
-                        "Some invoices exist in multiple domains and need DOMAIN "
-                        "specified in the CSV:"
-                    )
-                    st.dataframe(
-                        [
-                            {"Invoice": inv, "Domains": ", ".join(doms)}
-                            for inv, doms in result.multi_domain_invoices
-                        ],
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-                if result.errors:
-                    with st.expander(f"{len(result.errors)} validation issue(s)"):
-                        for e in result.errors:
-                            st.error(e)
-
-                if result.added > 0:
-                    st.rerun()
+    with tab_upload:
+        _render_upload_tab(config, month)

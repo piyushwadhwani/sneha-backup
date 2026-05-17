@@ -44,13 +44,36 @@ def scan_directory(directory: str, filenames: list[str]) -> list[FileStatus]:
 def scan_raw_temp(config: dict[str, Any]) -> list[FileStatus]:
     directory = config["paths"].get("raw_temp_month_dir", "")
     filenames = _enabled_filenames(config)
-    return scan_directory(directory, filenames)
+    return scan_directory(directory, filenames) + _optional_misship_status(directory)
 
 
 def scan_raw(config: dict[str, Any]) -> list[FileStatus]:
     directory = config["paths"].get("raw_month_dir", "")
     filenames = _enabled_filenames(config)
-    return scan_directory(directory, filenames)
+    return scan_directory(directory, filenames) + _optional_misship_status(directory)
+
+
+def _optional_misship_status(directory: str) -> list[FileStatus]:
+    """Include misship.xlsx in the scan only when it exists.
+
+    Misship is upload-only and optional — months without any misship invoices
+    won't have the file, so we don't surface a red 'missing' row for it.
+    """
+    from src.ui.services.misship_service import MISSHIP_RAW_FILENAME
+    if not directory:
+        return []
+    p = Path(directory) / MISSHIP_RAW_FILENAME
+    if not p.is_file():
+        return []
+    stat = p.stat()
+    return [FileStatus(
+        name=MISSHIP_RAW_FILENAME,
+        path=str(p),
+        exists=True,
+        size_bytes=stat.st_size,
+        modified=datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+        note="optional",
+    )]
 
 
 def _enabled_filenames(config: dict[str, Any]) -> list[str]:

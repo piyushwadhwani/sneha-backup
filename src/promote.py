@@ -85,6 +85,13 @@ def run_promote(month: str, config: dict, force: bool = False) -> PromoteResult:
             + f"\nPlace all required files in {src_dir} and try again."
         )
 
+    # Misship.xlsx is upload-only and optional — include it in the promote
+    # batch when present, ignore it when absent. Months without any misship
+    # invoices simply don't produce a file.
+    from src.ui.services.misship_service import MISSHIP_RAW_FILENAME
+    if (src_dir / MISSHIP_RAW_FILENAME).is_file() and MISSHIP_RAW_FILENAME not in filenames:
+        filenames = list(filenames) + [MISSHIP_RAW_FILENAME]
+
     # STEP 3: Source file stats
     src_stats: dict[str, dict] = {}
     for name in filenames:

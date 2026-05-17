@@ -200,6 +200,67 @@ def _sqlmesh_available() -> bool:
         return False
 
 
+def _build_misship_original_month_lookup(config: dict):
+    """Return a callable (invoice, domain) -> [YYYY-MM, ...] that looks up
+    the months in which an invoice appears in mart_sqldb_original across all
+    available curated + finalized parquets.
+
+    Used by build_master_ledger() to resolve ORIGINAL_MONTH for rows where
+    the upload xlsx left it blank.  Returns None if no parquets are available
+    (e.g. fresh repo) — in which case blanks stay blank and are reported as
+    unresolved.
+    """
+    paths_cfg = config.get("paths", {}) or {}
+    data_root = Path(paths_cfg.get("data_root", "data"))
+
+    candidates: list[Path] = []
+    finalized_root = Path(paths_cfg.get("finalized_root", data_root / "finalized"))
+    if finalized_root.is_dir():
+        for p in finalized_root.glob("*/*/mart_sqldb_original.parquet"):
+            candidates.append(p)
+        for legacy in finalized_root.glob("*/*/mart_sqldb.parquet"):
+            sibling = legacy.parent / "mart_sqldb_original.parquet"
+            if not sibling.is_file():
+                candidates.append(legacy)
+    curated_root = Path(paths_cfg.get("curated_root", data_root / "curated"))
+    if curated_root.is_dir():
+        for p in curated_root.glob("*/*/v*/mart_sqldb_original.parquet"):
+            candidates.append(p)
+        for legacy in curated_root.glob("*/*/v*/mart_sqldb.parquet"):
+            sibling = legacy.parent / "mart_sqldb_original.parquet"
+            if not sibling.is_file():
+                candidates.append(legacy)
+
+    if not candidates:
+        return None
+
+    posix = [str(p.resolve()).replace("\\", "/") for p in candidates]
+    paths_sql = "[" + ", ".join(f"'{p}'" for p in posix) + "]"
+
+    def lookup(invoice: str, domain: str) -> list[str]:
+        if not invoice:
+            return []
+        con = duckdb.connect()
+        try:
+            sql = f"""
+              SELECT DISTINCT CAST(inv_yyyymm AS VARCHAR) AS ym
+              FROM read_parquet({paths_sql}, union_by_name=true)
+              WHERE UPPER(TRIM(CAST(invoice_number AS VARCHAR))) = ?
+                {"AND UPPER(TRIM(CAST(domain AS VARCHAR))) = ?" if domain else ""}
+            """
+            params = [invoice.strip().upper()]
+            if domain:
+                params.append(domain.strip().upper())
+            rows = con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+        # build_master_ledger normalises YYYYMM → YYYY-MM via _safe_lookup,
+        # so we can return whatever duckdb gave us.
+        return [str(r[0]) for r in rows if r[0] is not None]
+
+    return lookup
+
+
 def _build_sm_variables(month: str, config: dict, prepared_dir: Path) -> dict[str, Any]:
     """Build the SQLMesh variable dict from the pipeline config."""
     transform_cfg = config.get("transform", {})
@@ -214,12 +275,13 @@ def _build_sm_variables(month: str, config: dict, prepared_dir: Path) -> dict[st
     except (ValueError, IndexError):
         ytd_start_yyyymm = int(month[:4]) * 100 + 1
 
-    # Mis-ship ledger path — defaults to data/misship_ledger.csv but is
-    # configurable so the UI and pipeline can share the same source.
+    # Mis-ship ledger path — defaults to data/curated/misship_ledger.parquet
+    # (built by misship_service.build_master_ledger from monthly raw uploads).
+    # Configurable so tests can point at an isolated fixture.
     misship_cfg = config.get("misship", {}) or {}
     misship_ledger_path = misship_cfg.get(
         "ledger_path",
-        str((Path("data") / "misship_ledger.csv").resolve()),
+        str((Path("data") / "curated" / "misship_ledger.parquet").resolve()),
     )
 
     return {
@@ -231,7 +293,7 @@ def _build_sm_variables(month: str, config: dict, prepared_dir: Path) -> dict[st
         # YTD accumulation: absolute path to finalized/ and YYYYMM integer start
         "FINALIZED_ROOT":       finalized_root,
         "YTD_START_YYYYMM":     ytd_start_yyyymm,
-        # Mis-ship ledger CSV path (used by @misship_ledger_select macro)
+        # Mis-ship ledger parquet path (used by @misship_ledger_select macro)
         "MISSHIP_LEDGER_PATH":  str(Path(misship_ledger_path).resolve()),
     }
 
@@ -730,6 +792,45 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
                 print(f"  [prepare] WARN: {w}")
     except FileNotFoundError as exc:
         raise RuntimeError(f"Data preparation failed: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Step 1b — Build the cross-month misship master ledger parquet
+    # ------------------------------------------------------------------
+    # The sqlmesh @misship_ledger_select macro reads this parquet. It must be
+    # rebuilt every run because a new monthly raw can appear in any month
+    # folder, not only the reporting month being processed.
+    print("  [misship] Rebuilding misship master ledger from raw uploads...")
+    try:
+        from src.ui.services.misship_service import build_master_ledger
+        paths_cfg = config.get("paths", {}) or {}
+        misship_cfg = config.get("misship", {}) or {}
+        raw_root = Path(paths_cfg.get("raw_root", "data/raw"))
+        master_path = Path(misship_cfg.get(
+            "ledger_path",
+            str(Path("data") / "curated" / "misship_ledger.parquet"),
+        ))
+        lookup = _build_misship_original_month_lookup(config)
+        ms_result = build_master_ledger(
+            raw_root,
+            master_path,
+            lookup_original_month=lookup,
+        )
+        print(
+            f"  [misship] {ms_result.row_count} row(s) from "
+            f"{len(ms_result.source_files)} monthly file(s); "
+            f"{ms_result.duplicates_overridden} latest-wins override(s); "
+            f"{ms_result.resolved_original_count} original-month resolved; "
+            f"{len(ms_result.unresolved_original)} unresolved, "
+            f"{len(ms_result.ambiguous_original)} ambiguous."
+        )
+        for err in ms_result.errors[:5]:
+            print(f"  [misship] WARN: {err}")
+        if len(ms_result.errors) > 5:
+            print(f"  [misship] ... and {len(ms_result.errors) - 5} more issue(s)")
+    except Exception as exc:
+        # Never block the pipeline on misship build — the macro tolerates a
+        # missing parquet (returns an empty SELECT).
+        print(f"  [misship] ERROR rebuilding ledger (continuing): {exc}")
 
     # ------------------------------------------------------------------
     # Step 2 — SQLMesh plan → apply

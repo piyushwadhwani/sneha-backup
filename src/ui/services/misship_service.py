@@ -1,457 +1,520 @@
 """
-MisShip ledger service.
+MisShip service — xlsx upload + curated master parquet appender.
 
-The ledger tracks invoices that were shipped but not delivered in the billing
-month and should be deferred to a future reporting month. It is stored as a
-CSV file at data/misship_ledger.csv.
+Data model
+----------
+Misship invoices are uploaded as monthly xlsx files. Each upload lives at
+    data/raw_temp/YYYY/MM/misship.xlsx
+and is promoted to
+    data/raw/YYYY/MM/misship.xlsx
+via the standard Files/Promote flow (misship is treated as optional in promote).
 
-Business rules enforced here:
-  - effective_inv_yyyymm >= original_inv_yyyymm
-  - invoice_number cannot be blank
-  - No two active rows may share the same (invoice_number, domain).  Two
-    rows with the same invoice_number are allowed only if their domains differ.
-  - A row with a blank domain conflicts with any other active row for the
-    same invoice_number (regardless of that row's domain) — this prevents
-    the SQLMesh ledger join from producing ambiguous matches.
-  - status must be one of: active, deferred, closed
+A cross-month master ledger is built by `build_master_ledger()` by scanning all
+promoted monthly raw files and appending them, with **latest source-month wins**
+deduping on (invoice_number, domain).  The master is written to
+    data/curated/misship_ledger.parquet
+and consumed by the SQLMesh `stg_misship_ledger` model via the
+`@misship_ledger_select()` macro.
 
-CSV import format (uploaded by the UI):
-    INVOICE_NUMBER, EFFECTIVE_MONTH, DOMAIN
-DOMAIN is optional.  When blank, the invoice must resolve to exactly one
-domain in the available revenue data (current + finalized).  If it appears in
-multiple domains the import flags that row and skips it — the user must
-re-upload with DOMAIN filled in.
+xlsx upload schema (header row, case-insensitive)
+-------------------------------------------------
+    INVOICE_NUMBER   (required) — UPPER+TRIM applied
+    EFFECTIVE_MONTH  (required) — YYYY-MM or YYYYMM
+    DOMAIN           (optional) — UPPER+TRIM applied; blank = wildcard
+    ORIGINAL_MONTH   (optional) — YYYY-MM; defaults to the upload month
+    REASON           (optional)
+    NOTES            (optional)
+
+Edits/closes are NOT supported in the UI — adjustments are made by re-uploading
+a corrected xlsx for the relevant month and rerunning the pipeline.
+
+# TODO(misship-validation): comprehensive validation pass — see validate.py.
+#   * Invoice not found in original-month revenue → error in Validation page.
+#   * Multi-domain invoice without explicit DOMAIN → error in Validation.
+#   * effective_inv_yyyymm < original_inv_yyyymm → schema error at upload.
+#   * Duplicate (invoice_number, domain) across months → warn (latest wins).
+#   * Amount differs from revenue-table amount → warn (likely wrong invoice).
+#   * Invalid YYYY-MM format / blank invoice_number → schema errors at upload.
 """
 from __future__ import annotations
 
-import csv
-import io
 import re
-import uuid
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
-LEDGER_FILENAME = "misship_ledger.csv"
-VALID_STATUSES = {"active", "deferred", "closed"}
+from openpyxl import load_workbook
 
-FIELDNAMES = [
-    "row_id",
-    "invoice_number",
-    "domain",
-    "customer",
-    "amount",
-    "original_inv_yyyymm",
-    "effective_inv_yyyymm",
-    "reason",
-    "status",
-    "notes",
-    "created_at",
-    "updated_at",
-]
+MISSHIP_RAW_FILENAME = "misship.xlsx"
+MASTER_PARQUET_RELPATH = "curated/misship_ledger.parquet"
+
+REQUIRED_COLUMNS = {"INVOICE_NUMBER", "EFFECTIVE_MONTH"}
+OPTIONAL_COLUMNS = {"DOMAIN", "ORIGINAL_MONTH", "REASON", "NOTES"}
+ALL_COLUMNS = REQUIRED_COLUMNS | OPTIONAL_COLUMNS
 
 _YYYYMM_DASH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _YYYYMM_PLAIN_RE = re.compile(r"^\d{4}(0[1-9]|1[0-2])$")
-# Accepts either YYYY-MM or YYYYMM. Both formats are used in the codebase
-# (CSV/UI tend toward YYYY-MM; mart_sqldb.inv_yyyymm and finalized parquet
-# paths use YYYYMM). The ledger preserves whichever form the caller passed.
-_YYYYMM_RE = re.compile(r"^(\d{4}-(0[1-9]|1[0-2])|\d{4}(0[1-9]|1[0-2]))$")
 
 
-def _normalise_yyyymm(value: str) -> str:
-    """Accept 'YYYY-MM' or 'YYYYMM' and return canonical 'YYYY-MM'."""
-    if not value:
+def _normalise_yyyymm(value: Any) -> str:
+    """Return canonical 'YYYY-MM' for a YYYY-MM or YYYYMM input. Empty if invalid."""
+    if value is None:
         return ""
     s = str(value).strip()
+    if not s:
+        return ""
     if _YYYYMM_DASH_RE.match(s):
         return s
     if _YYYYMM_PLAIN_RE.match(s):
         return f"{s[:4]}-{s[4:]}"
-    return s  # let validation flag the bad value
+    return ""
 
+
+def _to_yyyymm_plain(value: str) -> str:
+    """Strip dash from 'YYYY-MM' → 'YYYYMM'. Pass-through if already plain."""
+    s = (value or "").replace("-", "")
+    return s if _YYYYMM_PLAIN_RE.match(s) else ""
+
+
+# -------------------------------------------------------------------------
+# Read xlsx
+# -------------------------------------------------------------------------
 
 @dataclass
-class MisShipEntry:
+class XlsxRow:
     invoice_number: str
-    original_inv_yyyymm: str
     effective_inv_yyyymm: str
     domain: str = ""
-    customer: str = ""
-    amount: float = 0.0
+    original_inv_yyyymm: str = ""
     reason: str = ""
-    status: str = "active"
     notes: str = ""
-    created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
-    updated_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
-    row_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
-    def _normalised_invoice(self) -> str:
-        return self.invoice_number.strip().upper()
-
-    def _normalised_domain(self) -> str:
-        return self.domain.strip().upper()
-
-    def validate(self, existing: list["MisShipEntry"] | None = None) -> list[str]:
-        errors: list[str] = []
-        if not self.invoice_number.strip():
-            errors.append("Invoice number cannot be blank.")
-        if self.status not in VALID_STATUSES:
-            errors.append(f"Status must be one of: {', '.join(sorted(VALID_STATUSES))}.")
-        if self.original_inv_yyyymm and not _YYYYMM_RE.match(self.original_inv_yyyymm):
-            errors.append(
-                f"Original month {self.original_inv_yyyymm!r} must be YYYY-MM."
-            )
-        if self.effective_inv_yyyymm and not _YYYYMM_RE.match(self.effective_inv_yyyymm):
-            errors.append(
-                f"Effective month {self.effective_inv_yyyymm!r} must be YYYY-MM."
-            )
-        if self.original_inv_yyyymm and self.effective_inv_yyyymm:
-            # Strip dashes so YYYY-MM vs YYYYMM mixing doesn't break ordering.
-            _orig = self.original_inv_yyyymm.replace("-", "")
-            _eff = self.effective_inv_yyyymm.replace("-", "")
-            if _eff < _orig:
-                errors.append(
-                    f"Effective month ({self.effective_inv_yyyymm}) must be >= "
-                    f"original month ({self.original_inv_yyyymm})."
-                )
-        if existing:
-            my_inv = self._normalised_invoice()
-            my_domain = self._normalised_domain()
-            for other in existing:
-                if other.row_id == self.row_id or other.status != "active":
-                    continue
-                if other._normalised_invoice() != my_inv:
-                    continue
-                other_domain = other._normalised_domain()
-                # Blank domain on either side conflicts with everything for
-                # that invoice — keep the ledger join unambiguous.
-                if not my_domain or not other_domain or my_domain == other_domain:
-                    label = my_domain or "(any)"
-                    errors.append(
-                        f"Active entry for invoice {self.invoice_number!r} "
-                        f"already exists for domain {label!r}."
-                    )
-                    break
-        return errors
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "invoice_number": self.invoice_number,
+            "domain": self.domain,
+            "original_inv_yyyymm": self.original_inv_yyyymm,
+            "effective_inv_yyyymm": self.effective_inv_yyyymm,
+            "reason": self.reason,
+            "notes": self.notes,
+        }
 
 
 @dataclass
-class ImportResult:
-    added: int = 0
-    skipped: int = 0
+class XlsxReadResult:
+    rows: list[XlsxRow] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
-    multi_domain_invoices: list[tuple[str, list[str]]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
 
 
-class MisShipLedger:
-    def __init__(
-        self,
-        data_root: str | Path,
-        domain_lookup: Callable[[str], list[str]] | None = None,
-    ):
-        """
-        Parameters
-        ----------
-        data_root      directory containing misship_ledger.csv
-        domain_lookup  optional callable: invoice_number -> list of domains the
-                       invoice appears in across current + finalized revenue.
-                       Used by import_csv() to auto-fill / validate DOMAIN.
-                       When None, CSV imports require DOMAIN to be explicitly
-                       provided in the CSV (blank values will be accepted
-                       as wildcards — the ledger join treats NULL domain as
-                       'match any domain for this invoice').
-        """
-        self.path = Path(data_root) / LEDGER_FILENAME
-        self._domain_lookup = domain_lookup
+def read_misship_xlsx(path: str | Path, upload_yyyymm: str = "") -> XlsxReadResult:
+    """
+    Parse an uploaded misship.xlsx file.
 
-    # ------------------------------------------------------------------
-    # Read
-    # ------------------------------------------------------------------
+    Parameters
+    ----------
+    path           Absolute path to the xlsx file (or in-memory file-like via
+                   tempfile path).
+    upload_yyyymm  Deprecated / informational only.  In earlier versions this
+                   was used as the default for ORIGINAL_MONTH; now empty
+                   ORIGINAL_MONTH values are preserved and resolved at master
+                   build time by looking up the invoice in mart_sqldb_original.
+                   The parameter is kept so existing callers don't break.
 
-    def load(self) -> list[MisShipEntry]:
-        if not self.path.is_file():
-            return []
-        entries: list[MisShipEntry] = []
-        with self.path.open("r", newline="", encoding="utf-8") as fh:
-            reader = csv.DictReader(fh)
-            for row in reader:
-                try:
-                    entries.append(MisShipEntry(
-                        row_id=row.get("row_id", str(uuid.uuid4())),
-                        invoice_number=row.get("invoice_number", ""),
-                        domain=row.get("domain", "") or "",
-                        customer=row.get("customer", ""),
-                        amount=float(row.get("amount") or 0),
-                        original_inv_yyyymm=row.get("original_inv_yyyymm", ""),
-                        effective_inv_yyyymm=row.get("effective_inv_yyyymm", ""),
-                        reason=row.get("reason", ""),
-                        status=row.get("status", "active"),
-                        notes=row.get("notes", ""),
-                        created_at=row.get("created_at", ""),
-                        updated_at=row.get("updated_at", ""),
-                    ))
-                except (ValueError, KeyError):
-                    continue
-        return entries
-
-    def entries_for_month(self, yyyymm: str) -> list[MisShipEntry]:
-        """Return active entries where effective_inv_yyyymm == yyyymm."""
-        return [e for e in self.load() if e.effective_inv_yyyymm == yyyymm and e.status == "active"]
-
-    # ------------------------------------------------------------------
-    # Write
-    # ------------------------------------------------------------------
-
-    def _save(self, entries: list[MisShipEntry]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=FIELDNAMES)
-            writer.writeheader()
-            for e in entries:
-                row = asdict(e)
-                writer.writerow({k: row.get(k, "") for k in FIELDNAMES})
-
-    def add(self, entry: MisShipEntry) -> list[str]:
-        """Add a new entry. Returns validation errors (empty = success)."""
-        existing = self.load()
-        errors = entry.validate(existing)
-        if errors:
-            return errors
-        self._save(existing + [entry])
-        return []
-
-    def update(self, row_id: str, updates: dict[str, Any]) -> list[str]:
-        """Update fields on an existing entry by row_id."""
-        entries = self.load()
-        target = next((e for e in entries if e.row_id == row_id), None)
-        if target is None:
-            return [f"Entry {row_id} not found."]
-        for k, v in updates.items():
-            if hasattr(target, k):
-                setattr(target, k, v)
-        target.updated_at = datetime.now().isoformat(timespec="seconds")
-        errors = target.validate([e for e in entries if e.row_id != row_id])
-        if errors:
-            return errors
-        self._save(entries)
-        return []
-
-    def deactivate(self, row_id: str, new_status: str = "closed") -> list[str]:
-        """Change status of an entry to closed (or deferred)."""
-        if new_status not in VALID_STATUSES:
-            return [f"Invalid status: {new_status}"]
-        return self.update(row_id, {"status": new_status})
-
-    def delete(self, row_id: str) -> None:
-        """Permanently remove an entry."""
-        entries = [e for e in self.load() if e.row_id != row_id]
-        self._save(entries)
-
-    # ------------------------------------------------------------------
-    # Import helpers
-    # ------------------------------------------------------------------
-
-    def import_candidates(
-        self,
-        candidates: list[dict[str, Any]],
-        original_yyyymm: str,
-        effective_yyyymm: str,
-    ) -> tuple[int, int, list[str]]:
-        """
-        Bulk-import candidate rows (dicts with invoice_number, customer, amount).
-        Returns (added, skipped, errors).
-        """
-        existing = self.load()
-        existing_keys = {
-            (e._normalised_invoice(), e._normalised_domain())
-            for e in existing if e.status == "active"
-        }
-        to_add: list[MisShipEntry] = []
-        skipped = 0
-        errors: list[str] = []
-        for row in candidates:
-            inv = str(row.get("invoice_number", "")).strip()
-            if not inv:
-                skipped += 1
-                continue
-            dom = str(row.get("domain", "") or "").strip()
-            key = (inv.upper(), dom.upper())
-            if key in existing_keys:
-                skipped += 1
-                continue
-            entry = MisShipEntry(
-                invoice_number=inv,
-                domain=dom,
-                customer=str(row.get("customer", "")),
-                amount=float(row.get("amount", 0) or 0),
-                original_inv_yyyymm=original_yyyymm,
-                effective_inv_yyyymm=effective_yyyymm,
-            )
-            errs = entry.validate(existing + to_add)
-            if errs:
-                errors.extend(errs)
-                skipped += 1
-            else:
-                to_add.append(entry)
-                existing_keys.add(key)
-        self._save(existing + to_add)
-        return len(to_add), skipped, errors
-
-    def import_csv(
-        self,
-        csv_source: str | bytes | io.IOBase | Path,
-    ) -> ImportResult:
-        """
-        Append entries from an uploaded CSV.  Accepted shape:
-            INVOICE_NUMBER, EFFECTIVE_MONTH, DOMAIN
-        DOMAIN is optional.  EFFECTIVE_MONTH is 'YYYY-MM' (or 'YYYYMM').
-
-        Resolution of original_inv_yyyymm:
-          * Looked up via the configured domain_lookup callable when available.
-          * The CSV may optionally include ORIGINAL_MONTH to override the lookup
-            (useful for tests / data not yet in the revenue tables).
-
-        Domain handling:
-          * DOMAIN provided   -> used as-is.  Saved on the row.
-          * DOMAIN blank
-                + lookup ON  : if exactly 1 domain -> auto-fill, 0 -> error,
-                               N>1 -> error (recorded in multi_domain_invoices).
-                + lookup OFF : saved blank (treated as wildcard at join time).
-
-        Always appends — never modifies existing rows.  Duplicate
-        (invoice_number, domain) pairs are skipped silently.
-        """
-        rows = list(_iter_csv_rows(csv_source))
-        result = ImportResult()
-        if not rows:
-            result.errors.append("CSV is empty or has no data rows.")
-            return result
-
-        existing = self.load()
-        existing_keys = {
-            (e._normalised_invoice(), e._normalised_domain())
-            for e in existing if e.status == "active"
-        }
-        to_add: list[MisShipEntry] = []
-
-        for idx, raw in enumerate(rows, start=2):  # start=2 because header is row 1
-            row = {(k or "").strip().upper(): (v or "").strip() for k, v in raw.items()}
-            inv = row.get("INVOICE_NUMBER", "")
-            eff_raw = row.get("EFFECTIVE_MONTH", "")
-            dom = row.get("DOMAIN", "")
-            orig_override = row.get("ORIGINAL_MONTH", "")
-
-            if not inv:
-                result.errors.append(f"Row {idx}: INVOICE_NUMBER is blank.")
-                result.skipped += 1
-                continue
-
-            eff = _normalise_yyyymm(eff_raw)
-            if not _YYYYMM_RE.match(eff):
-                result.errors.append(
-                    f"Row {idx}: EFFECTIVE_MONTH {eff_raw!r} must be YYYY-MM."
-                )
-                result.skipped += 1
-                continue
-
-            # Resolve original month + domain via lookup when needed.
-            resolved_domain = dom
-            resolved_original = _normalise_yyyymm(orig_override) if orig_override else ""
-
-            if self._domain_lookup is not None and (not dom or not resolved_original):
-                try:
-                    matches = self._domain_lookup(inv) or []
-                except Exception as exc:  # lookup failure should not crash import
-                    result.errors.append(
-                        f"Row {idx}: domain lookup failed for {inv!r}: {exc}"
-                    )
-                    result.skipped += 1
-                    continue
-
-                if not dom:
-                    domains_for_inv = sorted({m[0] for m in matches})
-                    if not domains_for_inv:
-                        result.errors.append(
-                            f"Row {idx}: invoice {inv!r} not found in any "
-                            f"domain — provide DOMAIN in the CSV or load the "
-                            f"source month first."
-                        )
-                        result.skipped += 1
-                        continue
-                    if len(domains_for_inv) > 1:
-                        result.errors.append(
-                            f"Row {idx}: invoice {inv!r} exists in multiple "
-                            f"domains {domains_for_inv} — specify DOMAIN."
-                        )
-                        result.multi_domain_invoices.append((inv, domains_for_inv))
-                        result.skipped += 1
-                        continue
-                    resolved_domain = domains_for_inv[0]
-
-                if not resolved_original:
-                    candidates = [
-                        m[1] for m in matches
-                        if not resolved_domain
-                        or m[0].upper() == resolved_domain.upper()
-                    ]
-                    if candidates:
-                        resolved_original = candidates[0]
-
-            # If we still don't know the original month, derive from effective
-            # (caller intent is "defer from this month forward").  Validation
-            # then ensures effective >= original.
-            if not resolved_original:
-                resolved_original = eff
-
-            key = (inv.strip().upper(), (resolved_domain or "").strip().upper())
-            if key in existing_keys:
-                result.skipped += 1
-                continue
-
-            entry = MisShipEntry(
-                invoice_number=inv,
-                domain=resolved_domain,
-                original_inv_yyyymm=resolved_original,
-                effective_inv_yyyymm=eff,
-                reason="csv_import",
-            )
-            errs = entry.validate(existing + to_add)
-            if errs:
-                result.errors.extend(f"Row {idx}: {e}" for e in errs)
-                result.skipped += 1
-                continue
-
-            to_add.append(entry)
-            existing_keys.add(key)
-            result.added += 1
-
-        if to_add:
-            self._save(existing + to_add)
+    Returns an XlsxReadResult with row-level errors collected; the caller
+    decides whether to surface them or proceed.  Rows with empty ORIGINAL_MONTH
+    are NOT errored here — build_master_ledger() resolves them.  The
+    effective >= original check is also deferred when original is empty.
+    """
+    result = XlsxReadResult()
+    path = Path(path)
+    if not path.is_file():
+        result.errors.append(f"File not found: {path}")
         return result
 
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True)
+    except Exception as exc:
+        result.errors.append(f"Could not open xlsx: {exc}")
+        return result
 
-def _iter_csv_rows(csv_source: str | bytes | io.IOBase | Path) -> Iterable[dict[str, str]]:
-    """Yield dict rows from a CSV provided as a path, raw bytes/str, or file-like."""
-    if isinstance(csv_source, Path):
-        with csv_source.open("r", newline="", encoding="utf-8-sig") as fh:
-            yield from csv.DictReader(fh)
-        return
-    if isinstance(csv_source, bytes):
-        text = csv_source.decode("utf-8-sig")
-        yield from csv.DictReader(io.StringIO(text))
-        return
-    if isinstance(csv_source, str):
-        # Disambiguate: treat as file path only if it points to an existing file.
-        candidate = Path(csv_source)
-        if candidate.is_file():
-            with candidate.open("r", newline="", encoding="utf-8-sig") as fh:
-                yield from csv.DictReader(fh)
-            return
-        yield from csv.DictReader(io.StringIO(csv_source))
-        return
-    # File-like
-    data = csv_source.read()
-    if isinstance(data, bytes):
-        data = data.decode("utf-8-sig")
-    yield from csv.DictReader(io.StringIO(data))
+    try:
+        ws = wb.active
+        rows_iter = ws.iter_rows(values_only=True)
+        try:
+            header = next(rows_iter)
+        except StopIteration:
+            result.errors.append("xlsx has no rows.")
+            return result
+
+        header_norm = [str(h).strip().upper() if h is not None else "" for h in header]
+        missing = REQUIRED_COLUMNS - set(header_norm)
+        if missing:
+            result.errors.append(
+                f"Missing required column(s): {', '.join(sorted(missing))}. "
+                f"Found: {', '.join(c for c in header_norm if c)}"
+            )
+            return result
+
+        col_idx = {name: i for i, name in enumerate(header_norm) if name in ALL_COLUMNS}
+
+        for row_num, raw in enumerate(rows_iter, start=2):
+            if raw is None or all(c is None or str(c).strip() == "" for c in raw):
+                continue
+
+            def _cell(name: str) -> str:
+                idx = col_idx.get(name)
+                if idx is None or idx >= len(raw):
+                    return ""
+                v = raw[idx]
+                return str(v).strip() if v is not None else ""
+
+            inv = _cell("INVOICE_NUMBER").upper()
+            if not inv:
+                result.errors.append(f"Row {row_num}: INVOICE_NUMBER is blank.")
+                continue
+
+            eff_raw = _cell("EFFECTIVE_MONTH")
+            eff = _normalise_yyyymm(eff_raw)
+            if not eff:
+                result.errors.append(
+                    f"Row {row_num}: EFFECTIVE_MONTH {eff_raw!r} must be YYYY-MM."
+                )
+                continue
+
+            dom = _cell("DOMAIN").upper()
+
+            orig_raw = _cell("ORIGINAL_MONTH")
+            if orig_raw:
+                orig = _normalise_yyyymm(orig_raw)
+                if not orig:
+                    result.errors.append(
+                        f"Row {row_num}: ORIGINAL_MONTH {orig_raw!r} must be YYYY-MM."
+                    )
+                    continue
+                if eff.replace("-", "") < orig.replace("-", ""):
+                    result.errors.append(
+                        f"Row {row_num}: EFFECTIVE_MONTH ({eff}) must be >= "
+                        f"ORIGINAL_MONTH ({orig})."
+                    )
+                    continue
+            else:
+                # Blank original — resolved at build time from revenue tables.
+                orig = ""
+
+            result.rows.append(XlsxRow(
+                invoice_number=inv,
+                effective_inv_yyyymm=eff,
+                domain=dom,
+                original_inv_yyyymm=orig,
+                reason=_cell("REASON"),
+                notes=_cell("NOTES"),
+            ))
+    finally:
+        wb.close()
+
+    return result
+
+
+# -------------------------------------------------------------------------
+# Master parquet builder
+# -------------------------------------------------------------------------
+
+@dataclass
+class BuildResult:
+    master_path: str
+    row_count: int = 0
+    source_files: list[str] = field(default_factory=list)
+    skipped_files: list[tuple[str, str]] = field(default_factory=list)  # (path, reason)
+    duplicates_overridden: int = 0
+    errors: list[str] = field(default_factory=list)
+    resolved_original_count: int = 0  # rows where original was looked up
+    unresolved_original: list[str] = field(default_factory=list)  # invoice@source_month
+    ambiguous_original: list[tuple[str, list[str]]] = field(default_factory=list)
+    # (invoice@source_month, [candidate months])
+
+
+def _discover_raw_misship_files(raw_root: Path) -> list[tuple[str, Path]]:
+    """Return [(source_yyyymm, path), ...] for every raw misship.xlsx found.
+
+    Sorted ascending by source_yyyymm so that the latest-month-wins dedupe
+    iteration is deterministic.
+    """
+    found: list[tuple[str, Path]] = []
+    if not raw_root.is_dir():
+        return found
+    for year_dir in raw_root.iterdir():
+        if not year_dir.is_dir() or not year_dir.name.isdigit():
+            continue
+        for month_dir in year_dir.iterdir():
+            if not month_dir.is_dir() or not month_dir.name.isdigit():
+                continue
+            f = month_dir / MISSHIP_RAW_FILENAME
+            if f.is_file():
+                yyyymm = f"{year_dir.name}{month_dir.name.zfill(2)}"
+                found.append((yyyymm, f))
+    found.sort(key=lambda t: t[0])
+    return found
+
+
+def build_master_ledger(
+    raw_root: str | Path,
+    master_path: str | Path,
+    lookup_original_month: "callable[[str, str], list[str]] | None" = None,
+) -> BuildResult:
+    """
+    Scan raw_root/*/*/misship.xlsx, append all rows, dedupe by
+    (invoice_number, domain) keeping the row from the latest source month,
+    and write the master parquet.
+
+    Always writes the parquet (even when empty) so downstream sqlmesh can
+    rely on the file existing.
+
+    lookup_original_month is an optional callable (invoice, domain) -> list of
+    YYYY-MM month strings the invoice appears in across the available revenue
+    data.  Used to resolve rows whose ORIGINAL_MONTH was left blank in the
+    xlsx:
+      * exactly 1 candidate month -> use it
+      * 0 candidates              -> unresolved (recorded; row still written
+                                     with empty original_inv_yyyymm)
+      * >1 candidates             -> ambiguous (recorded; row still written
+                                     with empty original_inv_yyyymm — user
+                                     must fill ORIGINAL_MONTH in the xlsx)
+    When the callable is None, blanks are left as-is and recorded as unresolved.
+
+    Schema written:
+        invoice_number              VARCHAR
+        domain                      VARCHAR  (UPPER+TRIM; empty = wildcard)
+        original_inv_yyyymm         VARCHAR  (YYYY-MM)
+        effective_inv_yyyymm        VARCHAR  (YYYY-MM)
+        reason                      VARCHAR
+        notes                       VARCHAR
+        source_month_yyyymm         VARCHAR  (YYYYMM — the upload-month folder)
+    """
+    raw_root = Path(raw_root)
+    master_path = Path(master_path)
+    master_path.parent.mkdir(parents=True, exist_ok=True)
+    result = BuildResult(master_path=str(master_path))
+
+    files = _discover_raw_misship_files(raw_root)
+
+    # Map of (invoice_number, domain) -> row dict + source_yyyymm.
+    # Iterating files in ascending source-month order means later iterations
+    # naturally overwrite earlier entries — that's our latest-wins semantics.
+    accumulator: dict[tuple[str, str], dict[str, str]] = {}
+
+    for source_yyyymm, f in files:
+        result.source_files.append(str(f))
+        upload_month_for_file = f"{source_yyyymm[:4]}-{source_yyyymm[4:]}"
+        try:
+            read_result = read_misship_xlsx(f, upload_yyyymm=upload_month_for_file)
+        except Exception as exc:
+            result.skipped_files.append((str(f), f"read error: {exc}"))
+            continue
+
+        if not read_result.ok:
+            result.errors.extend(f"{f.name}: {e}" for e in read_result.errors)
+
+        for row in read_result.rows:
+            resolved_original = row.original_inv_yyyymm
+            tag = f"{row.invoice_number}@{source_yyyymm}"
+
+            if not resolved_original:
+                candidates = _safe_lookup(lookup_original_month, row.invoice_number, row.domain)
+                if len(candidates) == 1:
+                    resolved_original = candidates[0]
+                    result.resolved_original_count += 1
+                elif len(candidates) > 1:
+                    result.ambiguous_original.append((tag, candidates))
+                    result.errors.append(
+                        f"{f.name}: invoice {row.invoice_number!r} exists in "
+                        f"multiple months {candidates} — add ORIGINAL_MONTH "
+                        f"column to the xlsx for this row."
+                    )
+                    # Leave original empty; row still written so user sees it
+                    # in the ledger / validation page.
+                else:
+                    result.unresolved_original.append(tag)
+                    result.errors.append(
+                        f"{f.name}: invoice {row.invoice_number!r} not found "
+                        f"in any revenue table — original month cannot be "
+                        f"resolved.  Fix the invoice number or load the source "
+                        f"month first."
+                    )
+
+            # Defer-time check: effective >= original (skipped at read time
+            # when original was blank).
+            if resolved_original and row.effective_inv_yyyymm:
+                if row.effective_inv_yyyymm.replace("-", "") < resolved_original.replace("-", ""):
+                    result.errors.append(
+                        f"{f.name}: invoice {row.invoice_number!r} effective "
+                        f"month ({row.effective_inv_yyyymm}) is before resolved "
+                        f"original month ({resolved_original})."
+                    )
+
+            row_dict = row.to_dict()
+            row_dict["original_inv_yyyymm"] = resolved_original
+
+            key = (row.invoice_number, row.domain)
+            if key in accumulator:
+                result.duplicates_overridden += 1
+            accumulator[key] = {
+                **row_dict,
+                "source_month_yyyymm": source_yyyymm,
+            }
+
+    _write_master_parquet(master_path, list(accumulator.values()))
+    result.row_count = len(accumulator)
+    return result
+
+
+def _safe_lookup(fn, invoice: str, domain: str) -> list[str]:
+    """Call the lookup callable, swallow any exception, return at most a
+    sorted list of unique YYYY-MM strings."""
+    if fn is None:
+        return []
+    try:
+        raw = fn(invoice, domain) or []
+    except Exception:
+        return []
+    out: set[str] = set()
+    for v in raw:
+        s = _normalise_yyyymm(v)
+        if s:
+            out.add(s)
+    return sorted(out)
+
+
+_MASTER_COLUMNS = [
+    "invoice_number",
+    "domain",
+    "original_inv_yyyymm",
+    "effective_inv_yyyymm",
+    "reason",
+    "notes",
+    "source_month_yyyymm",
+]
+
+
+def _write_master_parquet(path: Path, rows: list[dict[str, str]]) -> None:
+    """Write the master ledger parquet using duckdb (already a hard dep, and
+    matches what the sqlmesh macro uses to read it back)."""
+    import duckdb
+
+    posix = str(path.resolve()).replace("\\", "/")
+    con = duckdb.connect()
+    try:
+        if rows:
+            # Build the VALUES list explicitly so empty strings stay VARCHAR
+            # rather than being coerced to NULL.
+            placeholders = ",".join(["(" + ",".join(["?"] * len(_MASTER_COLUMNS)) + ")"] * len(rows))
+            params: list[str] = []
+            for r in rows:
+                params.extend(str(r.get(c, "") or "") for c in _MASTER_COLUMNS)
+            cols_csv = ",".join(_MASTER_COLUMNS)
+            con.execute(
+                f"CREATE OR REPLACE TABLE _ledger ({', '.join(c + ' VARCHAR' for c in _MASTER_COLUMNS)})"
+            )
+            con.executemany(
+                f"INSERT INTO _ledger ({cols_csv}) VALUES ({','.join(['?'] * len(_MASTER_COLUMNS))})",
+                [tuple(str(r.get(c, "") or "") for c in _MASTER_COLUMNS) for r in rows],
+            )
+        else:
+            con.execute(
+                f"CREATE OR REPLACE TABLE _ledger ({', '.join(c + ' VARCHAR' for c in _MASTER_COLUMNS)})"
+            )
+        con.execute(f"COPY _ledger TO '{posix}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+
+def load_master_ledger(master_path: str | Path) -> list[dict[str, str]]:
+    """Read the curated parquet back into a list of dicts. Returns [] if
+    the file does not exist or is empty."""
+    master_path = Path(master_path)
+    if not master_path.is_file():
+        return []
+    import duckdb
+    posix = str(master_path.resolve()).replace("\\", "/")
+    con = duckdb.connect()
+    try:
+        cur = con.execute(f"SELECT * FROM read_parquet('{posix}')")
+        cols = [d[0] for d in cur.description]
+        rows = cur.fetchall()
+    finally:
+        con.close()
+    return [dict(zip(cols, r)) for r in rows]
+
+
+# -------------------------------------------------------------------------
+# Upload helper
+# -------------------------------------------------------------------------
+
+def save_uploaded_misship(
+    file_bytes: bytes,
+    raw_temp_root: str | Path,
+    yyyymm: str,
+) -> Path:
+    """
+    Save uploaded xlsx bytes to data/raw_temp/YYYY/MM/misship.xlsx.
+
+    Overwrites any existing file in that slot — the user can re-upload to
+    correct a mistake before promotion.
+    """
+    yyyymm = _normalise_yyyymm(yyyymm)
+    if not yyyymm:
+        raise ValueError(f"Invalid upload month: {yyyymm!r}")
+    year, month = yyyymm.split("-")
+    target_dir = Path(raw_temp_root) / year / month
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / MISSHIP_RAW_FILENAME
+    target.write_bytes(file_bytes)
+    return target
+
+
+# -------------------------------------------------------------------------
+# Revenue enrichment (amount + customer lookup at view time)
+# -------------------------------------------------------------------------
+
+def enrich_with_revenue(
+    rows: list[dict[str, Any]],
+    lookup: "callable[[str, str, str], dict[str, Any] | None]",
+) -> list[dict[str, Any]]:
+    """
+    Augment ledger rows with `amount` and `customer` looked up from the
+    original-month revenue table.
+
+    Parameters
+    ----------
+    rows    list of ledger row dicts (as returned by load_master_ledger())
+    lookup  callable (invoice_number, domain, original_yyyymm) -> dict or None
+            Should return at least {'amount': float, 'customer': str} when found.
+            When domain is empty, the lookup should resolve across all domains.
+
+    The original row is preserved; lookup results are merged in. Rows with no
+    match get amount=0.0 and a `_unresolved=True` flag for the UI.
+    """
+    enriched: list[dict[str, Any]] = []
+    for row in rows:
+        out = dict(row)
+        inv = str(row.get("invoice_number", "")).strip().upper()
+        dom = str(row.get("domain", "") or "").strip().upper()
+        orig = str(row.get("original_inv_yyyymm", "")).strip()
+        try:
+            match = lookup(inv, dom, orig) if inv and orig else None
+        except Exception:
+            match = None
+        if match:
+            out["amount"] = float(match.get("amount", 0) or 0)
+            out["customer"] = match.get("customer", "")
+            out["_unresolved"] = False
+        else:
+            out["amount"] = 0.0
+            out["customer"] = ""
+            out["_unresolved"] = True
+        enriched.append(out)
+    return enriched
