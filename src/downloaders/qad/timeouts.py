@@ -34,7 +34,7 @@ class QADTimeouts:
 
     # Search / export / inbox ------------------------------------------------
     search: int = 120_000    # full search cycle including grid stabilisation
-    export: int = 120_000    # export dialog + iframe detection
+    export: int = 600_000    # export dialog + iframe detection
 
     # Inbox polling ----------------------------------------------------------
     inbox_total: int = 20 * 60_000   # maximum total time spent polling
