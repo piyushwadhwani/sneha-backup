@@ -45,7 +45,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
+import polars as pl
 
 # SQLMesh 0.x imports `sqlmesh.magics` (which pulls in IPython.magic_arguments)
 # at plan() time.  IPython's module rejects Python 3.12+ union-type hints in
@@ -140,7 +140,7 @@ class RunResult:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
+def _normalise_columns(df: pl.DataFrame) -> pl.DataFrame:
     """Snake-case columns (mirrors prepare_data._sanitize_col)."""
     import re
 
@@ -161,14 +161,16 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
         alias = base if idx == 0 else f"{base}_{idx + 1}"
         seen[base] = idx + 1
         rename_map[col] = alias
-    return df.rename(columns=rename_map)
+    if rename_map:
+        df = df.rename(rename_map)
+    return df
 
 
-def _register_table(conn, name: str, df: pd.DataFrame) -> None:
+def _register_table(conn, name: str, df: pl.DataFrame) -> None:
     """CREATE OR REPLACE TABLE main.<name> AS SELECT * FROM <df>.
 
     SQLMesh sees tables (not views) better when reading from the source DB,
-    so we materialise the DataFrame into a concrete table each run.
+    so we materialise the polars DataFrame into a concrete table each run.
     """
     conn.register(f"_df_{name}", df)
     conn.execute(f"DROP TABLE IF EXISTS main.{name}")
@@ -176,16 +178,24 @@ def _register_table(conn, name: str, df: pd.DataFrame) -> None:
     conn.unregister(f"_df_{name}")
 
 
-def _stamp_report_period(df: pd.DataFrame, period: str) -> pd.DataFrame:
+def _stamp_report_period(df: pl.DataFrame, period: str) -> pl.DataFrame:
     """Return a copy of df with a report_period VARCHAR column prepended."""
-    if df is None or df.empty:
+    if df is None or df.is_empty():
         # Empty placeholder with at least report_period so SQL doesn't break
-        return pd.DataFrame({"report_period": pd.Series(dtype="object")})
-    out = df.copy()
-    out["report_period"] = period
+        return pl.DataFrame(schema={"report_period": pl.Utf8})
+    out = df.with_columns(pl.lit(period).alias("report_period"))
     # Move report_period to first column for readability
     cols = ["report_period"] + [c for c in out.columns if c != "report_period"]
-    return out[cols]
+    return out.select(cols)
+
+
+def _strip_string_cells(df: pl.DataFrame) -> pl.DataFrame:
+    """Strip whitespace from every string column (matches the legacy
+    object-dtype `.str.strip()` pass)."""
+    string_cols = [c for c, dt in zip(df.columns, df.dtypes) if dt == pl.Utf8]
+    if string_cols:
+        df = df.with_columns([pl.col(c).str.strip_chars() for c in string_cols])
+    return df
 
 
 def _register_reference_lookups(conn, mappings_dir: Path) -> dict[str, str]:
@@ -197,14 +207,12 @@ def _register_reference_lookups(conn, mappings_dir: Path) -> dict[str, str]:
     for table_name, filename, default_cols in _REFERENCE_LOOKUPS:
         path = mappings_dir / filename
         if path.exists():
-            df = pd.read_excel(path)
+            df = pl.read_excel(path)
             df = _normalise_columns(df)
-            for col in df.columns:
-                if df[col].dtype == object:
-                    df[col] = df[col].map(lambda v: v.strip() if isinstance(v, str) else v)
+            df = _strip_string_cells(df)
             info[table_name] = str(path)
         else:
-            df = pd.DataFrame({c: pd.Series(dtype="object") for c in default_cols})
+            df = pl.DataFrame(schema={c: pl.Utf8 for c in default_cols})
             info[table_name] = "(empty)"
         _register_table(conn, table_name, df)
     return info
@@ -214,14 +222,19 @@ def _register_fx_rates(conn, mappings_dir: Path) -> None:
     """Register raw_item_cost_fx_rates from CSV or built-in defaults."""
     csv_path = mappings_dir / "map_item_cost_fx_rates.csv"
     if csv_path.exists():
-        df = pd.read_csv(csv_path)
-        df.columns = [c.strip().lower() for c in df.columns]
-        df["domain"] = df["domain"].astype(str).str.strip().str.upper()
-        df["item_cost_fx_rate"] = pd.to_numeric(df["item_cost_fx_rate"], errors="coerce")
+        df = pl.read_csv(csv_path)
+        # Lower-case + strip column names
+        rename_map = {c: c.strip().lower() for c in df.columns}
+        df = df.rename(rename_map)
+        exprs = [
+            pl.col("domain").cast(pl.Utf8).str.strip_chars().str.to_uppercase().alias("domain"),
+            pl.col("item_cost_fx_rate").cast(pl.Float64, strict=False).alias("item_cost_fx_rate"),
+        ]
         if "currency_note" in df.columns:
-            df["currency_note"] = df["currency_note"].astype(str).str.strip()
+            exprs.append(pl.col("currency_note").cast(pl.Utf8).str.strip_chars().alias("currency_note"))
+        df = df.with_columns(exprs)
     else:
-        df = pd.DataFrame({
+        df = pl.DataFrame({
             "domain":             [r[0] for r in _ITEM_COST_FX_DEFAULTS],
             "item_cost_fx_rate":  [r[1] for r in _ITEM_COST_FX_DEFAULTS],
             "currency_note":      [r[2] for r in _ITEM_COST_FX_DEFAULTS],
@@ -229,44 +242,66 @@ def _register_fx_rates(conn, mappings_dir: Path) -> None:
     _register_table(conn, "raw_item_cost_fx_rates", df)
 
 
+_LEDGER_SCHEMA = {
+    "report_period":         pl.Utf8,
+    "invoice_number":        pl.Utf8,
+    "domain":                pl.Utf8,
+    "original_inv_yyyymm":   pl.Utf8,
+    "effective_inv_yyyymm":  pl.Utf8,
+    "origin_period":         pl.Utf8,
+    "deferred_to_period":    pl.Utf8,
+    "reason":                pl.Utf8,
+    "notes":                 pl.Utf8,
+    "source_month_yyyymm":   pl.Utf8,
+    "load_run_id":           pl.Utf8,
+    "loaded_at":             pl.Datetime,
+}
+
+
 def _misship_df_to_ledger_rows(
-    df: pd.DataFrame,
+    df: pl.DataFrame,
     period: str,
     run_id: str,
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     """Convert raw misship.xlsx DataFrame to fact_misship_ledger rows.
 
     Mirrors src.load._misship_df_to_ledger_rows so the warehouse ledger keeps
     the same shape it had under Phase 2.
     """
-    if df is None or df.empty:
-        return pd.DataFrame(columns=[
-            "report_period", "invoice_number", "domain", "original_inv_yyyymm",
-            "effective_inv_yyyymm", "origin_period", "deferred_to_period",
-            "reason", "notes", "source_month_yyyymm", "load_run_id", "loaded_at",
-        ])
+    if df is None or df.is_empty():
+        return pl.DataFrame(schema=_LEDGER_SCHEMA)
 
-    df = df.copy()
-    df.columns = [str(c).strip().lower() for c in df.columns]
+    # Lowercase + strip column names (preserves the legacy behaviour)
+    rename_map = {c: str(c).strip().lower() for c in df.columns}
+    df = df.rename(rename_map)
+    cols = list(df.columns)
 
-    def col(name: str) -> pd.Series:
+    def _resolve(name: str) -> str | None:
         target = name.strip().lower()
-        for c in df.columns:
+        for c in cols:
             if c == target:
-                return df[c]
-        for c in df.columns:
+                return c
+        for c in cols:
             if target in c:
-                return df[c]
-        return pd.Series([None] * len(df))
+                return c
+        return None
 
-    inv = col("invoice_number").fillna("").astype(str).str.strip().str.upper()
-    eff_raw = col("effective_month").fillna("").astype(str).str.strip()
-    dom = col("domain").fillna("").astype(str).str.strip().str.upper()
-    orig_raw = col("original_month").fillna("").astype(str).str.strip()
-    reason = col("reason").fillna("").astype(str).str.strip()
-    notes = col("notes").fillna("").astype(str).str.strip()
+    def _str_series(name: str) -> pl.Series:
+        c = _resolve(name)
+        if c is None:
+            return pl.Series(name, [""] * df.height, dtype=pl.Utf8)
+        return (
+            df.get_column(c).cast(pl.Utf8).fill_null("").str.strip_chars()
+        ).alias(name)
 
-    def _to_yyyy_mm(s: str) -> str:
+    inv = _str_series("invoice_number").str.to_uppercase()
+    eff_raw = _str_series("effective_month")
+    dom = _str_series("domain").str.to_uppercase()
+    orig_raw = _str_series("original_month")
+    reason = _str_series("reason")
+    notes = _str_series("notes")
+
+    def _to_yyyy_mm(s: str | None) -> str:
         s = (s or "").strip()
         if not s:
             return ""
@@ -276,26 +311,33 @@ def _misship_df_to_ledger_rows(
             return f"{s[:4]}-{s[4:]}"
         return ""
 
-    eff = eff_raw.map(_to_yyyy_mm)
-    orig = orig_raw.map(_to_yyyy_mm)
-    orig = orig.where(orig != "", period)
+    eff = eff_raw.map_elements(_to_yyyy_mm, return_dtype=pl.Utf8)
+    orig = orig_raw.map_elements(_to_yyyy_mm, return_dtype=pl.Utf8)
+    # Where orig is empty string, default to period
+    orig = pl.Series(
+        "original_inv_yyyymm",
+        [period if (v is None or v == "") else v for v in orig.to_list()],
+        dtype=pl.Utf8,
+    )
 
+    n = df.height
     period_yyyymm = period.replace("-", "")
-    out = pd.DataFrame({
-        "report_period":         period,
-        "invoice_number":        inv,
-        "domain":                dom,
-        "original_inv_yyyymm":   orig,
-        "effective_inv_yyyymm":  eff,
-        "origin_period":         orig,
-        "deferred_to_period":    eff,
-        "reason":                reason,
-        "notes":                 notes,
-        "source_month_yyyymm":   period_yyyymm,
-        "load_run_id":           run_id,
-        "loaded_at":             datetime.now(),
-    })
-    out = out[out["invoice_number"] != ""].reset_index(drop=True)
+    now = datetime.now()
+    out = pl.DataFrame({
+        "report_period":         [period] * n,
+        "invoice_number":        inv.to_list(),
+        "domain":                dom.to_list(),
+        "original_inv_yyyymm":   orig.to_list(),
+        "effective_inv_yyyymm":  eff.to_list(),
+        "origin_period":         orig.to_list(),
+        "deferred_to_period":    eff.to_list(),
+        "reason":                reason.to_list(),
+        "notes":                 notes.to_list(),
+        "source_month_yyyymm":   [period_yyyymm] * n,
+        "load_run_id":           [run_id] * n,
+        "loaded_at":             [now] * n,
+    }, schema=_LEDGER_SCHEMA)
+    out = out.filter(pl.col("invoice_number") != "")
     return out
 
 
@@ -431,7 +473,7 @@ def run_sqlmesh_transform(
             "DELETE FROM fact_misship_ledger WHERE source_month_yyyymm = ?",
             [period_yyyymm],
         )
-        if not ledger_df.empty:
+        if not ledger_df.is_empty():
             conn.register("v_misship_rows", ledger_df)
             conn.execute("INSERT INTO fact_misship_ledger SELECT * FROM v_misship_rows")
             conn.unregister("v_misship_rows")

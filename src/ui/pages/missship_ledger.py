@@ -32,7 +32,7 @@ def _read_ledger(period: str):
             " WHERE origin_period = ? OR deferred_to_period = ? "
             " ORDER BY origin_period, invoice_number",
             [period, period],
-        ).fetchdf()
+        ).pl()
     return df
 
 
@@ -87,7 +87,7 @@ def render() -> None:
         st.error(f"Could not read ledger: {exc}")
         return
 
-    if df.empty:
+    if df.is_empty():
         st.info("No misship rows touch this period.")
     else:
         display = [
@@ -100,7 +100,7 @@ def render() -> None:
                 "Origin Period":     r["origin_period"],
                 "Reason":            r["reason"],
             }
-            for _, r in df.iterrows()
+            for r in df.iter_rows(named=True)
         ]
         df_event = st.dataframe(
             display, use_container_width=True, hide_index=True,
@@ -117,7 +117,7 @@ def render() -> None:
             chosen_idx = None
 
         if chosen_idx is not None:
-            row = df.iloc[chosen_idx]
+            row = df.row(chosen_idx, named=True)
             section_title(f"Selected: {row['invoice_number']}")
             import html as _h
             rows_pairs = [

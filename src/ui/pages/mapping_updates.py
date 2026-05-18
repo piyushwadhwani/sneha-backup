@@ -12,7 +12,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
-import pandas as pd
+import polars as pl
 import streamlit as st
 
 from src import warehouse
@@ -46,22 +46,22 @@ _TAB_LABELS: dict[str, str] = {
 _ALL_TABLES = list(_TAB_LABELS.keys())
 
 
-def _open_rows(conn, table: str, cols: list[str]) -> pd.DataFrame:
+def _open_rows(conn, table: str, cols: list[str]) -> pl.DataFrame:
     cols_csv = ", ".join(cols)
     return conn.execute(
         f"SELECT {cols_csv}, valid_from_period FROM {table} "
         f"WHERE valid_to_period IS NULL ORDER BY valid_from_period DESC, 1"
-    ).fetchdf()
+    ).pl()
 
 
-def _history_rows(conn, table: str) -> pd.DataFrame:
+def _history_rows(conn, table: str) -> pl.DataFrame:
     return conn.execute(
         f"SELECT valid_from_period, valid_to_period, COUNT(*) AS rows, "
         f"       source_sha256 "
         f"  FROM {table} "
         f" GROUP BY 1, 2, 4 "
         f" ORDER BY valid_from_period DESC, valid_to_period DESC NULLS FIRST"
-    ).fetchdf()
+    ).pl()
 
 
 def _spec_for(table: str):
@@ -88,12 +88,12 @@ def _render_tab(table: str, period: str, config: dict) -> None:
         st.warning(f"Could not read {table}: {exc}")
         return
 
-    section_title(f"{_TAB_LABELS[table]} — Current ({len(df_open):,} rows)")
-    if df_open.empty:
+    section_title(f"{_TAB_LABELS[table]} — Current ({df_open.height:,} rows)")
+    if df_open.is_empty():
         st.caption("No open rows yet — import an .xlsx to populate.")
     else:
         st.dataframe(df_open, use_container_width=True, hide_index=True,
-                     height=min(380, 60 + 36 * min(len(df_open), 8)))
+                     height=min(380, 60 + 36 * min(df_open.height, 8)))
 
     # ---------------------- Import / Export ------------------------
     c_imp, c_exp = st.columns(2)
@@ -118,14 +118,13 @@ def _render_tab(table: str, period: str, config: dict) -> None:
                     st.error(f"Save failed: {exc}")
 
     with c_exp:
-        if df_open.empty:
+        if df_open.is_empty():
             st.button("Export", disabled=True, use_container_width=True,
                       key=f"mu_exp_{table}")
         else:
             buf = io.BytesIO()
             try:
-                with pd.ExcelWriter(buf, engine="openpyxl") as w:
-                    df_open.to_excel(w, sheet_name="current", index=False)
+                df_open.write_excel(buf, worksheet="current")
                 fname = (spec.filename if spec else f"{table}.xlsx").rsplit(".", 1)[0] \
                         + "_export.xlsx"
                 st.download_button(
@@ -232,11 +231,11 @@ def _render_tab(table: str, period: str, config: dict) -> None:
 
     # ---------------------- History --------------------------------
     section_title("Mapping History (SCD)")
-    if df_hist.empty:
+    if df_hist.is_empty():
         st.caption("No history yet.")
     else:
         st.dataframe(df_hist, use_container_width=True, hide_index=True,
-                     height=min(280, 60 + 36 * min(len(df_hist), 6)))
+                     height=min(280, 60 + 36 * min(df_hist.height, 6)))
 
 
 def render() -> None:

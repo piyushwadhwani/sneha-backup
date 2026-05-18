@@ -4,13 +4,13 @@ In-memory raw data preparation for the warehouse load pipeline.
 Database-transformation initiative (Phase 2)
 --------------------------------------------
 Previously this module wrote normalised parquet under data/prepared/YYYY/MM/.
-The folder is dead.  prepare() now returns a dict of pandas DataFrames that
+The folder is dead.  prepare() now returns a dict of polars DataFrames that
 load_period() registers as temp views inside the DuckDB warehouse connection
 and SQLs against directly.
 
 Public API
 ----------
-prepare(period: str, config) -> dict[str, pandas.DataFrame] with keys:
+prepare(period: str, config) -> dict[str, polars.DataFrame] with keys:
     'revenue'    — concatenated QAD revenue across all enabled domains,
                    columns snake_cased, with domain stamped per source file.
     'backlog'    — concatenated backlog across enabled domains, snake_cased.
@@ -30,7 +30,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
+import polars as pl
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ def _sanitize_col(name: str) -> str:
     return s
 
 
-def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
+def _normalise_columns(df: pl.DataFrame) -> pl.DataFrame:
     """Snake-case columns and strip whitespace from all string cells."""
     rename_map: dict[str, str] = {}
     seen: dict[str, int] = {}
@@ -59,10 +59,12 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
         alias = base if idx == 0 else f"{base}_{idx + 1}"
         seen[base] = idx + 1
         rename_map[col] = alias
-    df = df.rename(columns=rename_map)
-    for col in df.columns:
-        if df[col].dtype == object:
-            df[col] = df[col].map(lambda v: v.strip() if isinstance(v, str) else v)
+    if rename_map:
+        df = df.rename(rename_map)
+    # Strip whitespace from string cells
+    string_cols = [c for c, dt in zip(df.columns, df.dtypes) if dt == pl.Utf8]
+    if string_cols:
+        df = df.with_columns([pl.col(c).str.strip_chars() for c in string_cols])
     return df
 
 
@@ -141,18 +143,18 @@ def _enabled_sources_by_type(config: dict, raw_dir: Path) -> dict[str, list[tupl
 # Readers
 # ---------------------------------------------------------------------------
 
-def _read_excel(path: Path, sheet: str | None = None) -> pd.DataFrame:
+def _read_excel(path: Path, sheet: str | None = None) -> pl.DataFrame:
     """Read an xlsx with the configured data sheet, falling back to the first sheet."""
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        return pd.read_csv(path)
+        return pl.read_csv(path)
     if suffix in {".xlsx", ".xls"}:
-        try:
-            if sheet:
-                return pd.read_excel(path, sheet_name=sheet)
-        except Exception:
-            pass
-        return pd.read_excel(path, sheet_name=0)
+        if sheet:
+            try:
+                return pl.read_excel(path, sheet_name=sheet)
+            except Exception:
+                pass
+        return pl.read_excel(path, sheet_id=1)
     raise ValueError(f"Unsupported file format: {path}")
 
 
@@ -160,8 +162,8 @@ def _concat_domain_files(
     files: list[tuple[str, str, Path]],
     sheet: str | None,
     stamp_domain: bool,
-) -> pd.DataFrame:
-    frames: list[pd.DataFrame] = []
+) -> pl.DataFrame:
+    frames: list[pl.DataFrame] = []
     for source_key, domain, path in files:
         if not path.exists():
             logger.warning("Source file not present, skipping: %s", path)
@@ -169,28 +171,47 @@ def _concat_domain_files(
         df = _read_excel(path, sheet=sheet)
         df = _normalise_columns(df)
         if stamp_domain:
-            df["source_key"] = source_key
-            df["source_file"] = path.name
-            df["source_domain"] = domain
+            df = df.with_columns([
+                pl.lit(source_key).alias("source_key"),
+                pl.lit(path.name).alias("source_file"),
+                pl.lit(domain).alias("source_domain"),
+            ])
             if "domain" not in df.columns:
-                df["domain"] = domain
+                df = df.with_columns(pl.lit(domain).alias("domain"))
             else:
-                # fill blanks with source_domain
-                df["domain"] = df["domain"].where(
-                    df["domain"].notna() & (df["domain"].astype(str).str.strip() != ""),
-                    domain,
+                # Fill blanks/nulls in domain with source_domain
+                df = df.with_columns(
+                    pl.when(
+                        pl.col("domain").is_null()
+                        | (pl.col("domain").cast(pl.Utf8).str.strip_chars() == "")
+                    )
+                    .then(pl.lit(domain))
+                    .otherwise(pl.col("domain"))
+                    .alias("domain")
                 )
         frames.append(df)
     if not frames:
-        return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True, sort=False)
+        return pl.DataFrame()
+    return pl.concat(frames, how="diagonal_relaxed")
 
 
 # ---------------------------------------------------------------------------
 # Per-domain transforms (Trial Balance → fact_gl shape)
 # ---------------------------------------------------------------------------
 
-def _trial_balance_to_gl(df: pd.DataFrame) -> pd.DataFrame:
+_GL_SCHEMA = {
+    "date":         pl.Date,
+    "account_code": pl.Utf8,
+    "description":  pl.Utf8,
+    "debit":        pl.Float64,
+    "credit":       pl.Float64,
+    "reference":    pl.Utf8,
+    "period":       pl.Utf8,
+    "journal_type": pl.Utf8,
+}
+
+
+def _trial_balance_to_gl(df: pl.DataFrame) -> pl.DataFrame:
     """Map a normalised trial-balance DataFrame to fact_gl shape.
 
     Trial balance columns (snake_cased): gl_account, gl_description, project,
@@ -201,39 +222,51 @@ def _trial_balance_to_gl(df: pd.DataFrame) -> pd.DataFrame:
     Target fact_gl columns: date, account_code, description, debit, credit,
     reference, period, journal_type.
     """
-    if df.empty:
-        return pd.DataFrame(columns=[
-            "date", "account_code", "description", "debit", "credit",
-            "reference", "period", "journal_type",
-        ])
+    if df.is_empty():
+        return pl.DataFrame(schema=_GL_SCHEMA)
 
-    out = pd.DataFrame()
-    out["date"] = pd.NaT  # no per-row date in trial balance
-    out["account_code"] = df.get("gl_account", "").astype(str).str.strip()
-    out["description"] = df.get("gl_description", "").astype(str).str.strip()
-    out["debit"] = pd.to_numeric(df.get("bc_period_debit"), errors="coerce")
-    out["credit"] = pd.to_numeric(df.get("bc_period_credit"), errors="coerce")
-    # Reference: blend project + cost_center_code so neither field is lost
-    proj = df.get("project", pd.Series([""] * len(df))).fillna("").astype(str)
-    cc = df.get("cost_center_code", pd.Series([""] * len(df))).fillna("").astype(str)
-    out["reference"] = (proj + "|" + cc).str.strip("|")
-    out["period"] = ""  # filled with report_period at load time
-    out["journal_type"] = df.get("daybook_type", "").astype(str).str.strip()
-    # Provenance — preserved if present (added by stamp_domain)
+    def _str_col(name: str) -> pl.Expr:
+        if name in df.columns:
+            return pl.col(name).cast(pl.Utf8).fill_null("").str.strip_chars()
+        return pl.lit("").cast(pl.Utf8)
+
+    def _num_col(name: str) -> pl.Expr:
+        if name in df.columns:
+            return pl.col(name).cast(pl.Float64, strict=False)
+        return pl.lit(None, dtype=pl.Float64)
+
+    exprs = [
+        pl.lit(None).cast(pl.Date).alias("date"),
+        _str_col("gl_account").alias("account_code"),
+        _str_col("gl_description").alias("description"),
+        _num_col("bc_period_debit").alias("debit"),
+        _num_col("bc_period_credit").alias("credit"),
+        # reference: blend project + cost_center_code so neither field is lost
+        (_str_col("project") + pl.lit("|") + _str_col("cost_center_code"))
+            .str.strip_chars("|").alias("reference"),
+        pl.lit("").cast(pl.Utf8).alias("period"),
+        _str_col("daybook_type").alias("journal_type"),
+    ]
     if "source_domain" in df.columns:
-        out["source_domain"] = df["source_domain"].astype(str)
+        exprs.append(pl.col("source_domain").cast(pl.Utf8).alias("source_domain"))
     if "source_file" in df.columns:
-        out["source_file"] = df["source_file"].astype(str)
-    # Drop entirely blank rows
-    mask = (out["account_code"].astype(str).str.strip() != "") | out["debit"].notna() | out["credit"].notna()
-    return out[mask].reset_index(drop=True)
+        exprs.append(pl.col("source_file").cast(pl.Utf8).alias("source_file"))
+
+    out = df.select(exprs)
+    # Drop entirely blank rows: account_code != "" OR debit/credit not null
+    mask = (
+        (pl.col("account_code").str.strip_chars() != "")
+        | pl.col("debit").is_not_null()
+        | pl.col("credit").is_not_null()
+    )
+    return out.filter(mask)
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def prepare(period: str, config) -> dict[str, pd.DataFrame]:
+def prepare(period: str, config) -> dict[str, pl.DataFrame]:
     """Prepare normalised in-memory DataFrames for the given report_period.
 
     Args:
@@ -242,7 +275,7 @@ def prepare(period: str, config) -> dict[str, pd.DataFrame]:
 
     Returns:
         Dict with keys 'revenue', 'backlog', 'gl', 'misship', 'item_cost'.
-        Each is a pandas DataFrame.  Empty DataFrames are returned when no
+        Each is a polars DataFrame.  Empty DataFrames are returned when no
         sources are present for a given type — never None.
     """
     # Support both PipelineConfig and legacy dict
@@ -288,7 +321,7 @@ def prepare(period: str, config) -> dict[str, pd.DataFrame]:
     if misship_path.exists():
         misship_df = _normalise_columns(_read_excel(misship_path, sheet=sheet))
     else:
-        misship_df = pd.DataFrame()
+        misship_df = pl.DataFrame()
 
     return {
         "revenue":   revenue_df,
@@ -316,7 +349,7 @@ def main() -> None:
     cfg = load_config(args.config, report_month=args.period)
     out = prepare(args.period, cfg)
     for name, df in out.items():
-        print(f"{name:<10s} rows={len(df):>8,d} cols={len(df.columns)}")
+        print(f"{name:<10s} rows={df.height:>8,d} cols={len(df.columns)}")
 
 
 if __name__ == "__main__":

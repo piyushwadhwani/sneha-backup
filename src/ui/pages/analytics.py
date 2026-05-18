@@ -79,7 +79,7 @@ def _trend_data(period: str):
             "   AND inv_yyyymm BETWEEN ? AND ? "
             " GROUP BY inv_yyyymm ORDER BY inv_yyyymm",
             [f"{year}-01", year + "-12", f"{year}-01", year + "-12"],
-        ).fetchdf()
+        ).pl()
     return df
 
 
@@ -91,7 +91,7 @@ def _oem_donut(period: str):
             "  FROM fact_revenue_adjusted WHERE report_period = ? "
             " GROUP BY 1 ORDER BY revenue DESC LIMIT 10",
             [period],
-        ).fetchdf()
+        ).pl()
     return df
 
 
@@ -143,10 +143,10 @@ def render() -> None:
         except Exception as exc:
             st.warning(f"Trend query failed: {exc}")
             df = None
-        if df is None or df.empty:
+        if df is None or df.is_empty():
             st.caption("No data for the selected year.")
         else:
-            st.line_chart(df.set_index("inv_yyyymm"))
+            st.line_chart(df, x="inv_yyyymm", y="revenue")
 
     with right:
         section_title("Revenue by OEM (MTD)")
@@ -155,7 +155,7 @@ def render() -> None:
         except Exception as exc:
             st.warning(f"OEM query failed: {exc}")
             df = None
-        if df is None or df.empty:
+        if df is None or df.is_empty():
             st.caption("No revenue rows for this period.")
         else:
             try:
@@ -167,7 +167,7 @@ def render() -> None:
                 st.plotly_chart(fig, use_container_width=True)
             except ImportError:
                 # Plotly is optional; fall back to a bar chart.
-                st.bar_chart(df.set_index("oem"))
+                st.bar_chart(df, x="oem", y="revenue")
 
     st.write("")
     st.button("View Full Analytics Dashboard", disabled=True,
