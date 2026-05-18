@@ -29,7 +29,10 @@ MONTH_PATTERN = re.compile(r"^\d{4}-\d{2}$")
 RUN_VERSION_PATTERN = re.compile(r"^v(\d+)$")
 
 
-def load_settings(settings_path: str = "config/settings.xlsx") -> dict:
+def load_settings(
+    settings_path: str = "config/settings.xlsx",
+    report_month: str | None = None,
+) -> dict:
     """
     Load pipeline config from settings.xlsx and return as a plain dict.
 
@@ -38,9 +41,17 @@ def load_settings(settings_path: str = "config/settings.xlsx") -> dict:
       config["transform"]  — fx_rate, excel_data_sheet
       (schema is excluded from the dict; access via PipelineConfig.schema)
 
+    Args:
+        settings_path: Path to settings.xlsx.
+        report_month: Optional 'YYYY-MM' override. When provided, the Excel
+            'Report Month' cell is ignored and all month-scoped paths
+            (raw_temp_month_dir, raw_month_dir, snapshot_dir, etc.) are
+            re-derived for this month. Pass this whenever the CLI/UI is
+            operating on a month other than the one stored in settings.xlsx.
+
     Prefer load_config() for new code — it returns a typed PipelineConfig.
     """
-    cfg = load_config(settings_path)
+    cfg = load_config(settings_path, report_month=report_month)
 
     d = cfg.to_dict()
 

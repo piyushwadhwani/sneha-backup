@@ -76,8 +76,8 @@ def ytd_prior_months_union(evaluator) -> exp.Expression:
     Used as the UNION ALL branch in curated_revenue_monthly so that prior months
     accumulate without duplicating the current month (which comes from mart_sqldb).
 
-    Returns a zero-row SELECT (WHERE 1=0 against mart_sqldb) when no finalized
-    parquets exist yet — safe for first-month-of-year runs.
+    Returns a zero-row SELECT (WHERE 1=0 against mart_sqldb_original) when no
+    finalized parquets exist yet — safe for first-month-of-year runs.
 
     Required SQLMesh variables: FINALIZED_ROOT, YTD_START_YYYYMM (or defaults apply)
     """
@@ -117,9 +117,12 @@ def ytd_prior_months_union(evaluator) -> exp.Expression:
             m, y = 1, y + 1
 
     if not prior_paths:
-        # No prior finalized months yet — contribute zero rows to the UNION ALL
+        # No prior finalized months yet — contribute zero rows to the UNION ALL.
+        # Must match the LHS shape in curated_revenue_monthly, which is
+        # mart_sqldb_original (raw, no mis-ship columns). mart_sqldb adds
+        # original_inv_yyyymm + misship_flag and would break column counts.
         return sqlglot.parse_one(
-            "SELECT * FROM reporting_automation.mart_sqldb WHERE 1=0",
+            "SELECT * FROM reporting_automation.mart_sqldb_original WHERE 1=0",
             dialect="duckdb",
         )
 

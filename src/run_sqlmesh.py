@@ -55,6 +55,21 @@ _magics_stub = types.ModuleType("sqlmesh.magics")
 _magics_stub.__file__ = "<stub>"
 sys.modules.setdefault("sqlmesh.magics", _magics_stub)
 
+# SQLMesh 0.234.x still calls isinstance(node, ast.Str) when stripping docstrings
+# (sqlmesh.utils.metaprogramming.normalize_source). ast.Str was deprecated in
+# 3.8 and removed in 3.12 — on Python 3.12+ this raises AttributeError before
+# any model can load. Shim ast.Str back as a virtual class whose isinstance
+# check matches the modern ast.Constant(value=str) form. Drop this once SQLMesh
+# upstream stops referencing ast.Str.
+import ast as _ast
+if not hasattr(_ast, "Str"):
+    class _AstStrMeta(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, _ast.Constant) and isinstance(instance.value, str)
+    class _AstStrCompat(metaclass=_AstStrMeta):
+        pass
+    _ast.Str = _AstStrCompat  # type: ignore[attr-defined]
+
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from src.config_loader import load_settings

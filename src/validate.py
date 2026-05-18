@@ -493,7 +493,7 @@ class ValidationRunner:
 
         Unresolved invoices typically mean a typo in the uploaded xlsx or that
         the source month for that invoice hasn't been loaded yet.  Reported as
-        an ERROR so the user has to consciously address them.
+        a WARN so the pipeline keeps running while the user addresses them.
 
         # TODO(misship-validation): the broader validation pass (see
         # misship_service.py header) should also cover:
@@ -569,7 +569,7 @@ class ValidationRunner:
             f"Examples: {examples}. Fix the uploaded misship.xlsx for the affected "
             f"source month(s) and re-promote."
         )
-        self._emit_error(check_name, message, f"{len(unresolved)} unresolved", message)
+        self._emit_warn(check_name, message, f"{len(unresolved)} unresolved", message)
 
     def _print_summary(self, report: ValidationReport) -> None:
         status_color = Fore.GREEN if report.passed else Fore.RED

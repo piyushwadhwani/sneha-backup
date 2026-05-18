@@ -735,8 +735,7 @@ def _cmd_download(month: str | None, files: tuple[str, ...]) -> None:
 def _cmd_run(month: str, run_version: "int | None", skip_snapshot: bool, overwrite: bool, force: bool) -> None:
     """Run the full pipeline for a given month."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         if run_version is not None:
             config["run_version"] = run_version
             _patch_version_paths(config, run_version)
@@ -763,8 +762,7 @@ def _cmd_run(month: str, run_version: "int | None", skip_snapshot: bool, overwri
 def _cmd_validate(month: str) -> None:
     """Validate inputs for a given month without running the full pipeline."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         runner = ValidationRunner(month, config)
         report = runner.run()
         if report.passed:
@@ -786,8 +784,7 @@ def _cmd_validate(month: str) -> None:
 def _cmd_snapshot(month: str, overwrite: bool) -> None:
     """Snapshot mapping files for a given month."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         run_snapshot(month, config, overwrite=overwrite)
         print(Fore.GREEN + "Snapshot complete.")
     except SnapshotExistsError as exc:
@@ -804,8 +801,7 @@ def _cmd_snapshot(month: str, overwrite: bool) -> None:
 def _cmd_promote(month: str, force: bool) -> None:
     """Promote raw temp files to the raw data directory."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         result = run_promote(month, config, force=force)
         print(Fore.GREEN + f"Status: {result.status}")
     except PromoteError as exc:
@@ -822,8 +818,7 @@ def _cmd_promote(month: str, force: bool) -> None:
 def _cmd_finalize(month: str, force: bool) -> None:
     """Finalize the curated output for a given month."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         result = run_finalize(month, config, force=force)
         print(Fore.GREEN + f"Status: {result.status}")
     except FinalizeError as exc:
@@ -840,8 +835,7 @@ def _cmd_finalize(month: str, force: bool) -> None:
 def _cmd_unfinalize(month: str, confirmed: bool) -> None:
     """Remove finalized data for a month, reverting it to un-finalized state."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         if not confirmed:
             fin_dir = config["paths"]["finalized_month_dir"]
             answer = input(
@@ -866,8 +860,7 @@ def _cmd_unfinalize(month: str, confirmed: bool) -> None:
 def _cmd_rerun(month: str) -> None:
     """Re-run the pipeline for a month, auto-incrementing the version."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         # load_settings already auto-increments the version
         logger = setup_logger(config["paths"]["log_path"])
         report_path, manifest_path, duration = _run_pipeline_steps(month, config, logger)
@@ -949,8 +942,7 @@ def _cmd_rebuild_db(month: "str | None") -> None:
 def _cmd_status(month: str) -> None:
     """Print the run history table for a given month."""
     try:
-        config = load_settings()
-        config["month"] = month
+        config = load_settings(report_month=month)
         _menu_history(config)
     except ConfigError as exc:
         print(Fore.RED + f"Error: {exc}")
