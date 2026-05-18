@@ -23,28 +23,15 @@ TRANSFORM PARAMETERS:
 """
 from __future__ import annotations
 
+import logging
 import re
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 MONTH_PATTERN = re.compile(r"^\d{4}-\d{2}$")
-RUN_VERSION_PATTERN = re.compile(r"^v(\d+)$")
-
-# Fields removed during the database-transformation initiative (Phase 2).
-# Old settings files may still reference these — we ignore them silently.
-# (Earlier we emitted DeprecationWarning; Phase 2 drops the verbose handling.)
-_RETIRED_LEGACY_KEYS: frozenset[str] = frozenset({
-    "legacy_month_dir",
-    "legacy_root",
-    "legacy_folder",
-})
-
-
-def _warn_deprecated(present: set[str], origin: str) -> None:
-    """No-op kept for backward import compatibility."""
-    return None
 
 
 class ConfigError(Exception):
@@ -247,12 +234,6 @@ class PipelineConfig:
 
     Obtain via load_config() (from Excel) or load_config_from_yaml() (from YAML).
     Call to_dict() for backward-compatible dict access used by existing modules.
-
-    Database-transformation initiative (2026-05): per-month folder layout
-    Per-month folder lifecycle (raw staging, prepared, curated, finalized,
-    snapshots) has been retired in favour of a single DuckDB warehouse at
-    `warehouse_path`.  The only month-scoped path that survives is
-    `raw_month_dir`, which holds the user's per-period raw uploads.
     """
     month: str
     title: str
@@ -271,7 +252,7 @@ class PipelineConfig:
         Serialize to the legacy flat dict expected by all existing pipeline modules.
 
         All keys match what config_loader.load_settings() previously returned.
-        New keys (transform, schema, warehouse_path) are also included.
+        New keys (transform, schema, warehouse_path) are also included so callers can opt in.
         """
         return {
             "month": self.month,
@@ -360,7 +341,7 @@ def validate_config(config: PipelineConfig) -> list[str]:
         if val is not None and (not isinstance(val, (int, float)) or val < 0):
             errors.append(f"thresholds.{key} must be a non-negative number (got {val!r}).")
 
-    # Required paths (only the survivors after database-transformation)
+    # Required paths
     required_path_keys = [
         "raw_root", "revenue_filename", "backlog_filename", "gl_filename",
     ]
@@ -394,10 +375,8 @@ def _derive_paths(
     """
     Derive month-scoped paths from root locations.
 
-    Database-transformation initiative: the only surviving month-scoped path
-    is `raw_month_dir` (where per-period raw uploads live). `mappings_current_dir`
-    is also exposed but is NOT month-scoped. All curated/finalized/snapshot
-    folders have been replaced by the single warehouse DB.
+    This is the only place where the path derivation formula lives.
+    Both Excel and YAML loaders call this function.
     """
     year, month_num = report_month.split("-")
     raw_root = Path(locations["raw_root"])
@@ -456,6 +435,20 @@ def _to_int_or_none(value: Any) -> int | None:
         return int(float(text))
     except ValueError as exc:
         raise ConfigError(f"Expected integer, got '{text}'.") from exc
+
+
+def _filter_manual_sources(sources: dict[str, dict]) -> dict[str, dict]:
+    """Drop placeholder entries whose source_type is 'manual'."""
+    filtered: dict[str, dict] = {}
+    skipped: list[str] = []
+    for key, src in sources.items():
+        if str(src.get("source_type", "")).strip().lower() == "manual":
+            skipped.append(key)
+            continue
+        filtered[key] = src
+    if skipped:
+        logger.debug("Filtered manual download sources: %s", ", ".join(sorted(skipped)))
+    return filtered
 
 
 def _load_download_sources_from_wb(workbook) -> dict[str, dict]:
@@ -560,10 +553,8 @@ def load_config(
     transform_cfg = TransformConfig(fx_rate=fx_rate, excel_data_sheet=excel_data_sheet)
 
     # --- File Locations ---
+    # Legacy folder keys (raw_temp/curated/finalized) are ignored if present.
     file_loc_raw = _read_kv_sheet(wb["File Locations"])
-    # Only the survivors after the database-transformation initiative are required.
-    # Removed roots (Raw Temp Folder, Curated Data Folder, Finalized Data Folder)
-    # are accepted but ignored with a deprecation warning.
     _required_locations = {
         "Raw Data Folder": "raw_root",
         "QAD Revenue Filename": "revenue_filename",
@@ -578,10 +569,6 @@ def load_config(
     _optional_locations = {
         "Output Folder": "output_root",
     }
-    # Legacy folder-style keys ("Raw Temp Folder", "Curated Data Folder",
-    # "Finalized Data Folder", etc.) from the old pipeline are silently ignored
-    # if still present in the Excel — the warehouse now owns all post-raw
-    # storage.
     locations: dict[str, str] = {}
     for sheet_key, cfg_key in _required_locations.items():
         val = _normalize(file_loc_raw.get(sheet_key, ""))
@@ -600,9 +587,12 @@ def load_config(
 
     paths = _derive_paths(locations, report_month)
 
-    warehouse_path = _normalize(
-        file_loc_raw.get("Warehouse Path", "")
-    ) or _normalize(run_raw.get("Warehouse Path", "")) or "data/warehouse.duckdb"
+    warehouse_path = (
+        _normalize(file_loc_raw.get("Warehouse Path", ""))
+        or _normalize(file_loc_raw.get("Warehouse DB", ""))
+        or _normalize(run_raw.get("Warehouse Path", ""))
+        or "data/warehouse.duckdb"
+    )
 
     # --- Validation Thresholds ---
     threshold_raw = _read_kv_sheet(wb["Validation Thresholds"])
@@ -628,7 +618,7 @@ def load_config(
         cumulative[table_name] = CumulativeTableConfig(enabled=enabled, ytd_start=ytd)
         row += 1
 
-    download_sources = _load_download_sources_from_wb(wb)
+    download_sources = _filter_manual_sources(_load_download_sources_from_wb(wb))
 
     cfg = PipelineConfig(
         month=report_month,
@@ -713,6 +703,7 @@ def load_config_from_yaml(
     excel_data_sheet = str(transform_raw.get("excel_data_sheet", "Sheet1"))
     transform_cfg = TransformConfig(fx_rate=fx_rate, excel_data_sheet=excel_data_sheet)
 
+    # Legacy folder keys (raw_temp/curated/finalized) are ignored if present.
     _required_yaml_loc_map = {
         "raw_data_folder": "raw_root",
         "qad_revenue_filename": "revenue_filename",
@@ -727,8 +718,6 @@ def load_config_from_yaml(
     _optional_yaml_loc_map = {
         "output_folder": "output_root",
     }
-    # Legacy folder-style YAML keys are silently ignored if still present —
-    # see comment in load_config() (Excel loader) above.
     locations: dict[str, str] = {}
     for yaml_key, cfg_key in _required_yaml_loc_map.items():
         val = str(file_raw.get(yaml_key, "")).strip()
@@ -745,9 +734,11 @@ def load_config_from_yaml(
 
     paths = _derive_paths(locations, report_month)
 
-    warehouse_path = str(run_raw.get("warehouse_path", "")).strip() \
-        or str(file_raw.get("warehouse_path", "")).strip() \
+    warehouse_path = (
+        str(file_raw.get("warehouse_path", "")).strip()
+        or str(run_raw.get("warehouse_path", "")).strip()
         or "data/warehouse.duckdb"
+    )
 
     thresholds = {
         "minimum_revenue_rows": int(threshold_raw.get("minimum_revenue_rows", 50)),
@@ -781,10 +772,7 @@ def load_config_from_yaml(
         if "options" not in entry or not isinstance(entry["options"], dict):
             entry["options"] = {}
         download_sources[key] = entry
-    # Ensure the three standard keys are always present
-    for key in ("revenue", "order_backlog", "gl_transactions"):
-        if key not in download_sources:
-            download_sources[key] = dict(_default_src)
+    download_sources = _filter_manual_sources(download_sources)
 
     cfg = PipelineConfig(
         month=report_month,
