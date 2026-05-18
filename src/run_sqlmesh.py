@@ -89,6 +89,26 @@ _PER_PERIOD_MARTS: tuple[str, ...] = (
 )
 _ADJUSTED_MART = "main.fact_revenue_adjusted"
 
+# FULL-kind staging models that read externally-registered raw_* tables.
+# SQLMesh can't change-detect the raw_* inputs (they're CREATE TABLE AS SELECT
+# from polars DataFrames each run), so without an explicit restate it serves
+# the values materialised on the first run -- even after mappings/current/*
+# files change.  Restate them on every run so CSV/xlsx edits flow through.
+_STAGING_MODELS: tuple[str, ...] = (
+    "main.map_bill_to_exclude",
+    "main.map_billto_customer",
+    "main.map_cost_multiplier",
+    "main.map_country_reporting",
+    "main.map_customer_oem",
+    "main.map_item_cost",
+    "main.map_item_cost_fx_rates",
+    "main.map_item_group",
+    "main.map_warehouse_reporting",
+    "main.stg_item_cost",
+    "main.stg_misship_ledger",
+    "main.stg_revenue",
+)
+
 # Phase 9: validation marts.  These are INCREMENTAL_BY_TIME_RANGE on period_start,
 # restated alongside the per-period marts so the warehouse always reflects the
 # current load.  Mart views (curated_revenue, curated_revenue_monthly,
@@ -539,6 +559,21 @@ def run_sqlmesh_transform(
             )
             result.rows_inserted["dry_run_plan_repr"] = 0  # placeholder
             return result
+
+        # 3-pre. Restate FULL staging models that read externally-registered raw_*
+        # tables.  SQLMesh has no way to detect that the raw_* inputs changed
+        # (they're DataFrames registered as tables by this script), so without
+        # this step the staging views keep serving the values that were
+        # materialised on the very first run -- mapping/CSV/xlsx edits would
+        # silently fail to propagate.
+        logger.info("ctx.plan: restate staging models %s", list(_STAGING_MODELS))
+        ctx.plan(
+            restate_models=list(_STAGING_MODELS),
+            no_prompts=True,
+            auto_apply=True,
+            start=_period_to_date(period),
+            end=_period_to_date(period),
+        )
 
         # 3a. Plan + apply for per-period marts (fact_revenue, fact_backlog, fact_gl).
         # `restate_models` forces SQLMesh to rebuild these models over [start, end]

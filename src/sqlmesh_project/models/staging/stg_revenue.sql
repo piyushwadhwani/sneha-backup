@@ -13,6 +13,13 @@ MODEL (
   description 'Staged revenue (typed) with Bill To exclusions applied'
 );
 
+MODEL (
+  name main.stg_revenue,
+  kind FULL,
+  dialect duckdb,
+  description 'Staged revenue (typed) with Bill To exclusions applied and PC/PG/Item Group mapping'
+);
+
 WITH raw AS (
   SELECT
     report_period,
@@ -30,9 +37,11 @@ WITH raw AS (
     NULLIF(TRIM(CAST(customer_po AS VARCHAR)),                    '')     AS customer_po,
     NULLIF(TRIM(CAST(ord_type AS VARCHAR)),                       '')     AS ord_type,
     NULLIF(TRIM(CAST(invoice_number AS VARCHAR)),                 '')     AS invoice_number,
-    NULLIF(TRIM(CAST(pc AS VARCHAR)),                             '')     AS pc,
-    NULLIF(TRIM(CAST(pg AS VARCHAR)),                             '')     AS pg,
-    NULLIF(TRIM(CAST(item_group AS VARCHAR)),                     '')     AS item_group,
+
+    NULLIF(TRIM(CAST(pc AS VARCHAR)),                             '')     AS pc_raw,
+    NULLIF(TRIM(CAST(pg AS VARCHAR)),                             '')     AS pg_raw,
+    NULLIF(TRIM(CAST(item_group AS VARCHAR)),                     '')     AS item_group_raw,
+
     NULLIF(TRIM(CAST(item_number AS VARCHAR)),                    '')     AS item_number,
     NULLIF(TRIM(CAST(pn_nohyphen AS VARCHAR)),                    '')     AS pn_no_hyphen,
     NULLIF(TRIM(CAST(customer_item AS VARCHAR)),                  '')     AS customer_item,
@@ -65,90 +74,126 @@ WITH raw AS (
   WHERE TRY_CAST(inv_yyyymm AS INTEGER) IS NOT NULL
 ),
 
--- FX normalization (workbook 2026):
--- 1. USD rows must have exch_rates = 1 (QAD sometimes leaves it blank).
--- 2. Invoice/revenue USD = original-currency * exch_rates when both present.
---    Fall back to QAD-provided USD column when either input is missing.
-fx_normalized AS (
+normalized AS (
   SELECT
-    r.*,
+    raw.*,
+
     CASE
-      WHEN UPPER(COALESCE(r.currency_original, '')) = 'USD'
-       AND (r.exch_rates_raw IS NULL OR r.exch_rates_raw = 0) THEN 1.0
-      ELSE r.exch_rates_raw
-    END AS exch_rates
-  FROM raw r
+      WHEN UPPER(TRIM(domain)) IN ('HSIOCHN', 'HSIOCFC')
+        THEN UPPER(TRIM(item_group_raw))
+      ELSE UPPER(TRIM(pc_raw))
+    END AS pc_for_mapping
+
+  FROM raw
 ),
 
-typed AS (
+mapped AS (
   SELECT
-    f.* EXCLUDE (exch_rates_raw,
-                 ext_inv_val_qad_usd, so_price_qad_usd,
-                 cost_qad_usd, ext_gm_qad_usd),
-    COALESCE(
-      CASE WHEN f.ext_inv_val_original_currency IS NOT NULL
-            AND f.exch_rates IS NOT NULL
-           THEN f.ext_inv_val_original_currency * f.exch_rates END,
-      f.ext_inv_val_qad_usd
-    ) AS ext_inv_val,
-    COALESCE(
-      CASE WHEN f.price_original_currency IS NOT NULL
-            AND f.exch_rates IS NOT NULL
-           THEN f.price_original_currency * f.exch_rates END,
-      f.so_price_qad_usd
-    ) AS so_price,
-    COALESCE(
-      CASE WHEN f.std_cost_original_currency IS NOT NULL
-            AND f.exch_rates IS NOT NULL
-           THEN f.std_cost_original_currency * f.exch_rates END,
-      f.cost_qad_usd
-    ) AS cost,
-    COALESCE(
-      CASE WHEN f.ext_gm_original_currency IS NOT NULL
-            AND f.exch_rates IS NOT NULL
-           THEN f.ext_gm_original_currency * f.exch_rates END,
-      f.ext_gm_qad_usd
-    ) AS ext_gm
-  FROM fx_normalized f
-),
+    n.*,
 
--- HSIOCHN / HSIOCFC item-group remap (mirrors main-branch stg_hsiochn_revenue
--- and stg_hsiocfc_revenue):
---   In these two domains QAD's `item_group` column actually carries the PC
---   product code.  Look it up in map_item_group (sourced from
---   ItemGroupMapping.xlsx) to derive the real PG + Item Group.  Rows whose
---   PC is missing from the mapping fall back to 'OTH' and are surfaced by
---   the validation_missing_item_group_mapping mart.
---   All other domains pass pc / pg / item_group through unchanged.
-ig_remap AS (
-  SELECT
-    t.* EXCLUDE (pc, pg, item_group),
-    CASE
-      WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
-        THEN t.item_group
-      ELSE t.pc
-    END                                                            AS pc,
-    CASE
-      WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
-        THEN COALESCE(m.pg_mapped, t.pg)
-      ELSE t.pg
-    END                                                            AS pg,
-    CASE
-      WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
-        THEN COALESCE(m.item_group_mapped, 'OTH')
-      ELSE t.item_group
-    END                                                            AS item_group
-  FROM typed t
-  LEFT JOIN main.map_item_group m
-    ON UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
-   AND UPPER(TRIM(COALESCE(t.item_group, ''))) = UPPER(TRIM(COALESCE(m.pc, '')))
+    n.pc_for_mapping AS pc,
+
+    COALESCE(
+      NULLIF(TRIM(CAST(m.pg_mapped AS VARCHAR)), ''),
+      n.pg_raw
+    ) AS pg,
+
+    COALESCE(
+      NULLIF(TRIM(CAST(m.item_group_mapped AS VARCHAR)), ''),
+      n.item_group_raw
+    ) AS item_group
+
+  FROM normalized n
+  LEFT JOIN main.item_group_mapping m
+    ON UPPER(TRIM(CAST(n.pc_for_mapping AS VARCHAR))) = UPPER(TRIM(CAST(m.pc AS VARCHAR)))
 )
 
 SELECT r.*
-FROM ig_remap r
+FROM mapped r
 WHERE NOT EXISTS (
   SELECT 1
   FROM main.map_bill_to_exclude excl
   WHERE excl.bill_to_exclude = UPPER(TRIM(COALESCE(r.bill_to, '')))
     AND (excl.domain = '' OR excl.domain = UPPER(TRIM(COALESCE(r.domain, ''))))
 )
+
+
+
+-- -- FX normalization (workbook 2026):
+-- -- 1. USD rows must have exch_rates = 1 (QAD sometimes leaves it blank).
+-- -- 2. Invoice/revenue USD = original-currency * exch_rates when both present.
+-- --    Fall back to QAD-provided USD column when either input is missing.
+-- fx_normalized AS (
+--   SELECT
+--     r.*,
+--     CASE
+--       WHEN UPPER(COALESCE(r.currency_original, '')) = 'USD'
+--        AND (r.exch_rates_raw IS NULL OR r.exch_rates_raw = 0) THEN 1.0
+--       ELSE r.exch_rates_raw
+--     END AS exch_rates
+--   FROM mapped r
+-- ),
+
+-- typed AS (
+--   SELECT
+--     f.* EXCLUDE (exch_rates_raw,
+--                  ext_inv_val_qad_usd, so_price_qad_usd,
+--                  cost_qad_usd, ext_gm_qad_usd),
+--     COALESCE(
+--       CASE WHEN f.ext_inv_val_original_currency IS NOT NULL
+--             AND f.exch_rates IS NOT NULL
+--            THEN f.ext_inv_val_original_currency * f.exch_rates END,
+--       f.ext_inv_val_qad_usd
+--     ) AS ext_inv_val,
+--     COALESCE(
+--       CASE WHEN f.price_original_currency IS NOT NULL
+--             AND f.exch_rates IS NOT NULL
+--            THEN f.price_original_currency * f.exch_rates END,
+--       f.so_price_qad_usd
+--     ) AS so_price,
+--     COALESCE(
+--       CASE WHEN f.std_cost_original_currency IS NOT NULL
+--             AND f.exch_rates IS NOT NULL
+--            THEN f.std_cost_original_currency * f.exch_rates END,
+--       f.cost_qad_usd
+--     ) AS cost,
+--     COALESCE(
+--       CASE WHEN f.ext_gm_original_currency IS NOT NULL
+--             AND f.exch_rates IS NOT NULL
+--            THEN f.ext_gm_original_currency * f.exch_rates END,
+--       f.ext_gm_qad_usd
+--     ) AS ext_gm
+--   FROM fx_normalized f
+-- ),
+
+-- -- HSIOCHN / HSIOCFC item-group remap (mirrors main-branch stg_hsiochn_revenue
+-- -- and stg_hsiocfc_revenue):
+-- --   In these two domains QAD's `item_group` column actually carries the PC
+-- --   product code.  Look it up in map_item_group (sourced from
+-- --   ItemGroupMapping.xlsx) to derive the real PG + Item Group.  Rows whose
+-- --   PC is missing from the mapping fall back to 'OTH' and are surfaced by
+-- --   the validation_missing_item_group_mapping mart.
+-- --   All other domains pass pc / pg / item_group through unchanged.
+-- ig_remap AS (
+--   SELECT
+--     t.* EXCLUDE (pc, pg, item_group),
+--     CASE
+--       WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+--         THEN t.item_group
+--       ELSE t.pc
+--     END                                                            AS pc,
+--     CASE
+--       WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+--         THEN COALESCE(m.pg_mapped, t.pg)
+--       ELSE t.pg
+--     END                                                            AS pg,
+--     CASE
+--       WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+--         THEN COALESCE(m.item_group_mapped, 'OTH')
+--       ELSE t.item_group
+--     END                                                            AS item_group
+--   FROM typed t
+--   LEFT JOIN main.map_item_group m
+--     ON UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+--    AND UPPER(TRIM(COALESCE(t.item_group, ''))) = UPPER(TRIM(COALESCE(m.pc, '')))
+-- )

@@ -80,13 +80,6 @@ fx AS (
   WHERE domain <> 'DEFAULT'
 ),
 
-default_fx AS (
-  SELECT item_cost_fx_rate
-  FROM main.map_item_cost_fx_rates
-  WHERE domain = 'DEFAULT'
-  LIMIT 1
-),
-
 joined AS (
   SELECT
     r.*,

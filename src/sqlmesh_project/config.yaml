@@ -33,8 +33,11 @@ default_target_environment: prod
 #   period:        canonical reporting period 'YYYY-MM' for the current load
 #   period_yyyymm: same as INTEGER YYYYMM (e.g. 202604)
 #   period_start:  same as DATE  (e.g. 2026-04-01) - used by INCREMENTAL_BY_TIME_RANGE
+#   ytd_start:     YTD anchor 'YYYY-MM' (January of @period's fiscal year);
+#                  referenced by curated_revenue_monthly and curated_revenue_ytd
 # ---------------------------------------------------------------------------
 variables:
   period: "2026-04"
   period_yyyymm: 202604
   period_start: "2026-04-01"
+  ytd_start: "2026-01"

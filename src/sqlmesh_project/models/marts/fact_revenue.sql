@@ -82,8 +82,15 @@ WITH base AS (
       WHEN UPPER(TRIM(r.emt_supplier2)) =  'FOC'                  THEN 'HSIOCFC'
       WHEN UPPER(TRIM(r.emt_supplier2)) =  'IND'                  THEN 'HSIOIN'
       WHEN UPPER(TRIM(r.emt_supplier2)) IN ('VIE', 'VN')          THEN 'HSIOVTNM'
-      ELSE UPPER(TRIM(r.domain))
-    END                            AS item_cost_source_domain
+      ELSE 'UNKNOWN'
+    END  AS item_cost_domain,
+    CASE
+      WHEN UPPER(TRIM(r.emt_supplier2)) IN ('ASCA', 'SZ')        THEN 'SZ'
+      WHEN UPPER(TRIM(r.emt_supplier2)) =  'FOC'                  THEN 'FC'
+      WHEN UPPER(TRIM(r.emt_supplier2)) =  'IND'                  THEN 'BLR'
+      WHEN UPPER(TRIM(r.emt_supplier2)) IN ('VIE', 'VN')          THEN 'VTNM'
+      ELSE 'UNKNOWN'
+    END                            AS item_cost_site
   FROM main.stg_revenue r
   WHERE r.report_period = @period
 ),
