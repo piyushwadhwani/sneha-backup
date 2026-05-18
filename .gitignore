@@ -8,6 +8,8 @@ __pycache__/
 # Ignore all contents but keep the directory anchor itself tracked.
 data/*
 !data/.gitkeep
+# Phase 12 — report xlsx cache (regenerated on demand).
+data/exports/cache/
 
 # Preserved reference snapshot of the old per-month folder world.
 # Read-only — do NOT commit new files into it.

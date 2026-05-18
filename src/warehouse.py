@@ -436,6 +436,8 @@ _AUDIT_RUN_ALLOWED_RUN_TYPES: tuple[str, ...] = (
     "finalize",
     "unfinalize",
     "download",
+    "report_refresh",
+    "report_refresh_all",
 )
 
 _AUDIT_RUN_DDL = """
@@ -443,7 +445,7 @@ CREATE TABLE IF NOT EXISTS audit_run (
     run_id                  VARCHAR PRIMARY KEY,
     report_period           VARCHAR NOT NULL,
     run_type                VARCHAR NOT NULL
-                              CHECK (run_type IN ('load','adjusted_rebuild','finalize','unfinalize','download')),
+                              CHECK (run_type IN ('load','adjusted_rebuild','finalize','unfinalize','download','report_refresh','report_refresh_all')),
     started_at              TIMESTAMP NOT NULL,
     ended_at                TIMESTAMP,
     rows_deleted            BIGINT,
@@ -601,6 +603,69 @@ def _ensure_audit_download_type(conn) -> None:
         raise
 
 
+def _ensure_audit_report_types(conn) -> None:
+    """Make sure audit_run.run_type CHECK allows the Phase 12 report types.
+
+    Phase 12 added 'report_refresh' and 'report_refresh_all'.  Databases
+    initialised before Phase 12 have the older CHECK constraint baked into
+    the DDL.  We probe with a sentinel INSERT/ROLLBACK and migrate the
+    table by re-creating it with the new constraint when needed.
+
+    Idempotent — safe to call on every init.
+    """
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_name = 'audit_run'"
+        ).fetchone()
+    except Exception:
+        exists = None
+    if not exists:
+        return
+
+    probe_id = "__warehouse_report_check_probe__"
+    needs_migration = False
+    try:
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.execute(
+                "INSERT INTO audit_run (run_id, report_period, run_type, "
+                "started_at, ended_at, rows_deleted, rows_inserted) "
+                "VALUES (?, ?, 'report_refresh', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, 0)",
+                [probe_id, "0000-00"],
+            )
+        finally:
+            conn.execute("ROLLBACK")
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "check" in msg or "constraint" in msg:
+            needs_migration = True
+        else:
+            logger.warning(
+                "warehouse: could not probe audit_run.run_type check "
+                "constraint for report types (%s) — skipping migration.", exc,
+            )
+            return
+
+    if not needs_migration:
+        return
+
+    logger.info(
+        "warehouse: migrating audit_run to allow run_type='report_refresh' "
+        "and 'report_refresh_all' (rebuilding table)."
+    )
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute("ALTER TABLE audit_run RENAME TO audit_run__old")
+        conn.execute(_AUDIT_RUN_DDL)
+        conn.execute("INSERT INTO audit_run SELECT * FROM audit_run__old")
+        conn.execute("DROP TABLE audit_run__old")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def init_schema(conn) -> list[str]:
     """
     Idempotent CREATE TABLE IF NOT EXISTS for every spec'd table.
@@ -616,6 +681,8 @@ def init_schema(conn) -> list[str]:
     # because we only need to migrate when the table already existed under
     # the older (Phase 1–6) CHECK constraint.
     _ensure_audit_download_type(conn)
+    # Phase 12 migration — adds 'report_refresh' / 'report_refresh_all'.
+    _ensure_audit_report_types(conn)
     logger.info("warehouse: init_schema applied %d table DDLs", len(tables))
     return tables
 
