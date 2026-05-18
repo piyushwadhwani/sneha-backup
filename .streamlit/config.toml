@@ -1,0 +1,15 @@
+# Pin the app to light theme. The component palette in
+# src/ui/components/styles.py is designed for a light background; running on
+# dark theme makes text-muted (#6b7280) unreadable on the dark canvas.
+[theme]
+base = "light"
+primaryColor = "#2563eb"
+backgroundColor = "#f6f7fb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#111827"
+font = "sans serif"
+
+[server]
+# Default headless to false for local dev; CI / smoke scripts pass
+# --server.headless=true explicitly.
+headless = false

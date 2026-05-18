@@ -1,18 +1,25 @@
-"""Global stylesheet — emitted exactly once at app boot.
+"""Global stylesheet — emitted at the top of every page render.
 
 All page-level chrome (pills, KPI cards, banners, section titles, top bar)
 uses class names defined here. Components emit class-based HTML via
-``st.html()``; pages never pass ``unsafe_allow_html=True``.
+``st.html()``; this module is the SINGLE exception that uses
+``st.markdown(..., unsafe_allow_html=True)`` because it's the only reliable
+way to inject a top-level ``<style>`` block that applies to the whole page.
 
-Call :func:`inject_global_styles` once from the app entry point before any
-other UI code runs.
+``st.html()`` was tried first but caused FOUC on the first page render —
+the page paints before the style block attaches, and the screen looks
+"unstyled until you navigate away and back". The canonical Streamlit
+pattern for global CSS is ``st.markdown(<style>, unsafe_allow_html=True)``.
+
+The Phase 6 "no unsafe_allow_html anywhere" invariant still holds at every
+other call site; only this one stylesheet injection is permitted.
+
+Call :func:`inject_global_styles` at the top of every page render. It is
+idempotent and cheap (Streamlit deduplicates identical markdown payloads).
 """
 from __future__ import annotations
 
 import streamlit as st
-
-
-_STYLE_SENTINEL = "_far_styles_injected"
 
 
 _GLOBAL_CSS = """
@@ -237,12 +244,11 @@ section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 { color:
 
 
 def inject_global_styles() -> None:
-    """Emit the global stylesheet exactly once per session.
+    """Emit the global stylesheet at the top of every page render.
 
-    Idempotent: subsequent calls are no-ops within the same session.
-    Uses ``st.html`` (Streamlit >=1.33) — no ``unsafe_allow_html`` anywhere.
+    Uses ``st.markdown(..., unsafe_allow_html=True)`` because ``st.html()``
+    has unreliable attachment timing for top-level ``<style>`` blocks
+    (causes FOUC on the first render). This is the ONLY call site in the
+    project permitted to use unsafe_allow_html — see module docstring.
     """
-    if st.session_state.get(_STYLE_SENTINEL):
-        return
-    st.html(_GLOBAL_CSS)
-    st.session_state[_STYLE_SENTINEL] = True
+    st.markdown(_GLOBAL_CSS, unsafe_allow_html=True)
