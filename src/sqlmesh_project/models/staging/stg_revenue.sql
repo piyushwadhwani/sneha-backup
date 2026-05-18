@@ -13,7 +13,7 @@ MODEL (
   description 'Staged revenue (typed) with Bill To exclusions applied'
 );
 
-WITH typed AS (
+WITH raw AS (
   SELECT
     report_period,
     TRY_CAST(inv_yyyymm AS INTEGER)                                      AS inv_yyyymm,
@@ -37,14 +37,14 @@ WITH typed AS (
     NULLIF(TRIM(CAST(pn_nohyphen AS VARCHAR)),                    '')     AS pn_no_hyphen,
     NULLIF(TRIM(CAST(customer_item AS VARCHAR)),                  '')     AS customer_item,
     TRY_CAST(qty_invoiced AS DOUBLE)                                      AS qty_invoiced,
-    TRY_CAST(ext_inv_val_usd AS DOUBLE)                                   AS ext_inv_val,
+    TRY_CAST(ext_inv_val_usd AS DOUBLE)                                   AS ext_inv_val_qad_usd,
     NULLIF(TRIM(CAST(shipto AS VARCHAR)),                         '')     AS ship_to,
     NULLIF(TRIM(CAST(shiptocust AS VARCHAR)),                     '')     AS ship_to_cust,
     NULLIF(TRIM(CAST(shipto_country AS VARCHAR)),                 '')     AS ship_to_country,
     NULLIF(TRIM(CAST(shipto_city AS VARCHAR)),                    '')     AS ship_to_city,
-    TRY_CAST(price_usd AS DOUBLE)                                         AS so_price,
-    TRY_CAST(std_cost_usd AS DOUBLE)                                      AS cost,
-    TRY_CAST(ext_gm_usd AS DOUBLE)                                        AS ext_gm,
+    TRY_CAST(price_usd AS DOUBLE)                                         AS so_price_qad_usd,
+    TRY_CAST(std_cost_usd AS DOUBLE)                                      AS cost_qad_usd,
+    TRY_CAST(ext_gm_usd AS DOUBLE)                                        AS ext_gm_qad_usd,
     TRY_CAST(ext_inv_val_originalcurrency AS DOUBLE)                      AS ext_inv_val_original_currency,
     TRY_CAST(price_originalcurrency AS DOUBLE)                            AS price_original_currency,
     TRY_CAST(std_cost_originalcurrency AS DOUBLE)                         AS std_cost_original_currency,
@@ -58,15 +58,94 @@ WITH typed AS (
     NULLIF(TRIM(CAST(item_added AS VARCHAR)),                     '')     AS item_added,
     NULLIF(TRIM(CAST(design_group AS VARCHAR)),                   '')     AS design_group,
     NULLIF(TRIM(CAST(remarks AS VARCHAR)),                        '')     AS remarks,
-    TRY_CAST(exch_rates AS DOUBLE)                                        AS exch_rates,
+    TRY_CAST(exch_rates AS DOUBLE)                                        AS exch_rates_raw,
     NULLIF(TRIM(CAST(domain AS VARCHAR)),                         '')     AS domain,
     NULLIF(TRIM(CAST(currency_original AS VARCHAR)),              '')     AS currency_original
   FROM main.raw_revenue
   WHERE TRY_CAST(inv_yyyymm AS INTEGER) IS NOT NULL
+),
+
+-- FX normalization (workbook 2026):
+-- 1. USD rows must have exch_rates = 1 (QAD sometimes leaves it blank).
+-- 2. Invoice/revenue USD = original-currency * exch_rates when both present.
+--    Fall back to QAD-provided USD column when either input is missing.
+fx_normalized AS (
+  SELECT
+    r.*,
+    CASE
+      WHEN UPPER(COALESCE(r.currency_original, '')) = 'USD'
+       AND (r.exch_rates_raw IS NULL OR r.exch_rates_raw = 0) THEN 1.0
+      ELSE r.exch_rates_raw
+    END AS exch_rates
+  FROM raw r
+),
+
+typed AS (
+  SELECT
+    f.* EXCLUDE (exch_rates_raw,
+                 ext_inv_val_qad_usd, so_price_qad_usd,
+                 cost_qad_usd, ext_gm_qad_usd),
+    COALESCE(
+      CASE WHEN f.ext_inv_val_original_currency IS NOT NULL
+            AND f.exch_rates IS NOT NULL
+           THEN f.ext_inv_val_original_currency * f.exch_rates END,
+      f.ext_inv_val_qad_usd
+    ) AS ext_inv_val,
+    COALESCE(
+      CASE WHEN f.price_original_currency IS NOT NULL
+            AND f.exch_rates IS NOT NULL
+           THEN f.price_original_currency * f.exch_rates END,
+      f.so_price_qad_usd
+    ) AS so_price,
+    COALESCE(
+      CASE WHEN f.std_cost_original_currency IS NOT NULL
+            AND f.exch_rates IS NOT NULL
+           THEN f.std_cost_original_currency * f.exch_rates END,
+      f.cost_qad_usd
+    ) AS cost,
+    COALESCE(
+      CASE WHEN f.ext_gm_original_currency IS NOT NULL
+            AND f.exch_rates IS NOT NULL
+           THEN f.ext_gm_original_currency * f.exch_rates END,
+      f.ext_gm_qad_usd
+    ) AS ext_gm
+  FROM fx_normalized f
+),
+
+-- HSIOCHN / HSIOCFC item-group remap (mirrors main-branch stg_hsiochn_revenue
+-- and stg_hsiocfc_revenue):
+--   In these two domains QAD's `item_group` column actually carries the PC
+--   product code.  Look it up in map_item_group (sourced from
+--   ItemGroupMapping.xlsx) to derive the real PG + Item Group.  Rows whose
+--   PC is missing from the mapping fall back to 'OTH' and are surfaced by
+--   the validation_missing_item_group_mapping mart.
+--   All other domains pass pc / pg / item_group through unchanged.
+ig_remap AS (
+  SELECT
+    t.* EXCLUDE (pc, pg, item_group),
+    CASE
+      WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+        THEN t.item_group
+      ELSE t.pc
+    END                                                            AS pc,
+    CASE
+      WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+        THEN COALESCE(m.pg_mapped, t.pg)
+      ELSE t.pg
+    END                                                            AS pg,
+    CASE
+      WHEN UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+        THEN COALESCE(m.item_group_mapped, 'OTH')
+      ELSE t.item_group
+    END                                                            AS item_group
+  FROM typed t
+  LEFT JOIN main.map_item_group m
+    ON UPPER(TRIM(COALESCE(t.domain, ''))) IN ('HSIOCHN', 'HSIOCFC')
+   AND UPPER(TRIM(COALESCE(t.item_group, ''))) = UPPER(TRIM(COALESCE(m.pc, '')))
 )
 
 SELECT r.*
-FROM typed r
+FROM ig_remap r
 WHERE NOT EXISTS (
   SELECT 1
   FROM main.map_bill_to_exclude excl

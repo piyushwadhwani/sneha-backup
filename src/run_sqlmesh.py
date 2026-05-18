@@ -113,11 +113,11 @@ _REFERENCE_LOOKUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 # Built-in FX defaults (used when mappings/current/map_item_cost_fx_rates.csv is absent).
 _ITEM_COST_FX_DEFAULTS: list[tuple[str, float, str]] = [
-    ("HSIOVTNM", 1.0,   "Item-cost currency is already USD"),
-    ("HSIOCHN",  0.15,  "China/CFC item-cost conversion to USD"),
-    ("HSIOCFC",  0.15,  "China/CFC item-cost conversion to USD"),
-    ("HSIOIN",   0.010, "India item-cost conversion to USD"),
-    ("DEFAULT",  1.0,   "Default fallback rate"),
+    ("HSIOVTNM", 1.0,    "Item-cost currency is already USD"),
+    ("HSIOCHN",  0.1412, "China item-cost local-to-USD (workbook 2026)"),
+    ("HSIOCFC",  0.1412, "FOC item-cost local-to-USD (workbook 2026)"),
+    ("HSIOIN",   0.0119, "India item-cost local-to-USD (workbook 2026)"),
+    ("DEFAULT",  1.0,    "Default fallback rate"),
 ]
 
 

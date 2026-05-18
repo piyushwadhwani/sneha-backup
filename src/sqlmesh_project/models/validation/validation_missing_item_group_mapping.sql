@@ -1,8 +1,19 @@
--- Validation: missing item group mappings for HSIOCHN / HSIOCFC / HSIOCAN revenue.
+-- Validation: missing item group mappings for HSIOCHN / HSIOCFC revenue.
 --
--- In these domains, the source revenue item_group column contains the product
--- code that must map to ItemGroupMapping.PC. Rows here should be reviewed and
--- added to ItemGroupMapping.xlsx when the product code is valid.
+-- In these two domains, the source revenue item_group column contains the
+-- product code (PC) that must map to ItemGroupMapping.PC.  stg_revenue
+-- looks up the mapping; any unmatched PC is assigned item_group='OTH' as a
+-- fallback.  This validation surfaces every such row so a reviewer can add
+-- the missing PC to ItemGroupMapping.xlsx.
+--
+-- HSIOCAN is intentionally excluded: its `item_group` column from QAD is
+-- already the final value (no PC translation needed).
+--
+-- Output columns:
+--   missing_map_pc   - the PC code that has no mapping row
+--   fallback_pg      - the PG used when the mapping was missing (raw QAD pg)
+--   fallback_item_group - always 'OTH' (matches stg_revenue fallback)
+--   row_count        - how many revenue rows are affected
 --
 -- Phase 9 adaptation:
 --   * Original read three per-domain parquets via @prepared_path('hsio*_revenue.parquet').
@@ -33,7 +44,7 @@ WITH revenue_item_group_keys AS (
     NULLIF(TRIM(CAST(r.pg AS VARCHAR)), '')                    AS original_pg,
     NULLIF(TRIM(CAST(r.item_group AS VARCHAR)), '')            AS revenue_item_group_key
   FROM main.raw_revenue r
-  WHERE UPPER(TRIM(CAST(r.domain AS VARCHAR))) IN ('HSIOCFC', 'HSIOCHN', 'HSIOCAN')
+  WHERE UPPER(TRIM(CAST(r.domain AS VARCHAR))) IN ('HSIOCFC', 'HSIOCHN')
     AND CAST(r.report_period || '-01' AS DATE) BETWEEN @start_ds AND @end_ds
 )
 
@@ -44,7 +55,8 @@ SELECT
   r.source_file,
   r.revenue_item_group_key AS missing_map_pc,
   r.original_pc,
-  r.original_pg,
+  r.original_pg                                      AS fallback_pg,
+  CAST('OTH' AS VARCHAR)                             AS fallback_item_group,
   COUNT(*) AS row_count
 FROM revenue_item_group_keys r
 LEFT JOIN main.map_item_group m

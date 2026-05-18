@@ -73,7 +73,17 @@ WITH base AS (
     UPPER(TRIM(r.bill_to))         AS bill_to_key,
     UPPER(TRIM(r.ship_to_country)) AS ship_to_country_key,
     UPPER(TRIM(r.domain))          AS domain_key,
-    UPPER(TRIM(r.site))            AS site_key
+    UPPER(TRIM(r.site))            AS site_key,
+    -- Item-cost source-domain mapping (workbook 2026): drive item-cost
+    -- joins off EMT_SUPPLIER2, NOT off the sales domain.  FOC rows must
+    -- pick up HSIOCFC costs, ASCA/SZ -> HSIOCHN, IND -> HSIOIN, VIE/VN -> HSIOVTNM.
+    CASE
+      WHEN UPPER(TRIM(r.emt_supplier2)) IN ('ASCA', 'SZ')        THEN 'HSIOCHN'
+      WHEN UPPER(TRIM(r.emt_supplier2)) =  'FOC'                  THEN 'HSIOCFC'
+      WHEN UPPER(TRIM(r.emt_supplier2)) =  'IND'                  THEN 'HSIOIN'
+      WHEN UPPER(TRIM(r.emt_supplier2)) IN ('VIE', 'VN')          THEN 'HSIOVTNM'
+      ELSE UPPER(TRIM(r.domain))
+    END                            AS item_cost_source_domain
   FROM main.stg_revenue r
   WHERE r.report_period = @period
 ),
@@ -82,7 +92,7 @@ ic_exact AS (
   SELECT
     domain, site, item_number,
     dm_usd_unit, dl_usd_unit, burden_usd_unit,
-    landing_usd_unit, cost_total_usd_unit,
+    landing_usd_unit, cost_total_usd_unit, tor_total_usd_unit,
     item_cost_fx_rate, item_cost_fx_rate_status
   FROM main.stg_item_cost WHERE item_cost_rank = 1
 ),
@@ -91,7 +101,7 @@ ic_fallback AS (
   SELECT
     domain, item_number,
     dm_usd_unit, dl_usd_unit, burden_usd_unit,
-    landing_usd_unit, cost_total_usd_unit,
+    landing_usd_unit, cost_total_usd_unit, tor_total_usd_unit,
     item_cost_fx_rate, item_cost_fx_rate_status
   FROM main.stg_item_cost WHERE item_cost_domain_rank = 1
 ),
@@ -103,6 +113,7 @@ joined AS (
     COALESCE(ie.dl_usd_unit,          iff.dl_usd_unit)          AS ic_dl_usd_unit,
     COALESCE(ie.burden_usd_unit,      iff.burden_usd_unit)      AS ic_burden_usd_unit,
     COALESCE(ie.landing_usd_unit,     iff.landing_usd_unit)     AS ic_landing_usd_unit,
+    COALESCE(ie.tor_total_usd_unit,   iff.tor_total_usd_unit)   AS ic_tor_total_usd_unit,
     COALESCE(ie.cost_total_usd_unit,  iff.cost_total_usd_unit)  AS ic_cost_total_usd_unit,
     COALESCE(ie.item_cost_fx_rate,    iff.item_cost_fx_rate)    AS ic_fx_rate,
     COALESCE(ie.item_cost_fx_rate_status, iff.item_cost_fx_rate_status) AS ic_fx_rate_status,
@@ -119,12 +130,12 @@ joined AS (
     cmd.multiplier                   AS default_cost_multiplier
   FROM base b
   LEFT JOIN ic_exact ie
-    ON b.domain_key      = ie.domain
-   AND b.site_key        = ie.site
-   AND b.item_number_key = ie.item_number
+    ON b.item_cost_source_domain = ie.domain
+   AND b.site_key                = ie.site
+   AND b.item_number_key         = ie.item_number
   LEFT JOIN ic_fallback iff
-    ON b.domain_key      = iff.domain
-   AND b.item_number_key = iff.item_number
+    ON b.item_cost_source_domain = iff.domain
+   AND b.item_number_key         = iff.item_number
   LEFT JOIN main.map_item_cost ic_old
     ON b.emt_supplier2_key = ic_old.warehouse_code
    AND b.item_number_key   = ic_old.item_number
@@ -143,13 +154,21 @@ joined AS (
 ),
 
 calc AS (
+  -- SQL DB 2026 row-level cost columns.  Prefer NEW stg_item_cost values
+  -- (which apply workbook FX + DM/DL/Burden/Landing formulas); fall back to
+  -- legacy map_item_cost values only when no item-cost row was matched.
   SELECT
     j.*,
-    COALESCE(j.consol_usd_dm_unit,      0.0) * COALESCE(j.qty_invoiced, 0.0) AS dm_usd,
-    COALESCE(j.consol_usd_dl_unit,      0.0) * COALESCE(j.qty_invoiced, 0.0) AS dl,
-    COALESCE(j.consol_usd_burden_unit,  0.0) * COALESCE(j.qty_invoiced, 0.0) AS burden,
-    COALESCE(j.tor_landing_unit,        0.0) * COALESCE(j.qty_invoiced, 0.0) AS landing,
-    COALESCE(j.tor_total_unit,          0.0) * COALESCE(j.qty_invoiced, 0.0) AS tor_total
+    COALESCE(j.ic_dm_usd_unit,        j.consol_usd_dm_unit,     0.0)
+      * COALESCE(j.qty_invoiced, 0.0)                          AS dm_usd,
+    COALESCE(j.ic_dl_usd_unit,        j.consol_usd_dl_unit,     0.0)
+      * COALESCE(j.qty_invoiced, 0.0)                          AS dl,
+    COALESCE(j.ic_burden_usd_unit,    j.consol_usd_burden_unit, 0.0)
+      * COALESCE(j.qty_invoiced, 0.0)                          AS burden,
+    COALESCE(j.ic_landing_usd_unit,   j.tor_landing_unit,       0.0)
+      * COALESCE(j.qty_invoiced, 0.0)                          AS landing,
+    COALESCE(j.ic_tor_total_usd_unit, j.tor_total_unit,         0.0)
+      * COALESCE(j.qty_invoiced, 0.0)                          AS tor_total
   FROM joined j
 ),
 
@@ -255,8 +274,11 @@ SELECT
   country_re_lookup                                  AS country_re,
   wh_re_lookup                                       AS wh_re,
   CASE WHEN TRIM(pg) = 'XFP,XFP+' THEN 'XFP' ELSE TRIM(pg) END AS prod_series_re,
-  CASE WHEN tor_total_unit IS NOT NULL THEN 'MATCHED_WAREHOUSE_ITEM'
-       ELSE 'UNMAPPED_ITEM_COST' END                 AS item_cost_match_status,
+  CASE
+    WHEN ic_tor_total_usd_unit IS NOT NULL THEN 'MATCHED_STG_ITEM_COST'
+    WHEN tor_total_unit        IS NOT NULL THEN 'MATCHED_LEGACY_MAP_ITEM_COST'
+    ELSE                                        'UNMAPPED_ITEM_COST'
+  END                                                AS item_cost_match_status,
   CASE WHEN country_re_lookup IS NULL THEN 'UNMAPPED' ELSE 'MAPPED' END AS country_mapping_status,
   CASE WHEN oem_re_lookup IS NULL AND TRIM(end_cust) NOT IN ('Disti', '') THEN 'FALLBACK'
        ELSE 'MAPPED' END                             AS oem_mapping_status,
