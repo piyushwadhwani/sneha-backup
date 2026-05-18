@@ -3,6 +3,13 @@
     // Hover to view descriptions of existing attributes.
     // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
+    "inputs": [
+        {
+            "id": "qadTotp",
+            "type": "promptString",
+            "description": "Enter current QAD TOTP code"
+        }
+    ],
     "configurations": [
         {
             "name": "backlog_hsiocan",
@@ -16,7 +23,10 @@
                 "2026-04",
                 "--qad-report",
                 "backlog_hsiocan"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
         {
             "name": "trialbalance_hsiocan",
@@ -30,7 +40,10 @@
                 "2026-04",
                 "--qad-report",
                 "trialbalance_hsiocan"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
         {
             "name": "trialbalance_hsiousa",
@@ -44,7 +57,10 @@
                 "2026-04",
                 "--qad-report",
                 "trialbalance_hsiousa"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
         {
             "name": "backlog_hsiousa",
@@ -58,9 +74,12 @@
                 "2026-04",
                 "--qad-report",
                 "backlog_hsiousa"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
-                {
+        {
             "name": "revenue_hsiousa",
             "type": "debugpy",
             "request": "launch",
@@ -72,7 +91,10 @@
                 "2026-01",
                 "--qad-report",
                 "revenue_hsiousa"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
         {
             "name": "revenue_hsiocan",
@@ -86,7 +108,10 @@
                 "2026-01",
                 "--qad-report",
                 "revenue_hsiocan"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
         {
             "name": "revenue_hsiochn",
@@ -100,7 +125,10 @@
                 "2026-01",
                 "--qad-report",
                 "revenue_hsiochn"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
         {
             "name": "revenue_hsiocfc",
@@ -114,7 +142,10 @@
                 "2026-01",
                 "--qad-report",
                 "revenue_hsiocfc"
-            ]
+            ],
+            "env": {
+                "QAD_TOTP": "${input:qadTotp}"
+            },
         },
         {
             "name": "itemcost_hsiochn",
@@ -186,4 +217,3 @@
         }
     ]
 }
-
