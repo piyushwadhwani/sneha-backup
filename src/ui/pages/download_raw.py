@@ -1,11 +1,15 @@
 """Page 1 — Download Raw Data.
 
-Per-file status table for the selected period + upload zone. A button labelled
-"Download from QAD" is rendered disabled with an explanatory tooltip — direct
-QAD integration is out of scope.
+Per-file status table for the selected period + upload zone. Phase 7 wires
+the "Download from QAD" button to a real Playwright-driven download that
+runs inside this Streamlit process. Credentials are collected via a modal
+dialog; the password may be sourced from the ``QAD_PASSWORD`` environment
+variable.
 """
 from __future__ import annotations
 
+import os
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +20,8 @@ from src.ui.components import (
     section_title,
     status_pill,
 )
+from src.ui.components.qad_credentials import render_qad_credentials_form
+from src.ui.components.qad_progress import with_qad_progress
 from src.ui.services.page_helpers import (
     page_setup,
     raw_dir_for,
@@ -27,10 +33,10 @@ from src.ui.services.page_helpers import (
 # folder contains per-site files (e.g. HSIOUSA_REVENUE.xlsx).
 _FILE_TYPES: list[tuple[str, str, str, tuple[str, ...]]] = [
     # (label,        source,           default_fname,        match-substrings)
-    ("Revenue",      "QAD (manual)",   "revenue.xlsx",       ("revenue",)),
-    ("Item Cost",    "QAD (manual)",   "item_cost.xlsx",     ("itemcost", "item_cost")),
-    ("Backlog",      "QAD (manual)",   "order_backlog.xlsx", ("backlog",)),
-    ("GL / TB",      "QAD (manual)",   "gl_transactions.xlsx",
+    ("Revenue",      "QAD",            "revenue.xlsx",       ("revenue",)),
+    ("Item Cost",    "QAD",            "item_cost.xlsx",     ("itemcost", "item_cost")),
+    ("Backlog",      "QAD",            "order_backlog.xlsx", ("backlog",)),
+    ("GL / TB",      "QAD",            "gl_transactions.xlsx",
                                                             ("trial_balance", "gl", "tb")),
     ("MissShip",     "Manual upload",  "misship.xlsx",       ("misship",)),
 ]
@@ -79,6 +85,7 @@ def _scan_raw_dir(raw_dir: Path) -> list[dict]:
 def _render_status_table(rows: list[dict], period: str) -> None:
     display = [
         {
+            "":              "DL" if r["Source"] == "QAD" else "",
             "File Type":     r["File Type"],
             "Source":        r["Source"],
             "Period":        period,
@@ -93,9 +100,25 @@ def _render_status_table(rows: list[dict], period: str) -> None:
         use_container_width=True,
         hide_index=True,
         column_config={
+            "": st.column_config.TextColumn(
+                "DL",
+                width="small",
+                help="QAD-sourced rows can be re-downloaded via the per-row "
+                     "control below the table.",
+            ),
             "Status": st.column_config.TextColumn(width="small"),
         },
     )
+
+
+def _qad_source_keys(config: dict) -> list[str]:
+    """Return enabled qad_report source keys from the active config."""
+    sources = (config or {}).get("download_sources", {}) or {}
+    return [
+        key for key, src in sources.items()
+        if bool(src.get("enabled"))
+        and str(src.get("source_type", "")).lower() == "qad_report"
+    ]
 
 
 def _render_history(raw_dir: Path) -> None:
@@ -121,19 +144,129 @@ def _render_history(raw_dir: Path) -> None:
     st.dataframe(rows, use_container_width=True, hide_index=True)
 
 
+# ---------------------------------------------------------------------------
+# QAD download flow
+# ---------------------------------------------------------------------------
+
+def _run_qad_download(
+    period: str,
+    config: dict,
+    credentials: dict,
+    sources: list[str] | None,
+) -> None:
+    """Execute the QAD download under an st.status spinner."""
+    from src.download import download_period  # local import — heavy module
+
+    label = (
+        "Downloading from QAD ..."
+        if not sources
+        else f"Downloading {len(sources)} source(s) from QAD ..."
+    )
+    with st.status(label, expanded=True) as status:
+        progress_cb = with_qad_progress(status)
+        try:
+            results = download_period(
+                period,
+                config,
+                credentials,
+                sources=sources,
+                progress_callback=progress_cb,
+            )
+        except Exception as exc:
+            status.update(label="QAD download failed", state="error")
+            st.error(f"QAD download failed: {exc}")
+            with st.expander("Traceback"):
+                st.code(traceback.format_exc(), language="text")
+            return
+
+        ok = sum(1 for r in results.values() if r.status == "downloaded")
+        failed = sum(1 for r in results.values() if r.status == "failed")
+        if failed == 0 and ok > 0:
+            status.update(label=f"Downloaded {ok} file(s)", state="complete")
+            st.toast(f"{ok} file(s) downloaded.", icon="✅")
+        elif ok == 0 and failed == 0:
+            status.update(label="No files downloaded (nothing to do)", state="complete")
+            st.info("No enabled QAD sources matched the request.")
+        elif failed > 0 and ok > 0:
+            status.update(
+                label=f"Partial: {ok} ok, {failed} failed", state="error",
+            )
+            st.warning(
+                f"{ok} downloaded, {failed} failed. See the per-source lines "
+                "above."
+            )
+        else:
+            status.update(label=f"All {failed} download(s) failed", state="error")
+            st.error(
+                f"{failed} downloads failed. See the per-source lines above."
+            )
+
+        # Show failure details inline.
+        failures = {k: r for k, r in results.items() if r.status == "failed"}
+        if failures:
+            with st.expander(f"{len(failures)} failed download(s) — details"):
+                for key, r in failures.items():
+                    st.markdown(f"**{key}** — `{r.error or '(no error message)'}`")
+
+
+# Streamlit ≥1.33 supports @st.dialog as a modal.  We wrap the credentials
+# form in one so the user sees a focused popup, not inline form chrome.
+@st.dialog("Download from QAD")
+def _qad_credentials_dialog(period: str, config: dict, sources: list[str] | None) -> None:
+    if sources:
+        if len(sources) == 1:
+            st.caption(f"Re-downloading **{sources[0]}** for {period}.")
+        else:
+            st.caption(
+                f"Downloading {len(sources)} source(s) for {period}: "
+                + ", ".join(sources)
+            )
+    else:
+        st.caption(f"Downloading **all enabled QAD sources** for {period}.")
+
+    creds = render_qad_credentials_form(
+        form_key=f"qad_creds_{period}_{'_'.join(sources or ['all'])}",
+        title="QAD credentials",
+        submit_label="Start Download",
+    )
+    if creds is None:
+        return
+
+    # We close the dialog by stashing the request on session_state and
+    # rerunning — the main render() will pick it up and execute outside the
+    # dialog so st.status renders in the page, not inside the modal.
+    st.session_state["__pending_qad_download__"] = {
+        "period":  period,
+        "sources": sources,
+        "creds":   creds,
+    }
+    st.rerun()
+
+
 def render() -> None:
     ctx = page_setup()
     period = require_period()
     if not period:
         return
 
-    raw_dir = raw_dir_for(period, ctx["config"])
+    config = ctx["config"]
+    raw_dir = raw_dir_for(period, config)
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     left_col, action_col = section_title("1. Download Raw Data", action=True)
     with action_col:
         if st.button("Refresh", use_container_width=True, key="dr_refresh"):
             st.rerun()
+
+    # If the dialog deposited a request before this rerun, drain it.
+    pending = st.session_state.pop("__pending_qad_download__", None)
+    if pending and pending.get("period") == period:
+        _run_qad_download(
+            pending["period"],
+            config,
+            pending["creds"],
+            pending.get("sources"),
+        )
 
     rows = _scan_raw_dir(raw_dir)
     section_title("Download Center")
@@ -169,14 +302,56 @@ def render() -> None:
                     st.error(f"Save failed for {u.name}: {exc}")
             st.rerun()
     with qad_col:
-        st.button(
-            "Download from QAD",
-            disabled=True,
-            use_container_width=True,
-            help="Manual upload only — QAD integration not yet wired.",
-            key="dr_qad_btn",
-        )
-        st.caption("Manual upload only — QAD integration not yet wired.")
+        qad_keys = _qad_source_keys(config)
+        env_pwd_set = bool(os.environ.get("QAD_PASSWORD", "").strip())
+
+        if not qad_keys:
+            st.button(
+                "Download from QAD",
+                disabled=True,
+                use_container_width=True,
+                help="No QAD sources are enabled in config/settings.xlsx.",
+                key="dr_qad_btn",
+            )
+            st.caption("No QAD sources enabled in settings.")
+        else:
+            if st.button(
+                "Download from QAD",
+                use_container_width=True,
+                key="dr_qad_btn",
+                type="primary",
+            ):
+                _qad_credentials_dialog(period, config, None)
+
+            if env_pwd_set:
+                st.caption("QAD_PASSWORD env var detected — leave the "
+                           "password field blank to use it.")
+            else:
+                st.caption("Will prompt for password + TOTP. Set "
+                           "QAD_PASSWORD env var to skip the password.")
+
+    # Per-row re-download UX.
+    qad_keys = _qad_source_keys(config)
+    if qad_keys:
+        section_title("Re-download a single source")
+        rd_col1, rd_col2 = st.columns([4, 2])
+        with rd_col1:
+            chosen = st.selectbox(
+                "Source",
+                qad_keys,
+                key=f"dr_rd_pick_{period}",
+                help="Pick one source to re-download — the credentials "
+                     "form will open in a modal.",
+            )
+        with rd_col2:
+            st.write("")  # vertical alignment
+            if st.button(
+                "Re-download",
+                use_container_width=True,
+                key=f"dr_rd_go_{period}",
+                disabled=not chosen,
+            ):
+                _qad_credentials_dialog(period, config, [chosen])
 
     section_title("Download History")
     _render_history(raw_dir)

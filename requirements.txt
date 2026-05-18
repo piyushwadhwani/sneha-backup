@@ -4,7 +4,7 @@ pyyaml
 click
 polars
 colorama
-playwright
+playwright>=1.40
 sqlmesh
 fastexcel
 xlsxwriter

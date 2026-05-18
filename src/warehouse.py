@@ -395,12 +395,20 @@ CREATE TABLE IF NOT EXISTS control_period (
 )
 """
 
+_AUDIT_RUN_ALLOWED_RUN_TYPES: tuple[str, ...] = (
+    "load",
+    "adjusted_rebuild",
+    "finalize",
+    "unfinalize",
+    "download",
+)
+
 _AUDIT_RUN_DDL = """
 CREATE TABLE IF NOT EXISTS audit_run (
     run_id                  VARCHAR PRIMARY KEY,
     report_period           VARCHAR NOT NULL,
     run_type                VARCHAR NOT NULL
-                              CHECK (run_type IN ('load','adjusted_rebuild','finalize','unfinalize')),
+                              CHECK (run_type IN ('load','adjusted_rebuild','finalize','unfinalize','download')),
     started_at              TIMESTAMP NOT NULL,
     ended_at                TIMESTAMP,
     rows_deleted            BIGINT,
@@ -470,6 +478,82 @@ def connect(path: str | Path | None = None, read_only: bool = False) -> Iterator
         conn.close()
 
 
+def _ensure_audit_download_type(conn) -> None:
+    """Make sure audit_run.run_type CHECK allows 'download'.
+
+    Phase 7 added 'download' to the allowed run_type set.  Databases
+    initialised before Phase 7 have the CHECK constraint baked into the
+    DDL and DuckDB does not currently support modifying an existing
+    CHECK constraint in place.  This helper detects pre-Phase-7 tables
+    by probing the constraint with a sentinel INSERT/ROLLBACK and, if
+    the old constraint is still in force, rebuilds the table.
+
+    Idempotent — safe to call on every init.
+    """
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_name = 'audit_run'"
+        ).fetchone()
+    except Exception:
+        exists = None
+    if not exists:
+        return  # table not present yet — the DDL above will create it with the new check
+
+    # Probe: try INSERT + ROLLBACK with run_type='download'.  If the CHECK
+    # rejects it, the table predates Phase 7 and needs to be migrated.
+    probe_id = "__warehouse_download_check_probe__"
+    needs_migration = False
+    try:
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.execute(
+                "INSERT INTO audit_run (run_id, report_period, run_type, "
+                "started_at, ended_at, rows_deleted, rows_inserted) "
+                "VALUES (?, ?, 'download', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0, 0)",
+                [probe_id, "0000-00"],
+            )
+        finally:
+            conn.execute("ROLLBACK")
+    except Exception as exc:
+        # Constraint violation → migrate.  We deliberately swallow the type of
+        # exception text since DuckDB constraint errors are surfaced as a
+        # generic Exception subclass.
+        msg = str(exc).lower()
+        if "check" in msg or "constraint" in msg:
+            needs_migration = True
+        else:
+            # Some other error (locked, etc.) — leave the schema alone and
+            # let the caller see the real failure later.
+            logger.warning(
+                "warehouse: could not probe audit_run.run_type check "
+                "constraint (%s) — skipping migration.", exc,
+            )
+            return
+
+    if not needs_migration:
+        return
+
+    logger.info(
+        "warehouse: migrating audit_run to allow run_type='download' "
+        "(rebuilding table to update CHECK constraint)."
+    )
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute("CREATE TABLE audit_run__new AS SELECT * FROM audit_run WHERE 1=0")
+        # Drop the auto-created table; rebuild from the spec DDL with the
+        # correct CHECK constraint.
+        conn.execute("DROP TABLE audit_run__new")
+        conn.execute("ALTER TABLE audit_run RENAME TO audit_run__old")
+        conn.execute(_AUDIT_RUN_DDL)
+        conn.execute("INSERT INTO audit_run SELECT * FROM audit_run__old")
+        conn.execute("DROP TABLE audit_run__old")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def init_schema(conn) -> list[str]:
     """
     Idempotent CREATE TABLE IF NOT EXISTS for every spec'd table.
@@ -481,6 +565,10 @@ def init_schema(conn) -> list[str]:
     for table_name, ddl in _all_table_ddl():
         conn.execute(ddl)
         tables.append(table_name)
+    # Phase 7 migration — has to run AFTER the CREATE-IF-NOT-EXISTS pass
+    # because we only need to migrate when the table already existed under
+    # the older (Phase 1–6) CHECK constraint.
+    _ensure_audit_download_type(conn)
     logger.info("warehouse: init_schema applied %d table DDLs", len(tables))
     return tables
 
