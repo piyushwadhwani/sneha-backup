@@ -7,8 +7,11 @@ src/sqlmesh_project/models/.  src.run_sqlmesh.run_sqlmesh_transform is the
 real engine; this module preserves the public load_period() API (and CLI)
 so callers (UI, tests) do not move.
 
-The MappingSpec registry + _apply_scd_diff helper remain here because
+The MappingSpec registry + SCD diff helpers remain here because
 warehouse.apply_mapping_diff and warehouse.preview_mapping_diff import them.
+
+Polars is used for the mapping diff (faster joins, no iterrows on the
+33k-row item_cost mapping).  Pandas is not imported here anymore.
 
 CLI
 ---
@@ -19,13 +22,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import math
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
+import polars as pl
 
 from src.config import PipelineConfig, load_config
 
@@ -99,7 +103,7 @@ _MAPPING_REGISTRY: tuple[MappingSpec, ...] = (
 
 
 # ---------------------------------------------------------------------------
-# Helpers used by SCD diff + diff preview
+# Helpers
 # ---------------------------------------------------------------------------
 
 def _sha256_file(path: Path) -> str:
@@ -119,45 +123,71 @@ def _period_minus_one_month(period: str) -> str:
     return f"{y:04d}-{m:02d}"
 
 
-def _normalise_cols_pandas(df: pd.DataFrame) -> pd.DataFrame:
-    def _sanitize(name: str) -> str:
-        s = re.sub(r"[^A-Za-z0-9]+", "_", str(name).strip().lower())
-        s = re.sub(r"_+", "_", s).strip("_")
-        if not s:
-            s = "col"
-        if s[0].isdigit():
-            s = f"col_{s}"
-        return s
+def _sanitize_col(name: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9]+", "_", str(name).strip().lower())
+    s = re.sub(r"_+", "_", s).strip("_")
+    if not s:
+        s = "col"
+    if s[0].isdigit():
+        s = f"col_{s}"
+    return s
 
+
+def _normalise_cols(df: pl.DataFrame) -> pl.DataFrame:
+    """Snake-case and dedupe column names; safe for arbitrary Excel headers."""
     rename_map: dict[str, str] = {}
     seen: dict[str, int] = {}
     for col in df.columns:
-        base = _sanitize(col)
+        base = _sanitize_col(col)
         idx = seen.get(base, 0)
         alias = base if idx == 0 else f"{base}_{idx + 1}"
         seen[base] = idx + 1
         rename_map[col] = alias
-    return df.rename(columns=rename_map)
+    return df.rename(rename_map)
 
 
-def _read_mapping_xlsx(path: Path, col_renames: dict[str, str] | None = None) -> pd.DataFrame:
-    df = pd.read_excel(path)
-    df = _normalise_cols_pandas(df)
+def _read_mapping_xlsx(
+    path: Path,
+    col_renames: dict[str, str] | None = None,
+) -> pl.DataFrame:
+    """Read a mapping xlsx, normalise columns, strip strings.  Returns polars."""
+    df = pl.read_excel(path)
+    df = _normalise_cols(df)
     if col_renames:
-        df = df.rename(columns=col_renames)
-    for col in df.columns:
-        if df[col].dtype == object:
-            df[col] = df[col].map(lambda v: v.strip() if isinstance(v, str) else v)
+        df = df.rename({k: v for k, v in col_renames.items() if k in df.columns})
+    # Strip whitespace from string-typed columns.
+    string_cols = [c for c, dt in df.schema.items() if dt == pl.Utf8]
+    if string_cols:
+        df = df.with_columns([pl.col(c).str.strip_chars() for c in string_cols])
     return df
 
 
+def _is_null(v: Any) -> bool:
+    """Pandas-free isna for python scalars from DuckDB / polars rows."""
+    if v is None:
+        return True
+    if isinstance(v, float) and math.isnan(v):
+        return True
+    return False
+
+
 def _py_value(v: Any) -> Any:
+    return None if _is_null(v) else v
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    """Numeric-tolerant string-trimmed equality used by the SCD diff."""
+    a_null, b_null = _is_null(a), _is_null(b)
+    if a_null and b_null:
+        return True
+    if a_null or b_null:
+        return False
     try:
-        if v is None or pd.isna(v):
-            return None
+        if abs(float(a) - float(b)) < 1e-9:
+            return True
     except (TypeError, ValueError):
         pass
-    return v
+    return str(a).strip() == str(b).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -174,14 +204,45 @@ class ScdDiffStats:
     noop: int = 0
 
 
+def _prepare_source_frame(
+    src: pl.DataFrame,
+    spec: MappingSpec,
+) -> pl.DataFrame:
+    """Apply: backfill missing cols, project to expected, drop empty keys, dedupe."""
+    expected_cols = list(spec.business_keys) + list(spec.attr_cols)
+    missing = [c for c in expected_cols if c not in src.columns]
+    if missing:
+        logger.warning(
+            "SCD: %s - source missing columns %s; filling NULL",
+            spec.table, missing,
+        )
+        src = src.with_columns([pl.lit(None).alias(c) for c in missing])
+    src = src.select(expected_cols)
+    # Drop rows where any business key is null or empty-string.
+    bk_filter = pl.lit(True)
+    for bk in spec.business_keys:
+        col = pl.col(bk)
+        bk_filter = bk_filter & col.is_not_null() & (col.cast(pl.Utf8).str.strip_chars() != "")
+    src = src.filter(bk_filter)
+    src = src.unique(subset=list(spec.business_keys), keep="first")
+    return src
+
+
+def _row_to_keytuple(row: dict, keys: tuple[str, ...]) -> tuple:
+    return tuple("" if _is_null(row[bk]) else str(row[bk]) for bk in keys)
+
+
 def _apply_scd_diff(
     conn,
     spec: MappingSpec,
     period: str,
     mappings_dir: Path,
 ) -> ScdDiffStats:
-    """Apply SCD-2 diff for a single mapping.  See the spec in the original
-    Phase 2 module - rules unchanged.
+    """SCD-2 diff applied via polars joins.  Same semantics as the pandas
+    version: open dim rows compared against the current Excel by business
+    keys; new keys inserted, missing keys soft-closed, changed keys either
+    in-place updated (when valid_from already equals @period) or
+    close+insert.
     """
     stats = ScdDiffStats(table=spec.table)
     src_path = mappings_dir / spec.filename
@@ -191,18 +252,7 @@ def _apply_scd_diff(
 
     sha = _sha256_file(src_path)
     src = _read_mapping_xlsx(src_path, col_renames=spec.col_renames)
-
-    expected_cols = list(spec.business_keys) + list(spec.attr_cols)
-    missing = [c for c in expected_cols if c not in src.columns]
-    if missing:
-        logger.warning("SCD: %s - source missing columns %s; filling NULL", spec.table, missing)
-        for c in missing:
-            src[c] = None
-    src = src[expected_cols].copy()
-
-    for bk in spec.business_keys:
-        src = src[src[bk].notna() & (src[bk].astype(str).str.strip() != "")]
-    src = src.drop_duplicates(subset=list(spec.business_keys), keep="first")
+    src = _prepare_source_frame(src, spec)
 
     prev_period = _period_minus_one_month(period)
 
@@ -211,42 +261,28 @@ def _apply_scd_diff(
     select_cols = bk_cols_csv + (", " + attr_cols_csv if attr_cols_csv else "") + ", valid_from_period"
     open_rows = conn.execute(
         f"SELECT {select_cols} FROM {spec.table} WHERE valid_to_period IS NULL"
-    ).fetchdf()
+    ).pl()
 
-    def _key_tuple(row: pd.Series) -> tuple:
-        return tuple("" if pd.isna(row[bk]) else str(row[bk]) for bk in spec.business_keys)
-
+    # Materialise as dicts keyed by the business-key tuple; faster than
+    # repeated polars filters for the iterative comparison loop.
     open_by_key: dict[tuple, dict] = {}
-    for _, row in open_rows.iterrows():
-        open_by_key[_key_tuple(row)] = {
+    for row in open_rows.iter_rows(named=True):
+        key = _row_to_keytuple(row, spec.business_keys)
+        open_by_key[key] = {
             **{c: row[c] for c in spec.attr_cols},
             "valid_from_period": row["valid_from_period"],
         }
 
     src_by_key: dict[tuple, dict] = {}
-    for _, row in src.iterrows():
-        src_by_key[_key_tuple(row)] = {c: row[c] for c in spec.attr_cols}
+    for row in src.iter_rows(named=True):
+        key = _row_to_keytuple(row, spec.business_keys)
+        src_by_key[key] = {c: row[c] for c in spec.attr_cols}
 
     new_keys = set(src_by_key) - set(open_by_key)
     removed_keys = set(open_by_key) - set(src_by_key)
     common_keys = set(src_by_key) & set(open_by_key)
 
-    def _vals_equal(a: dict, b: dict) -> bool:
-        for c in spec.attr_cols:
-            av, bv = a.get(c), b.get(c)
-            if pd.isna(av) and pd.isna(bv):
-                continue
-            if pd.isna(av) or pd.isna(bv):
-                return False
-            try:
-                if abs(float(av) - float(bv)) < 1e-9:
-                    continue
-            except (TypeError, ValueError):
-                pass
-            if str(av).strip() != str(bv).strip():
-                return False
-        return True
-
+    # Close removed keys.
     for k in removed_keys:
         where = " AND ".join(f"{bk} = ?" for bk in spec.business_keys)
         conn.execute(
@@ -256,19 +292,18 @@ def _apply_scd_diff(
         stats.closed_missing += 1
 
     rows_to_insert: list[dict] = []
+
+    # Process common keys: same-period in-place update vs close+insert.
     for k in common_keys:
         existing = open_by_key[k]
         new_vals = src_by_key[k]
-        if _vals_equal(existing, new_vals):
+        if all(_values_equal(existing.get(c), new_vals.get(c)) for c in spec.attr_cols):
             stats.noop += 1
             continue
-        existing_valid_from = existing.get("valid_from_period")
-        if str(existing_valid_from) == period:
+        if str(existing.get("valid_from_period")) == period:
             sets = ", ".join(f"{c} = ?" for c in spec.attr_cols) if spec.attr_cols else ""
             set_clause = ", ".join(filter(None, [sets, "source_sha256 = ?"]))
-            params: list[Any] = []
-            for c in spec.attr_cols:
-                params.append(_py_value(new_vals.get(c)))
+            params: list[Any] = [_py_value(new_vals.get(c)) for c in spec.attr_cols]
             params.append(sha)
             where = " AND ".join(f"{bk} = ?" for bk in spec.business_keys)
             params.extend(k)
@@ -283,7 +318,7 @@ def _apply_scd_diff(
                 f"UPDATE {spec.table} SET valid_to_period = ? WHERE valid_to_period IS NULL AND {where}",
                 [prev_period, *k],
             )
-            new_row = {bk: kv for bk, kv in zip(spec.business_keys, k)}
+            new_row = dict(zip(spec.business_keys, k))
             for c in spec.attr_cols:
                 new_row[c] = _py_value(new_vals.get(c))
             new_row["valid_from_period"] = period
@@ -292,9 +327,10 @@ def _apply_scd_diff(
             rows_to_insert.append(new_row)
             stats.updated_attrs += 1
 
+    # Insert new keys.
     for k in new_keys:
         new_vals = src_by_key[k]
-        new_row = {bk: kv for bk, kv in zip(spec.business_keys, k)}
+        new_row = dict(zip(spec.business_keys, k))
         for c in spec.attr_cols:
             new_row[c] = _py_value(new_vals.get(c))
         new_row["valid_from_period"] = period
@@ -357,7 +393,6 @@ def load_period(
         dry_run=dry_run,
     )
 
-    # Repack into the LoadResult shape callers expect.
     out = LoadResult(run_id=sm_result.run_id, period=sm_result.period)
     out.rows_inserted = dict(sm_result.rows_inserted)
     out.rows_deleted = dict(sm_result.rows_deleted)

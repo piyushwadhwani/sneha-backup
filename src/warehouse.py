@@ -868,11 +868,14 @@ def preview_mapping_diff(period: str, config) -> dict[str, dict]:
 
     No SCD writes are performed.  The connection is opened read_only.
     """
-    import pandas as _pd
     # Lazy import to avoid circulars; load.py imports warehouse.py.
     from src.load import (
         _MAPPING_REGISTRY,
+        _is_null,
+        _prepare_source_frame,
         _read_mapping_xlsx,
+        _row_to_keytuple,
+        _values_equal,
     )
 
     cfg_dict = config.to_dict() if hasattr(config, "to_dict") else config
@@ -900,14 +903,7 @@ def preview_mapping_diff(period: str, config) -> dict[str, dict]:
                 continue
 
             src = _read_mapping_xlsx(src_path, col_renames=spec.col_renames)
-            expected_cols = list(spec.business_keys) + list(spec.attr_cols)
-            for c in expected_cols:
-                if c not in src.columns:
-                    src[c] = None
-            src = src[expected_cols].copy()
-            for bk in spec.business_keys:
-                src = src[src[bk].notna() & (src[bk].astype(str).str.strip() != "")]
-            src = src.drop_duplicates(subset=list(spec.business_keys), keep="first")
+            src = _prepare_source_frame(src, spec)
 
             select_cols_csv = ", ".join(spec.business_keys)
             if spec.attr_cols:
@@ -915,46 +911,24 @@ def preview_mapping_diff(period: str, config) -> dict[str, dict]:
             open_rows = conn.execute(
                 f"SELECT {select_cols_csv} FROM {spec.table} "
                 f"WHERE valid_to_period IS NULL"
-            ).fetchdf()
-
-            def _key_tuple(row, keys=spec.business_keys):
-                return tuple(
-                    "" if _pd.isna(row[bk]) else str(row[bk])
-                    for bk in keys
-                )
+            ).pl()
 
             open_by_key: dict[tuple, dict] = {}
-            for _, row in open_rows.iterrows():
-                open_by_key[_key_tuple(row)] = {
-                    c: (None if _pd.isna(row[c]) else row[c])
+            for row in open_rows.iter_rows(named=True):
+                open_by_key[_row_to_keytuple(row, spec.business_keys)] = {
+                    c: (None if _is_null(row[c]) else row[c])
                     for c in spec.attr_cols
                 }
 
             src_by_key: dict[tuple, dict] = {}
-            for _, row in src.iterrows():
-                src_by_key[_key_tuple(row)] = {
-                    c: (None if _pd.isna(row[c]) else row[c])
+            for row in src.iter_rows(named=True):
+                src_by_key[_row_to_keytuple(row, spec.business_keys)] = {
+                    c: (None if _is_null(row[c]) else row[c])
                     for c in spec.attr_cols
                 }
 
             def _vals_equal(a: dict, b: dict, attrs=spec.attr_cols) -> bool:
-                for c in attrs:
-                    av = a.get(c)
-                    bv = b.get(c)
-                    a_null = av is None or (isinstance(av, float) and _pd.isna(av))
-                    b_null = bv is None or (isinstance(bv, float) and _pd.isna(bv))
-                    if a_null and b_null:
-                        continue
-                    if a_null or b_null:
-                        return False
-                    try:
-                        if abs(float(av) - float(bv)) < 1e-9:
-                            continue
-                    except (TypeError, ValueError):
-                        pass
-                    if str(av).strip() != str(bv).strip():
-                        return False
-                return True
+                return all(_values_equal(a.get(c), b.get(c)) for c in attrs)
 
             new_keys = set(src_by_key) - set(open_by_key)
             removed_keys = set(open_by_key) - set(src_by_key)
