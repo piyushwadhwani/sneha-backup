@@ -112,7 +112,7 @@ def _render_tab(table: str, period: str, config: dict) -> None:
                 target = map_dir / spec.filename
                 try:
                     target.write_bytes(uploaded.getbuffer())
-                    st.toast(f"Saved {spec.filename}", icon="✓")
+                    st.toast(f"Saved {spec.filename}", icon="✅")
                     st.rerun()
                 except OSError as exc:
                     st.error(f"Save failed: {exc}")

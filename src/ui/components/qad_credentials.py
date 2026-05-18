@@ -97,7 +97,10 @@ def render_qad_credentials_form(
 
     if cancelled:
         st.session_state.pop(f"{form_key}__totp", None)
-        return None
+        st.session_state.pop(f"{form_key}__password", None)
+        # st.rerun() from inside an @st.dialog body is the documented way to
+        # dismiss the modal. Just returning None leaves it open.
+        st.rerun()
 
     if not submitted:
         return None

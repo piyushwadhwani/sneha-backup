@@ -519,74 +519,84 @@ def run_sqlmesh_transform(
 
     ctx = sqlmesh.Context(paths=str(SQLMESH_PROJECT_DIR), config=sm_config)
 
-    # First-run bootstrap: if the prod environment doesn't have these models
-    # yet, an initial plan without start/end is required to register them.
-    # Subsequent runs use restate_models to force a per-period rebuild.
     try:
-        prod_env = ctx.state_sync.get_environment("prod")
-    except Exception:
-        prod_env = None
-    if prod_env is None:
-        logger.info("ctx.plan: initial bootstrap (no restatement) to register models")
-        ctx.plan(no_prompts=True, auto_apply=True)
+        # First-run bootstrap: if the prod environment doesn't have these models
+        # yet, an initial plan without start/end is required to register them.
+        # Subsequent runs use restate_models to force a per-period rebuild.
+        try:
+            prod_env = ctx.state_sync.get_environment("prod")
+        except Exception:
+            prod_env = None
+        if prod_env is None:
+            logger.info("ctx.plan: initial bootstrap (no restatement) to register models")
+            ctx.plan(no_prompts=True, auto_apply=True)
 
-    if dry_run:
-        logger.info("dry_run=True: invoking ctx.plan(no_auto_apply, no_prompts)")
-        plan = ctx.plan(
-            no_prompts=True,
-            no_auto_apply=True,
-        )
-        result.rows_inserted["dry_run_plan_repr"] = 0  # placeholder
-        return result
+        if dry_run:
+            logger.info("dry_run=True: invoking ctx.plan(no_auto_apply, no_prompts)")
+            plan = ctx.plan(
+                no_prompts=True,
+                no_auto_apply=True,
+            )
+            result.rows_inserted["dry_run_plan_repr"] = 0  # placeholder
+            return result
 
-    # 3a. Plan + apply for per-period marts (fact_revenue, fact_backlog, fact_gl).
-    # `restate_models` forces SQLMesh to rebuild these models over [start, end]
-    # even if the snapshot looks unchanged - the right semantics for per-period
-    # loads that just received fresh raw_* data.
-    logger.info("ctx.plan: restate %s for period=%s", _PER_PERIOD_MARTS, period)
-    ctx.plan(
-        restate_models=list(_PER_PERIOD_MARTS),
-        no_prompts=True,
-        auto_apply=True,
-        start=_period_to_date(period),
-        end=_period_to_date(period),
-    )
-
-    # 3b. Plan + apply fact_revenue_adjusted - one restate per affected period.
-    # SQLMesh's INCREMENTAL_BY_TIME_RANGE treats `end` as inclusive in days,
-    # but with per-month period_start dates a multi-period restate easily
-    # misses intervals.  Restating one period at a time keeps the contract
-    # explicit and matches the per-period rebuild semantics from Phase 3.
-    for p in affected:
-        p_ds = _period_to_date(p)
-        logger.info(
-            "ctx.plan: restate %s for period=%s (start=end=%s)",
-            _ADJUSTED_MART, p, p_ds,
-        )
+        # 3a. Plan + apply for per-period marts (fact_revenue, fact_backlog, fact_gl).
+        # `restate_models` forces SQLMesh to rebuild these models over [start, end]
+        # even if the snapshot looks unchanged - the right semantics for per-period
+        # loads that just received fresh raw_* data.
+        logger.info("ctx.plan: restate %s for period=%s", _PER_PERIOD_MARTS, period)
         ctx.plan(
-            restate_models=[_ADJUSTED_MART],
+            restate_models=list(_PER_PERIOD_MARTS),
             no_prompts=True,
             auto_apply=True,
-            start=p_ds,
-            end=p_ds,
+            start=_period_to_date(period),
+            end=_period_to_date(period),
         )
 
-    # 3c. Validation marts (Phase 9): restate for the current @period only.
-    # These are INCREMENTAL_BY_TIME_RANGE keyed by period_start and read raw_*
-    # tables registered above, which only carry the current load's rows.  We
-    # do not restate prior periods because raw_* is not back-filled.
-    period_ds = _period_to_date(period)
-    logger.info(
-        "ctx.plan: restate validation marts %s for period=%s",
-        list(_VALIDATION_MARTS), period,
-    )
-    ctx.plan(
-        restate_models=list(_VALIDATION_MARTS),
-        no_prompts=True,
-        auto_apply=True,
-        start=period_ds,
-        end=period_ds,
-    )
+        # 3b. Plan + apply fact_revenue_adjusted - one restate per affected period.
+        # SQLMesh's INCREMENTAL_BY_TIME_RANGE treats `end` as inclusive in days,
+        # but with per-month period_start dates a multi-period restate easily
+        # misses intervals.  Restating one period at a time keeps the contract
+        # explicit and matches the per-period rebuild semantics from Phase 3.
+        for p in affected:
+            p_ds = _period_to_date(p)
+            logger.info(
+                "ctx.plan: restate %s for period=%s (start=end=%s)",
+                _ADJUSTED_MART, p, p_ds,
+            )
+            ctx.plan(
+                restate_models=[_ADJUSTED_MART],
+                no_prompts=True,
+                auto_apply=True,
+                start=p_ds,
+                end=p_ds,
+            )
+
+        # 3c. Validation marts (Phase 9): restate for the current @period only.
+        # These are INCREMENTAL_BY_TIME_RANGE keyed by period_start and read raw_*
+        # tables registered above, which only carry the current load's rows.  We
+        # do not restate prior periods because raw_* is not back-filled.
+        period_ds = _period_to_date(period)
+        logger.info(
+            "ctx.plan: restate validation marts %s for period=%s",
+            list(_VALIDATION_MARTS), period,
+        )
+        ctx.plan(
+            restate_models=list(_VALIDATION_MARTS),
+            no_prompts=True,
+            auto_apply=True,
+            start=period_ds,
+            end=period_ds,
+        )
+    finally:
+        # Release SQLMesh's connection to the warehouse so the row-count audit
+        # block below — and any subsequent read-only UI reads — do not collide.
+        # DuckDB disallows mixing read_only/read_write on the same DB file when
+        # there are existing connections with a different configuration.
+        try:
+            ctx.close()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 4. Row-count audit + audit_run + control_period

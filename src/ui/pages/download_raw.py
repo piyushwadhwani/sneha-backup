@@ -259,8 +259,18 @@ def render() -> None:
             st.rerun()
 
     # If the dialog deposited a request before this rerun, drain it.
-    pending = st.session_state.pop("__pending_qad_download__", None)
+    # Two-phase: the first render after dismissal just clears the modal
+    # (st.rerun closes it but the *next* render is when the page actually
+    # paints without the modal). Only on the second render do we kick off
+    # the long, blocking Playwright session — otherwise the modal stays
+    # visually overlaid on the page until download completes.
+    pending = st.session_state.get("__pending_qad_download__")
     if pending and pending.get("period") == period:
+        if not st.session_state.get("__qad_download_armed__"):
+            st.session_state["__qad_download_armed__"] = True
+            st.rerun()
+        st.session_state.pop("__qad_download_armed__", None)
+        st.session_state.pop("__pending_qad_download__", None)
         _run_qad_download(
             pending["period"],
             config,
@@ -297,7 +307,7 @@ def render() -> None:
                 target = raw_dir / u.name
                 try:
                     target.write_bytes(u.getbuffer())
-                    st.toast(f"Saved {u.name}", icon="✓")
+                    st.toast(f"Saved {u.name}", icon="✅")
                 except OSError as exc:
                     st.error(f"Save failed for {u.name}: {exc}")
             st.rerun()
