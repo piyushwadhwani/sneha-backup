@@ -55,6 +55,16 @@ _magics_stub = types.ModuleType("sqlmesh.magics")
 _magics_stub.__file__ = "<stub>"
 sys.modules.setdefault("sqlmesh.magics", _magics_stub)
 
+# Python 3.14 removed `ast.Str` (deprecated since 3.8) but SQLMesh 0.234's
+# `normalize_source()` still checks `isinstance(node, ast.Str)` when stripping
+# function docstrings during macro serialization.  We re-alias `ast.Str` to
+# `ast.Constant` (the modern replacement) so the isinstance check returns
+# True for string constants in macro source.  Safe no-op on older Pythons
+# that already define ast.Str.
+import ast as _ast
+if not hasattr(_ast, "Str"):
+    _ast.Str = _ast.Constant  # type: ignore[attr-defined]
+
 from src import warehouse
 from src.config import PipelineConfig, load_config
 from src.prepare_data import prepare as prepare_data
@@ -78,6 +88,16 @@ _PER_PERIOD_MARTS: tuple[str, ...] = (
     "main.fact_gl",
 )
 _ADJUSTED_MART = "main.fact_revenue_adjusted"
+
+# Phase 9: validation marts.  These are INCREMENTAL_BY_TIME_RANGE on period_start,
+# restated alongside the per-period marts so the warehouse always reflects the
+# current load.  Mart views (curated_revenue, curated_revenue_monthly,
+# curated_revenue_ytd, mart_customer_con_*, ytd_revenue_by_*) are not listed
+# here because they are VIEWs and re-resolve lazily on each SELECT.
+_VALIDATION_MARTS: tuple[str, ...] = (
+    "main.validation_excluded_bill_to_revenue",
+    "main.validation_missing_item_group_mapping",
+)
 
 
 # Non-SCD reference lookup files under mappings/current/.  Registered as
@@ -311,6 +331,16 @@ def _period_to_date(period: str) -> str:
     return f"{period}-01"
 
 
+def _ytd_start_for(period: str) -> str:
+    """'YYYY-MM' -> 'YYYY-01' (January of the same fiscal year).
+
+    The YTD window is January-of-year through @period inclusive.  This matches
+    the legacy @ytd_start_yyyymm() macro behaviour from origin/main.
+    """
+    year = period.split("-", 1)[0]
+    return f"{year}-01"
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -421,6 +451,7 @@ def run_sqlmesh_transform(
         connection=DuckDBConnectionConfig(database=str(WAREHOUSE_DUCKDB)),
         state_connection=DuckDBConnectionConfig(database=str(SQLMESH_STATE_DUCKDB)),
     )
+    ytd_start = _ytd_start_for(period)
     sm_config = SMConfig(
         project="reporting_automation",
         gateways={"default": gateway},
@@ -430,6 +461,10 @@ def run_sqlmesh_transform(
             "period":        period,
             "period_yyyymm": int(period.replace("-", "")),
             "period_start":  _period_to_date(period),
+            # Phase 9: YTD anchor used by curated_revenue_monthly,
+            # curated_revenue_ytd, and the @ytd_start_yyyymm() macro.
+            # Defaults to January of @period's fiscal year.
+            "ytd_start":     ytd_start,
         },
     )
 
@@ -493,6 +528,23 @@ def run_sqlmesh_transform(
             start=p_ds,
             end=p_ds,
         )
+
+    # 3c. Validation marts (Phase 9): restate for the current @period only.
+    # These are INCREMENTAL_BY_TIME_RANGE keyed by period_start and read raw_*
+    # tables registered above, which only carry the current load's rows.  We
+    # do not restate prior periods because raw_* is not back-filled.
+    period_ds = _period_to_date(period)
+    logger.info(
+        "ctx.plan: restate validation marts %s for period=%s",
+        list(_VALIDATION_MARTS), period,
+    )
+    ctx.plan(
+        restate_models=list(_VALIDATION_MARTS),
+        no_prompts=True,
+        auto_apply=True,
+        start=period_ds,
+        end=period_ds,
+    )
 
     # ------------------------------------------------------------------
     # 4. Row-count audit + audit_run + control_period

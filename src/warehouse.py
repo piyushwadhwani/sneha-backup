@@ -378,6 +378,41 @@ _DIM_CUST_TYPE_MAPPING_COLUMNS: list[tuple[str, str]] = [
 
 
 # ---------------------------------------------------------------------------
+# Validation tables (Phase 9) — emitted by SQLMesh validation_* models.
+# Documented here so the schema is discoverable, but SQLMesh's plan/apply
+# CREATEs them on first load (the same pattern as fact_revenue et al.).
+# Page 5 (Validation UI) can read these to surface "what looks wrong".
+# ---------------------------------------------------------------------------
+
+# Source: src/sqlmesh_project/models/validation/validation_excluded_bill_to_revenue.sql
+_VALIDATION_EXCLUDED_BILL_TO_COLUMNS: list[tuple[str, str]] = [
+    ("report_period",        "VARCHAR NOT NULL"),
+    ("period_start",         "DATE"),
+    ("inv_yyyymm",           "INTEGER"),
+    ("sales_order",          "VARCHAR"),
+    ("invoice_number",       "VARCHAR"),
+    ("bill_to",              "VARCHAR"),
+    ("customer_name",        "VARCHAR"),
+    ("ext_inv_val_usd",      "DOUBLE"),
+    ("source",               "VARCHAR"),
+    ("source_file",          "VARCHAR"),
+    ("exclude_rule_domain",  "VARCHAR"),
+]
+
+# Source: src/sqlmesh_project/models/validation/validation_missing_item_group_mapping.sql
+_VALIDATION_MISSING_ITEM_GROUP_COLUMNS: list[tuple[str, str]] = [
+    ("report_period",        "VARCHAR NOT NULL"),
+    ("period_start",         "DATE"),
+    ("domain",               "VARCHAR"),
+    ("source_file",          "VARCHAR"),
+    ("missing_map_pc",       "VARCHAR"),
+    ("original_pc",          "VARCHAR"),
+    ("original_pg",          "VARCHAR"),
+    ("row_count",            "BIGINT"),
+]
+
+
+# ---------------------------------------------------------------------------
 # Control / audit tables
 # ---------------------------------------------------------------------------
 
@@ -451,6 +486,13 @@ def _all_table_ddl() -> list[tuple[str, str]]:
         ("dim_item_group_mapping",  _columns_ddl("dim_item_group_mapping", _DIM_ITEM_GROUP_MAPPING_COLUMNS)),
         ("dim_billto_exclude",      _columns_ddl("dim_billto_exclude", _DIM_BILLTO_EXCLUDE_COLUMNS)),
         ("dim_cust_type_mapping",   _columns_ddl("dim_cust_type_mapping", _DIM_CUST_TYPE_MAPPING_COLUMNS)),
+        # Phase 9 validation tables (validation_excluded_bill_to_revenue,
+        # validation_missing_item_group_mapping) are NOT pre-created here.
+        # They are owned by SQLMesh — see
+        # src/sqlmesh_project/models/validation/*.sql.  SQLMesh's plan/apply
+        # CREATEs them on first load.  The expected columns are documented
+        # in _VALIDATION_EXCLUDED_BILL_TO_COLUMNS and
+        # _VALIDATION_MISSING_ITEM_GROUP_COLUMNS above for reference.
         ("control_period",          _CONTROL_PERIOD_DDL),
         ("audit_run",               _AUDIT_RUN_DDL),
     ]
