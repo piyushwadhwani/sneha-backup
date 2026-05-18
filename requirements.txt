@@ -10,5 +10,6 @@ fastexcel
 xlsxwriter
 sqlmesh[lsp]
 sqlmesh[web]
-streamlit>=1.35.0
+streamlit>=1.36
 nicegui>=1.4
+plotly>=5.18

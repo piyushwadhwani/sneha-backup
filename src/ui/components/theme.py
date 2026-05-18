@@ -1,16 +1,15 @@
-"""Design tokens shared by the Period Operations / Dashboard UI.
+"""Design tokens + format helpers.
 
-Single source of truth for the visual language. Components in this package
-import PALETTE / STATUS_COLORS rather than hard-coding hex values, so a
-palette tweak propagates everywhere.
-
-No external CSS file: we lean on Streamlit's default sans font and inline
-styles where colour is needed.
+Phase 6: all inline-style emission has moved to ``components.styles`` (single
+global CSS block). This module is now palette + small format helpers only —
+imported by pages that need consistent number / money / period formatting.
 """
 from __future__ import annotations
 
 # ---------------------------------------------------------------------------
-# Core palette
+# Core palette — kept for backward-compat and rare programmatic colour needs
+# (e.g. building a small Plotly chart). Pages should NOT use these to emit
+# inline styles — all chrome lives in ``styles.py``.
 # ---------------------------------------------------------------------------
 PALETTE: dict[str, str] = {
     "primary":     "#2563eb",
@@ -21,6 +20,8 @@ PALETTE: dict[str, str] = {
     "green_bg":    "#d1fae5",
     "red":         "#dc2626",
     "red_bg":      "#fee2e2",
+    "violet":      "#7c3aed",
+    "violet_bg":   "#ede9fe",
     "gray_text":   "#6b7280",
     "gray_dark":   "#374151",
     "gray_bg":     "#f9fafb",
@@ -28,8 +29,6 @@ PALETTE: dict[str, str] = {
     "white":       "#ffffff",
 }
 
-# Period lifecycle status colours — apply consistently everywhere a status
-# is shown (pills, banners, audit, table).
 STATUS_COLORS: dict[str, str] = {
     "EMPTY": PALETTE["gray_text"],
     "DRAFT": PALETTE["amber"],
@@ -42,13 +41,24 @@ STATUS_BG: dict[str, str] = {
     "FINAL": PALETTE["green_bg"],
 }
 
+
 # ---------------------------------------------------------------------------
-# Type scale — two sizes only.  Keep restraint.
+# Format helpers
 # ---------------------------------------------------------------------------
-TYPE_KPI_NUMBER = "font-size:1.75rem;font-weight:600;line-height:1.1"
-TYPE_KPI_LABEL  = "font-size:0.78rem;color:#6b7280;text-transform:uppercase;letter-spacing:0.04em"
-TYPE_BODY       = "font-size:0.92rem;color:#374151"
-TYPE_MUTED      = "font-size:0.80rem;color:#6b7280"
+
+_MONTH_NAMES = [
+    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+
+def format_period_short(period: str) -> str:
+    """Convert 'YYYY-MM' to e.g. 'Apr 2026'. Pass-through on parse failure."""
+    try:
+        y, m = period.split("-")
+        return f"{_MONTH_NAMES[int(m)]} {y}"
+    except Exception:
+        return period
 
 
 def compact_int(n: int | float) -> str:

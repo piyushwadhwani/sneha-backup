@@ -1,28 +1,26 @@
-"""Reusable Streamlit UI components.
+"""Reusable Streamlit UI components — class-based HTML only.
 
-Exports a small library of presentational helpers shared across pages:
-    - ``status_pill``      — DRAFT/FINAL/EMPTY rendered as a coloured pill
-    - ``kpi_card``         — single big-number card with optional delta
-    - ``kpi_row``          — convenience wrapper rendering KPIs in a row
-    - ``period_card``      — compact tile for the Period Operations strip
-    - ``status_banner``    — full-width status bar at the top of the page
-    - ``PALETTE``          — design-token palette
-    - ``STATUS_COLORS``    — status -> hex map
+All visual chrome (pills / cards / banners / titles) emits HTML through
+``st.html`` using the classes defined in :mod:`components.styles`. The page
+modules must NOT use ``unsafe_allow_html=True`` anywhere.
 """
 from __future__ import annotations
 
 from .kpi_card import kpi_card, kpi_row
-from .period_card import format_period_short, period_card
+from .section_title import page_title, section_title
 from .status_banner import status_banner
-from .status_pill import status_pill
+from .status_pill import status_pill, status_pill_html
+from .styles import inject_global_styles
 from .theme import (
     PALETTE,
     STATUS_BG,
     STATUS_COLORS,
     compact_int,
     compact_money,
+    format_period_short,
     pct_delta,
 )
+from .top_bar import render_top_bar
 
 __all__ = [
     "PALETTE",
@@ -31,10 +29,14 @@ __all__ = [
     "compact_int",
     "compact_money",
     "format_period_short",
+    "inject_global_styles",
     "kpi_card",
     "kpi_row",
+    "page_title",
     "pct_delta",
-    "period_card",
+    "render_top_bar",
+    "section_title",
     "status_banner",
     "status_pill",
+    "status_pill_html",
 ]

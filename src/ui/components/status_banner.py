@@ -1,41 +1,37 @@
-"""Status banner — single prose line communicating the period state.
+"""Status banner — single prose line tinted by lifecycle status.
 
-This is the ONE place we allow narrative copy in the main flow. Everywhere
-else we lean on pills, KPIs, and labelled buttons.
+Class-based HTML emitted via ``st.html``. No inline styles.
 """
 from __future__ import annotations
 
+import html as _html
+
 import streamlit as st
 
-from .theme import PALETTE, STATUS_BG, STATUS_COLORS
+
+_KIND_CLASSES = {
+    "empty": "status-banner--empty",
+    "draft": "status-banner--draft",
+    "final": "status-banner--final",
+    "info":  "status-banner--info",
+    "warn":  "status-banner--warn",
+    "err":   "status-banner--err",
+}
 
 
 def status_banner(status: str, message: str) -> None:
-    """Render a full-width status banner tinted by lifecycle status.
+    """Render a full-width banner.
 
     Args:
-        status: 'EMPTY' | 'DRAFT' | 'FINAL'
+        status: 'EMPTY' | 'DRAFT' | 'FINAL' | 'INFO' | 'WARN' | 'ERR'.
         message: the prose copy after the status word.
     """
     label = (status or "EMPTY").upper()
-    fg = STATUS_COLORS.get(label, PALETTE["gray_text"])
-    bg = STATUS_BG.get(label, PALETTE["gray_bg"])
-
-    st.markdown(
-        f"""
-        <div role="status" style="
-            background:{bg};
-            border-left:4px solid {fg};
-            color:#111827;
-            padding:12px 16px;
-            border-radius:6px;
-            margin:6px 0 12px 0;
-            font-size:0.94rem;
-        ">
-          <strong style="color:{fg};letter-spacing:0.02em">{label}</strong>
-          <span style="margin:0 8px;color:#9ca3af">&middot;</span>
-          <span>{message}</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    css_modifier = _KIND_CLASSES.get(label.lower(), "status-banner--info")
+    st.html(
+        f'<div class="status-banner {css_modifier}" role="status">'
+        f'<span class="status-banner__label">{_html.escape(label)}</span>'
+        f'<span class="status-banner__sep">&middot;</span>'
+        f'<span>{_html.escape(message)}</span>'
+        f'</div>'
     )
