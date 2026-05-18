@@ -36,11 +36,117 @@ if not any(isinstance(h, logging.StreamHandler) for h in _PKG_LOGGER.handlers):
 _step_last_time: float = 0.0
 
 
-# Phase 7 / database-transformation note:
-#   The previous in-process GUI credentials prompt has been removed.
-#   Credentials (password + TOTP) are now passed in by the caller — typically
-#   the Streamlit UI on Page 1 (Download Raw Data) or the CLI in src.download.
-#   QADDownloader / QADReportDownloader NEVER prompt the user directly.
+def _prompt_credentials_gui(
+    password_env: str,
+    token_env: str = "QAD_AUTHENTICATOR_TOKEN",
+) -> tuple[str | None, str]:
+    """
+    Show a Tkinter dialog for QAD credentials.
+
+    Returns (password_override_or_None, totp_token).
+    password_override is None when the user left the field blank and the env var is already set.
+    Raises QADLoginError if the user cancels.
+
+    If ``QAD_AUTHENTICATOR_TOKEN`` is set in the environment, the TOTP entry
+    field is pre-filled with that value so the user can review and click OK
+    without re-typing.  (Useful for development loops; in production the
+    Streamlit UI passes credentials directly and Tkinter is bypassed.)
+    """
+    import tkinter as tk
+    from tkinter import messagebox
+
+    env_password_set = bool(os.environ.get(password_env, "").strip())
+    env_token = os.environ.get(token_env, "").strip()
+    result: dict[str, object] = {"password": None, "token": None, "cancelled": False}
+
+    root = tk.Tk()
+    root.title("QAD Login")
+    root.resizable(False, False)
+    root.lift()
+    root.attributes("-topmost", True)
+
+    pad = {"padx": 10, "pady": 4}
+
+    tk.Label(root, text="Password:", anchor="e").grid(row=0, column=0, sticky="e", **pad)
+    password_var = tk.StringVar()
+    tk.Entry(root, textvariable=password_var, show="*", width=32).grid(row=0, column=1, sticky="w", **pad)
+
+    if env_password_set:
+        pw_hint = f"Leave blank to use {password_env}"
+        pw_hint_color = "grey"
+    else:
+        pw_hint = f"{password_env} not set — password required"
+        pw_hint_color = "#c0392b"
+    tk.Label(root, text=pw_hint, fg=pw_hint_color, font=("TkDefaultFont", 8)).grid(
+        row=1, column=1, sticky="w", padx=10, pady=(0, 6)
+    )
+
+    tk.Label(root, text="Authenticator Token:", anchor="e").grid(row=2, column=0, sticky="e", **pad)
+    token_var = tk.StringVar(value=env_token)
+    token_entry = tk.Entry(root, textvariable=token_var, width=32)
+    token_entry.grid(row=2, column=1, sticky="w", **pad)
+    if env_token:
+        tok_hint = f"Pre-filled from {token_env}"
+        tok_hint_color = "grey"
+    else:
+        tok_hint = "Required"
+        tok_hint_color = "#c0392b"
+    tk.Label(root, text=tok_hint, fg=tok_hint_color, font=("TkDefaultFont", 8)).grid(
+        row=3, column=1, sticky="w", padx=10, pady=(0, 8)
+    )
+
+    btn_frame = tk.Frame(root)
+    btn_frame.grid(row=4, column=0, columnspan=2, pady=(4, 12))
+
+    ok_btn = tk.Button(btn_frame, text="OK", width=10, state="disabled")
+    ok_btn.pack(side="left", padx=8)
+    tk.Button(btn_frame, text="Cancel", width=10, command=lambda: _on_cancel()).pack(side="left", padx=8)
+
+    def _on_token_change(*_: object) -> None:
+        ok_btn.config(state="normal" if token_var.get().strip() else "disabled")
+
+    token_var.trace_add("write", _on_token_change)
+    # If we pre-filled from the env var, enable OK right away.
+    _on_token_change()
+
+    def _on_ok() -> None:
+        password = password_var.get().strip() or None
+        token = token_var.get().strip()
+        if not token:
+            messagebox.showerror("Required", "Authenticator token is required.", parent=root)
+            return
+        if not env_password_set and not password:
+            messagebox.showerror(
+                "Required",
+                f"Password is required — {password_env} is not set.",
+                parent=root,
+            )
+            return
+        result["password"] = password
+        result["token"] = token
+        root.destroy()
+
+    def _on_cancel() -> None:
+        result["cancelled"] = True
+        root.destroy()
+
+    ok_btn.config(command=_on_ok)
+    root.protocol("WM_DELETE_WINDOW", _on_cancel)
+    root.bind("<Return>", lambda _: _on_ok())
+    root.bind("<Escape>", lambda _: _on_cancel())
+
+    root.update_idletasks()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+    root.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+
+    token_entry.focus_set()
+    root.mainloop()
+
+    if result["cancelled"]:
+        raise QADLoginError("QAD login cancelled by user.")
+
+    return result["password"], str(result["token"])
 
 
 def _step(msg: str) -> None:
@@ -652,17 +758,38 @@ class QADDownloader(BaseDownloader):
         reference = configs[0]
         runner = cls(reference)
 
-        creds = credentials or {}
-        password_override = (creds.get("password") or "").strip() or None
-        token = (creds.get("totp") or "").strip()
-        if not token:
+        from src.downloaders.qad.settings import resolve_password_env
+        password_env = resolve_password_env(
+            config_password_env=reference.password_env,
+            qad_settings=qad_settings,
+        )
+
+        # Credentials decision tree:
+        #   1. If the caller passed a credentials dict (Streamlit UI, CLI
+        #      fast-path), use it verbatim.
+        #   2. Else check QAD_PASSWORD and QAD_AUTHENTICATOR_TOKEN env vars.
+        #      If BOTH are set, use them directly (unattended runs).
+        #   3. Otherwise pop the Tkinter dialog — pre-filled from whichever
+        #      env var IS set.
+        creds_dict = credentials
+        if creds_dict is None:
+            pw_env = os.environ.get(password_env, "").strip()
+            token_env = os.environ.get("QAD_AUTHENTICATOR_TOKEN", "").strip()
+            if pw_env and token_env:
+                creds_dict = {"password": pw_env, "totp": token_env}
+            else:
+                pwd, totp = _prompt_credentials_gui(password_env)
+                creds_dict = {"password": pwd or "", "totp": totp}
+
+        if not (creds_dict.get("totp") or "").strip():
             err = (
                 "QAD download requires a one-time TOTP code in credentials['totp']. "
                 "The caller (UI or CLI) must collect this before calling download_many()."
             )
             return [cls._failed_result(cfg, time.time(), err) for cfg in configs]
-        runner._password_override = password_override
-        runner._app_token = token
+
+        runner._password_override = (creds_dict.get("password") or "").strip() or None
+        runner._app_token = (creds_dict.get("totp") or "").strip()
 
         _step(f"Starting QAD batch download for {len(configs)} file(s).")
         LOGGER.info("Starting QAD batch download for %s files.", len(configs))

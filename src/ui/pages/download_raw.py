@@ -315,15 +315,34 @@ def render() -> None:
             )
             st.caption("No QAD sources enabled in settings.")
         else:
+            env_totp_set = bool(os.environ.get("QAD_AUTHENTICATOR_TOKEN", "").strip())
             if st.button(
                 "Download from QAD",
                 use_container_width=True,
                 key="dr_qad_btn",
                 type="primary",
             ):
-                _qad_credentials_dialog(period, config, None)
+                # Fast-path: if BOTH env vars are set, skip the modal entirely
+                # so unattended/dev loops don't keep popping a dialog.  We
+                # still pass the credentials dict to ensure Tkinter is never
+                # invoked from a Streamlit context.
+                if env_pwd_set and env_totp_set:
+                    st.session_state["__pending_qad_download__"] = {
+                        "period":  period,
+                        "sources": None,
+                        "creds":   {
+                            "password": os.environ["QAD_PASSWORD"].strip(),
+                            "totp":     os.environ["QAD_AUTHENTICATOR_TOKEN"].strip(),
+                        },
+                    }
+                    st.rerun()
+                else:
+                    _qad_credentials_dialog(period, config, None)
 
-            if env_pwd_set:
+            if env_pwd_set and env_totp_set:
+                st.caption("QAD_PASSWORD and QAD_AUTHENTICATOR_TOKEN env vars "
+                           "detected — credentials dialog will be skipped.")
+            elif env_pwd_set:
                 st.caption("QAD_PASSWORD env var detected — leave the "
                            "password field blank to use it.")
             else:
@@ -351,7 +370,17 @@ def render() -> None:
                 key=f"dr_rd_go_{period}",
                 disabled=not chosen,
             ):
-                _qad_credentials_dialog(period, config, [chosen])
+                env_pwd = os.environ.get("QAD_PASSWORD", "").strip()
+                env_totp = os.environ.get("QAD_AUTHENTICATOR_TOKEN", "").strip()
+                if env_pwd and env_totp:
+                    st.session_state["__pending_qad_download__"] = {
+                        "period":  period,
+                        "sources": [chosen],
+                        "creds":   {"password": env_pwd, "totp": env_totp},
+                    }
+                    st.rerun()
+                else:
+                    _qad_credentials_dialog(period, config, [chosen])
 
     section_title("Download History")
     _render_history(raw_dir)

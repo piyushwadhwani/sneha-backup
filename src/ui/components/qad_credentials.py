@@ -17,6 +17,7 @@ import streamlit as st
 
 
 _PASSWORD_ENV = "QAD_PASSWORD"
+_TOTP_ENV = "QAD_AUTHENTICATOR_TOKEN"
 
 
 def render_qad_credentials_form(
@@ -41,6 +42,7 @@ def render_qad_credentials_form(
     """
     env_pwd = os.environ.get(_PASSWORD_ENV, "").strip()
     env_present = bool(env_pwd)
+    env_totp = os.environ.get(_TOTP_ENV, "").strip()
 
     st.markdown(f"**{title}**")
     if env_present:
@@ -60,9 +62,9 @@ def render_qad_credentials_form(
         password = st.text_input(
             "Password",
             type="password",
-            value="",
+            value=env_pwd,
             help=(
-                f"Leave blank to use {_PASSWORD_ENV}."
+                f"Pre-filled from {_PASSWORD_ENV}."
                 if env_present
                 else "Required — not persisted."
             ),
@@ -70,9 +72,13 @@ def render_qad_credentials_form(
         )
         totp = st.text_input(
             "TOTP code",
-            value="",
+            value=env_totp,
             max_chars=12,
-            help="One-time code from your authenticator app.",
+            help=(
+                f"Pre-filled from {_TOTP_ENV}."
+                if env_totp
+                else "One-time code from your authenticator app."
+            ),
             key=f"{form_key}__totp",
         )
 
