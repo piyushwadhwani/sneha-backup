@@ -1,0 +1,40 @@
+project: reporting_automation
+
+# ---------------------------------------------------------------------------
+# Default gateway: the warehouse DuckDB. All models materialise here.
+# At runtime, src/run_sqlmesh.py builds a python Config object that overrides
+# both database paths to absolute paths anchored at the repo root.
+# ---------------------------------------------------------------------------
+gateways:
+  default:
+    connection:
+      type: duckdb
+      database: ../../data/warehouse.duckdb
+    state_connection:
+      type: duckdb
+      database: ../../data/sqlmesh_state.duckdb
+
+default_gateway: default
+
+# ---------------------------------------------------------------------------
+# Model-level defaults.
+# Marts materialise into the 'main' schema so model names match warehouse
+# table names exactly (fact_revenue, fact_revenue_adjusted, fact_backlog, fact_gl).
+# ---------------------------------------------------------------------------
+model_defaults:
+  dialect: duckdb
+  kind: FULL
+  start: "2020-01-01"
+
+default_target_environment: prod
+
+# ---------------------------------------------------------------------------
+# Variables - overridden per plan() call by src/run_sqlmesh.py.
+#   period:        canonical reporting period 'YYYY-MM' for the current load
+#   period_yyyymm: same as INTEGER YYYYMM (e.g. 202604)
+#   period_start:  same as DATE  (e.g. 2026-04-01) - used by INCREMENTAL_BY_TIME_RANGE
+# ---------------------------------------------------------------------------
+variables:
+  period: "2026-04"
+  period_yyyymm: 202604
+  period_start: "2026-04-01"

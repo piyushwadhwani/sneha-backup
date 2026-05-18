@@ -430,13 +430,18 @@ def _columns_ddl(name: str, columns: list[tuple[str, str]]) -> str:
 
 
 # Ordered (name, ddl) pairs — init_schema runs them in this sequence.
+#
+# Phase 8 note: the four core fact tables (fact_revenue, fact_revenue_adjusted,
+# fact_backlog, fact_gl) are now owned by SQLMesh (src/sqlmesh_project/models/marts/).
+# We do NOT pre-create them here; SQLMesh's plan/apply will CREATE them on first
+# load.  The column lists above (_FACT_*_COLUMNS) are kept as documentation
+# of the expected schema and are referenced by src/adjusted.py.
+#
+# Tables we still own (DDL'd here): fact_misship_ledger, all dim_*, control_period,
+# audit_run.  These are populated by the orchestrator directly (SCD diffs,
+# audit log) and are NOT SQLMesh-managed.
 def _all_table_ddl() -> list[tuple[str, str]]:
-    fact_revenue_adjusted_cols = _FACT_REVENUE_COLUMNS + _FACT_REVENUE_ADJUSTED_EXTRA
     return [
-        ("fact_revenue",            _columns_ddl("fact_revenue", _FACT_REVENUE_COLUMNS)),
-        ("fact_revenue_adjusted",   _columns_ddl("fact_revenue_adjusted", fact_revenue_adjusted_cols)),
-        ("fact_backlog",            _columns_ddl("fact_backlog", _FACT_BACKLOG_COLUMNS)),
-        ("fact_gl",                 _columns_ddl("fact_gl", _FACT_GL_COLUMNS)),
         ("fact_misship_ledger",     _columns_ddl("fact_misship_ledger", _FACT_MISSHIP_LEDGER_COLUMNS)),
         ("dim_customer_mapping",    _columns_ddl("dim_customer_mapping", _DIM_CUSTOMER_MAPPING_COLUMNS)),
         ("dim_item_mapping",        _columns_ddl("dim_item_mapping", _DIM_ITEM_MAPPING_COLUMNS)),

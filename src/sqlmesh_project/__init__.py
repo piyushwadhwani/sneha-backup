@@ -1,0 +1,1 @@
+"""SQLMesh reporting automation project."""
