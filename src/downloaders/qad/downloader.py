@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import sys
+from contextlib import contextmanager
 from collections import OrderedDict
 from datetime import date
 import logging
@@ -34,6 +37,29 @@ if not any(isinstance(h, logging.StreamHandler) for h in _PKG_LOGGER.handlers):
 
 
 _step_last_time: float = 0.0
+
+
+@contextmanager
+def _proactor_loop_policy():
+    """Ensure new asyncio loops use ProactorEventLoop on Windows.
+
+    Why: Streamlit/tornado set WindowsSelectorEventLoopPolicy globally, but
+    Playwright's sync_api spawns a dispatcher thread that calls
+    asyncio.new_event_loop() — that loop inherits the current policy. A
+    SelectorEventLoop on Windows cannot do subprocess_exec, so launching
+    Chromium raises NotImplementedError. Swap to Proactor for the duration
+    of the Playwright call, then restore so the host loop is untouched.
+    """
+    if sys.platform != "win32":
+        yield
+        return
+    prev = asyncio.get_event_loop_policy()
+    if not isinstance(prev, asyncio.WindowsProactorEventLoopPolicy):
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    try:
+        yield
+    finally:
+        asyncio.set_event_loop_policy(prev)
 
 
 def _prompt_credentials_gui(
@@ -801,7 +827,7 @@ class QADDownloader(BaseDownloader):
         results: list[DownloadResult] = []
 
         try:
-            with sync_playwright() as playwright:
+            with _proactor_loop_policy(), sync_playwright() as playwright:
                 context, page, lock_path = runner._open_context(reference, qad_settings, playwright)
 
                 try:
