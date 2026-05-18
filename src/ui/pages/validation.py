@@ -1,185 +1,46 @@
 """Page 5 — Validation.
 
-Pure-read SQL checks against the warehouse. No new schemas. Results are
-classified into PASS / WARN / FAIL by row count.
+Pure-read SQL checks against the warehouse. Results are classified into
+PASS / WARN / FAIL by row count, and a per-check drill-down panel reveals
+up to 50 failing rows with a one-click "Export all failures to .xlsx".
+The check definitions live in `src.validation.checks` — this page is
+chrome only.
 """
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Callable
+from pathlib import Path
 
 import streamlit as st
 
 from src import warehouse
 from src.ui.components import (
-    compact_money,
-    format_period_short,
-    page_title,
     section_title,
-    status_pill,
-    status_pill_html,
 )
 from src.ui.services.page_helpers import (
+    PROJECT_ROOT,
     page_setup,
     require_period,
 )
+from src.validation import (
+    CHECKS,
+    CheckResult,
+    ValidationCheck,
+    export_failing_rows,
+    fetch_failing_rows,
+    run_check,
+)
+
+
+_DRILL_LIMIT = 50
 
 
 # ---------------------------------------------------------------------------
-# Validation check definitions — all read-only SELECTs against the warehouse
+# Control totals (unchanged from prior page)
 # ---------------------------------------------------------------------------
-
-def _check_missship_ledger(conn, period: str) -> dict:
-    bad = conn.execute(
-        "SELECT COUNT(*) FROM fact_misship_ledger "
-        " WHERE (origin_period = ? OR deferred_to_period = ?) "
-        "   AND (invoice_number IS NULL OR invoice_number = '' "
-        "        OR deferred_to_period IS NULL "
-        "        OR origin_period IS NULL)",
-        [period, period],
-    ).fetchone()[0]
-    total = conn.execute(
-        "SELECT COUNT(*) FROM fact_misship_ledger "
-        " WHERE origin_period = ? OR deferred_to_period = ?",
-        [period, period],
-    ).fetchone()[0]
-    return {
-        "label":   "MissShip ledger validation",
-        "result":  "FAIL" if bad else "PASS",
-        "detail":  f"{bad:,} malformed of {total:,} ledger rows touching {period}",
-    }
-
-
-def _check_mapping_completeness(conn, period: str) -> dict:
-    open_counts = {}
-    for table in ("dim_customer_mapping", "dim_item_mapping",
-                  "dim_account_mapping", "dim_item_group_mapping",
-                  "dim_cust_type_mapping", "dim_billto_exclude",
-                  "dim_item_cost"):
-        try:
-            open_counts[table] = conn.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE valid_to_period IS NULL"
-            ).fetchone()[0]
-        except Exception:
-            open_counts[table] = -1
-    empty = [t for t, n in open_counts.items() if n == 0]
-    return {
-        "label":  "Mapping completeness",
-        "result": "FAIL" if empty else "PASS",
-        "detail": (f"Empty: {', '.join(empty)}" if empty else
-                   f"All {len(open_counts)} dims have open rows."),
-    }
-
-
-def _check_missing_customer_mapping(conn, period: str) -> dict:
-    n = conn.execute(
-        "SELECT COUNT(DISTINCT r.bill_to) FROM fact_revenue r "
-        " LEFT JOIN dim_customer_mapping c "
-        "        ON c.customer_code = r.bill_to "
-        "       AND c.valid_to_period IS NULL "
-        " WHERE r.report_period = ? AND c.customer_code IS NULL "
-        "   AND r.bill_to IS NOT NULL AND r.bill_to <> ''",
-        [period],
-    ).fetchone()[0]
-    return {
-        "label":  "Missing customer mapping",
-        "result": "PASS" if n == 0 else ("WARN" if n < 50 else "FAIL"),
-        "detail": f"{n:,} bill_to values lack an open customer mapping",
-    }
-
-
-def _check_missing_item_mapping(conn, period: str) -> dict:
-    n = conn.execute(
-        "SELECT COUNT(DISTINCT r.item_number) FROM fact_revenue r "
-        " LEFT JOIN dim_item_mapping i "
-        "        ON i.item_code = r.item_number "
-        "       AND i.valid_to_period IS NULL "
-        " WHERE r.report_period = ? AND i.item_code IS NULL "
-        "   AND r.item_number IS NOT NULL AND r.item_number <> ''",
-        [period],
-    ).fetchone()[0]
-    return {
-        "label":  "Missing item mapping",
-        "result": "PASS" if n == 0 else ("WARN" if n < 50 else "FAIL"),
-        "detail": f"{n:,} item_number values lack an open item mapping",
-    }
-
-
-def _check_duplicate_invoices(conn, period: str) -> dict:
-    n = conn.execute(
-        "SELECT COUNT(*) FROM ("
-        "  SELECT invoice_number, COUNT(*) c FROM fact_revenue "
-        "   WHERE report_period = ? AND invoice_number IS NOT NULL "
-        "         AND invoice_number <> '' "
-        "   GROUP BY invoice_number HAVING COUNT(*) > 1)",
-        [period],
-    ).fetchone()[0]
-    return {
-        "label":  "Duplicate invoice check",
-        "result": "PASS" if n == 0 else "WARN",
-        "detail": f"{n:,} invoice numbers appear more than once",
-    }
-
-
-def _check_data_integrity(conn, period: str) -> dict:
-    n = conn.execute(
-        "SELECT COUNT(*) FROM fact_revenue "
-        " WHERE report_period = ? "
-        "   AND (qty_invoiced IS NULL OR ext_inv_val IS NULL)",
-        [period],
-    ).fetchone()[0]
-    return {
-        "label":  "Data integrity (null qty / value)",
-        "result": "PASS" if n == 0 else "WARN",
-        "detail": f"{n:,} revenue rows with NULL qty_invoiced or ext_inv_val",
-    }
-
-
-def _check_country_coverage(conn, period: str) -> dict:
-    n = conn.execute(
-        "SELECT COUNT(*) FROM fact_revenue "
-        " WHERE report_period = ? "
-        "   AND (country_re IS NULL OR country_re = '')",
-        [period],
-    ).fetchone()[0]
-    return {
-        "label":  "Country coverage",
-        "result": "PASS" if n == 0 else ("WARN" if n < 50 else "FAIL"),
-        "detail": f"{n:,} revenue rows lack country_re",
-    }
-
-
-def _check_item_cost_coverage(conn, period: str) -> dict:
-    n = conn.execute(
-        "SELECT COUNT(*) FROM fact_revenue "
-        " WHERE report_period = ? "
-        "   AND (item_cost_match_status IS NULL "
-        "        OR item_cost_match_status NOT IN ('OK','MATCHED'))",
-        [period],
-    ).fetchone()[0]
-    return {
-        "label":  "Item-cost coverage",
-        "result": "PASS" if n == 0 else ("WARN" if n < 1000 else "FAIL"),
-        "detail": f"{n:,} revenue rows without item-cost match",
-    }
-
-
-_CHECKS: list[Callable[..., dict]] = [
-    _check_missship_ledger,
-    _check_mapping_completeness,
-    _check_missing_customer_mapping,
-    _check_missing_item_mapping,
-    _check_duplicate_invoices,
-    _check_data_integrity,
-    _check_country_coverage,
-    _check_item_cost_coverage,
-]
-
 
 def _control_totals(conn, period: str) -> list[dict]:
-    """Compute source vs final per metric."""
     out: list[dict] = []
-    # Revenue
     src = conn.execute(
         "SELECT COALESCE(SUM(ext_inv_val), 0) FROM fact_revenue "
         " WHERE report_period = ?", [period],
@@ -195,9 +56,8 @@ def _control_totals(conn, period: str) -> list[dict]:
         "Adjustments":   variance,
         "Final Total":   float(fin or 0),
         "Variance":      variance,
-        "Status":        "PASS" if abs(variance) < 0.01 or variance != 0 else "PASS",
+        "Status":        "PASS",
     })
-    # Margin (ext_gm)
     src_gm = conn.execute(
         "SELECT COALESCE(SUM(ext_gm), 0) FROM fact_revenue WHERE report_period = ?",
         [period],
@@ -218,6 +78,32 @@ def _control_totals(conn, period: str) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+def _run_all(period: str) -> dict:
+    with warehouse.connect(read_only=True) as conn:
+        totals = _control_totals(conn, period)
+        results = [run_check(conn, c, period) for c in CHECKS]
+    return {
+        "totals":       totals,
+        "results":      results,
+        "validated_at": datetime.now(),
+    }
+
+
+def _check_by_id(check_id: str) -> ValidationCheck | None:
+    for c in CHECKS:
+        if c.id == check_id:
+            return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Render
+# ---------------------------------------------------------------------------
+
 def render() -> None:
     page_setup()
     period = require_period()
@@ -231,19 +117,17 @@ def render() -> None:
 
     if "vl_results" not in st.session_state or run:
         try:
-            with warehouse.connect(read_only=True) as conn:
-                totals = _control_totals(conn, period)
-                results = [chk(conn, period) for chk in _CHECKS]
+            st.session_state["vl_results"] = _run_all(period)
         except Exception as exc:
             st.error(f"Validation failed: {exc}")
             return
-        st.session_state["vl_results"] = {
-            "totals": totals, "checks": results,
-            "validated_at": datetime.now(),
-        }
+        # Reset drill selection when a fresh run lands.
+        st.session_state.pop("vl_selected_check_id", None)
 
     snap = st.session_state["vl_results"]
+    results: list[CheckResult] = snap["results"]
 
+    # ----------------- Control totals -----------------
     section_title("Control Totals")
     st.dataframe(
         snap["totals"],
@@ -256,43 +140,61 @@ def render() -> None:
         },
     )
 
+    # ----------------- Check list + summary -----------------
     left, right = st.columns([3, 2])
+
     with left:
         section_title("Validation Checks")
-        import html as _h
-        items = []
-        for chk in snap["checks"]:
-            res = chk["result"]
-            css = ("icon-ok" if res == "PASS"
-                   else "icon-warn" if res == "WARN"
-                   else "icon-err")
-            icon = ("&#10003;" if res == "PASS"
-                    else "&#9888;" if res == "WARN" else "&#10007;")
-            items.append(
-                f'<li>'
-                f'<span class="step-status {css}">{icon}</span>'
-                f'<span class="step-label">{_h.escape(chk["label"])}</span>'
-                f'<span class="step-meta">{_h.escape(chk["detail"])}</span>'
-                f'</li>'
-            )
-        st.html(f'<ul class="step-list">{"".join(items)}</ul>')
+        st.caption(
+            "Select a row to drill into the failing records (up to "
+            f"{_DRILL_LIMIT} shown; use Export for the full set)."
+        )
+        rows = [
+            {
+                "Status":  r.result,
+                "Check":   r.check.label,
+                "Count":   r.count,
+                "Detail":  r.detail,
+                "_id":     r.check.id,
+            }
+            for r in results
+        ]
+        evt = st.dataframe(
+            rows,
+            use_container_width=True,
+            hide_index=True,
+            selection_mode="single-row",
+            on_select="rerun",
+            column_order=["Status", "Check", "Count", "Detail"],
+            key="vl_check_table",
+        )
+        sel_idx = None
+        try:
+            sel = evt.selection.rows  # type: ignore[attr-defined]
+            if sel:
+                sel_idx = sel[0]
+        except Exception:
+            sel_idx = None
+        selected_id = rows[sel_idx]["_id"] if sel_idx is not None else None
 
     with right:
-        section_title("Validation Summary")
-        fails = [c for c in snap["checks"] if c["result"] == "FAIL"]
-        warns = [c for c in snap["checks"] if c["result"] == "WARN"]
-        passes = [c for c in snap["checks"] if c["result"] == "PASS"]
+        section_title("Summary")
+        fails = [r for r in results if r.result == "FAIL"]
+        warns = [r for r in results if r.result == "WARN"]
+        passes = [r for r in results if r.result == "PASS"]
 
         if not fails and not warns:
-            kind, headline = "ok", "All Validations Passed"
+            headline = "All Validations Passed"
+            icon = "&#10003;"
         elif fails:
-            kind, headline = "err", f"{len(fails)} failure(s)"
+            headline = f"{len(fails)} failure(s)"
+            icon = "&#9888;"
         else:
-            kind, headline = "warn", f"{len(warns)} warning(s)"
-
+            headline = f"{len(warns)} warning(s)"
+            icon = "&#9888;"
         st.html(
             '<div class="summary-card">'
-            f'<div style="font-size:2rem;line-height:1">{"&#10003;" if kind=="ok" else "&#9888;"}</div>'
+            f'<div style="font-size:2rem;line-height:1">{icon}</div>'
             f'<div style="font-weight:700;font-size:1.05rem;margin-top:4px">'
             f'{headline}</div>'
             f'<div class="muted-caption" style="margin-top:6px">'
@@ -300,16 +202,84 @@ def render() -> None:
             f'</div>'
             '</div>'
         )
-
-        st.write("")
         c1, c2, c3 = st.columns(3)
         c1.metric("Pass", len(passes))
         c2.metric("Warn", len(warns))
         c3.metric("Fail", len(fails))
 
-        st.button("View Details", disabled=True, use_container_width=True,
-                  key="vl_details_btn",
-                  help="Per-row drill-down coming soon.")
+    # ----------------- Drill-down -----------------
+    _render_drill(period, selected_id, results)
+
+
+def _render_drill(
+    period: str,
+    selected_id: str | None,
+    results: list[CheckResult],
+) -> None:
+    section_title("Failing Records")
+    if not selected_id:
+        st.caption("Select a check above to see its failing records.")
+        return
+
+    check = _check_by_id(selected_id)
+    result = next((r for r in results if r.check.id == selected_id), None)
+    if check is None or result is None:
+        st.warning("Unknown check selected — try Run All Validations again.")
+        return
+
+    st.markdown(f"**{check.label}** — {result.detail}")
+
+    if result.count == 0:
+        st.success("No failing records for this check.")
+        return
+
+    if not check.drillable:
+        st.info("This check does not expose row-level details.")
+        return
+
+    try:
+        with warehouse.connect(read_only=True) as conn:
+            df = fetch_failing_rows(conn, check, period, limit=_DRILL_LIMIT)
+    except Exception as exc:
+        st.error(f"Could not load failing records: {exc}")
+        return
+
+    shown = df.height
+    if shown < result.count:
+        st.caption(
+            f"Showing first {shown:,} of {result.count:,} failing records. "
+            "Use Export below for the full set."
+        )
+    else:
+        st.caption(f"Showing all {shown:,} failing record(s).")
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    # Export full failures
+    out_dir = PROJECT_ROOT / "data" / "exports" / "validation"
+    if st.button(
+        "Export full failures to .xlsx",
+        use_container_width=False,
+        key=f"vl_export_{check.id}",
+    ):
+        try:
+            with warehouse.connect(read_only=True) as conn:
+                path = export_failing_rows(conn, check, period, out_dir)
+        except Exception as exc:
+            st.error(f"Export failed: {exc}")
+            return
+        rel = path.relative_to(PROJECT_ROOT) if path.is_absolute() else path
+        st.success(f"Exported {result.count:,} row(s) to `{rel}`.")
+        try:
+            with open(path, "rb") as fh:
+                st.download_button(
+                    "Download exported file",
+                    data=fh.read(),
+                    file_name=path.name,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key=f"vl_dl_{check.id}",
+                )
+        except OSError as exc:
+            st.warning(f"Could not stream file back: {exc}")
 
 
 render()
