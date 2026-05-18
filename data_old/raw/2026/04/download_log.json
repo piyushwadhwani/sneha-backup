@@ -1,0 +1,18 @@
+{
+  "month": "2026-04",
+  "download_timestamp": "2026-05-18T15:04:42.142463",
+  "overall_status": "complete",
+  "dest_dir": "data\\raw\\2026\\04",
+  "files": {
+    "itemcost_hsiocfc": {
+      "status": "downloaded",
+      "source_type": "qad_report",
+      "dest_path": "data\\raw\\2026\\04\\HSIOCFC_ITEM_COST.xlsx",
+      "size_bytes": 756221,
+      "sha256": "0d60e3ef486d1ba6b342dc955f6261fc49f608fe9b610416e207634dc87fc4f4",
+      "duration_seconds": 46.939,
+      "error": null,
+      "note": null
+    }
+  }
+}
