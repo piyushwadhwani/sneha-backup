@@ -99,9 +99,10 @@ class TestDefaultSchema:
         assert set(DEFAULT_SCHEMA.raw_datasets.keys()) == {"revenue", "order_backlog", "gl"}
 
     def test_all_mapping_keys_present(self):
-        assert set(DEFAULT_SCHEMA.mappings.keys()) == {
-            "customer_mapping", "account_mapping", "item_mapping", "site_mapping"
-        }
+        # The four file-based mappings (customer/item/account/site) were removed
+        # in the database-transformation cleanup — DEFAULT_SCHEMA.mappings is now
+        # empty. The active SCD-managed dims live in src.load._MAPPING_REGISTRY.
+        assert DEFAULT_SCHEMA.mappings == {}
 
     def test_revenue_expected_columns_not_empty(self):
         schema = DEFAULT_SCHEMA.raw_datasets["revenue"]
@@ -142,22 +143,22 @@ class TestSchemaLegacyConversion:
         specs = DEFAULT_SCHEMA.raw_specs()
         assert isinstance(specs["revenue"]["expected_columns"], list)
 
-    def test_mapping_specs_has_filename(self):
-        specs = DEFAULT_SCHEMA.mapping_specs()
-        assert specs["customer_mapping"]["filename"] == "customer_mapping.xlsx"
+    def test_mapping_specs_is_empty_after_cleanup(self):
+        # File-based mappings were removed in the database-transformation
+        # cleanup; the legacy serializer should now produce an empty dict.
+        assert DEFAULT_SCHEMA.mapping_specs() == {}
 
     def test_as_raw_spec_round_trips(self):
         schema = DEFAULT_SCHEMA.raw_datasets["revenue"]
         spec = schema.as_raw_spec()
         assert spec["label"] == "revenue.xlsx"
         assert spec["path_key"] == "raw_revenue_path"
-        assert "customer_code" in spec["mapping_columns"]
+        # mapping_columns is empty after the database-transformation cleanup.
+        assert spec["mapping_columns"] == {}
 
-    def test_as_mapping_spec_round_trips(self):
-        schema = DEFAULT_SCHEMA.mappings["customer_mapping"]
-        spec = schema.as_mapping_spec()
-        assert spec["code_column"] == "customer_code"
-        assert "customer_name" in spec["expected_columns"]
+    # test_as_mapping_spec_round_trips removed: the four file-based mappings
+    # it covered (customer/item/account/site) were deleted in the
+    # database-transformation cleanup.
 
 
 # ---------------------------------------------------------------------------

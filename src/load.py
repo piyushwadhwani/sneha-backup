@@ -51,24 +51,6 @@ class MappingSpec:
 
 _MAPPING_REGISTRY: tuple[MappingSpec, ...] = (
     MappingSpec(
-        table="dim_customer_mapping",
-        filename="customer_mapping.xlsx",
-        business_keys=("customer_code",),
-        attr_cols=("customer_name", "region", "segment", "sales_rep", "active"),
-    ),
-    MappingSpec(
-        table="dim_item_mapping",
-        filename="item_mapping.xlsx",
-        business_keys=("item_code",),
-        attr_cols=("item_name", "product_family", "product_line", "unit_of_measure", "standard_cost"),
-    ),
-    MappingSpec(
-        table="dim_account_mapping",
-        filename="account_mapping.xlsx",
-        business_keys=("account_code",),
-        attr_cols=("account_name", "category", "subcategory", "reporting_line", "active"),
-    ),
-    MappingSpec(
         table="dim_item_cost",
         filename="item_cost_lookup.xlsx",
         business_keys=("warehouse_code", "item_number"),

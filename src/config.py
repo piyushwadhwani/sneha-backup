@@ -135,11 +135,7 @@ DEFAULT_SCHEMA = SchemaConfig(
             value_checks=(),
             date_columns=(("Inv Date", True),),
             threshold_keys=("min_revenue_rows", "minimum_revenue_rows"),
-            mapping_columns=(
-                ("Bill To", "customer_mapping"),
-                ("Item Number", "item_mapping"),
-                ("Site", "site_mapping"),
-            ),
+            mapping_columns=(),
         ),
         "order_backlog": RawDatasetSchema(
             label="order_backlog.xlsx",
@@ -164,11 +160,7 @@ DEFAULT_SCHEMA = SchemaConfig(
             value_checks=(),
             date_columns=(("Ord Date", True), ("Due Date", False)),
             threshold_keys=("min_backlog_rows", "minimum_backlog_rows"),
-            mapping_columns=(
-                ("Bill To", "customer_mapping"),
-                ("Item Number", "item_mapping"),
-                ("ShipTo", "site_mapping"),
-            ),
+            mapping_columns=(),
         ),
         "gl": RawDatasetSchema(
             label="gl_transactions.xlsx",
@@ -185,31 +177,10 @@ DEFAULT_SCHEMA = SchemaConfig(
             ),
             date_columns=(("date", True),),
             threshold_keys=("min_gl_rows", "minimum_gl_rows"),
-            mapping_columns=(("account_code", "account_mapping"),),
+            mapping_columns=(),
         ),
     },
-    mappings={
-        "customer_mapping": MappingSchema(
-            filename="customer_mapping.xlsx",
-            code_column="customer_code",
-            expected_columns=("customer_code", "customer_name", "region", "segment"),
-        ),
-        "account_mapping": MappingSchema(
-            filename="account_mapping.xlsx",
-            code_column="account_code",
-            expected_columns=("account_code", "account_name", "category"),
-        ),
-        "item_mapping": MappingSchema(
-            filename="item_mapping.xlsx",
-            code_column="item_code",
-            expected_columns=("item_code", "item_name", "product_family"),
-        ),
-        "site_mapping": MappingSchema(
-            filename="site_mapping.xlsx",
-            code_column="site_code",
-            expected_columns=("site_code", "site_name", "region", "country"),
-        ),
-    },
+    mappings={},
 )
 
 
@@ -560,10 +531,6 @@ def load_config(
         "QAD Revenue Filename": "revenue_filename",
         "QAD Backlog Filename": "backlog_filename",
         "QAD GL Filename": "gl_filename",
-        "Customer Mapping": "customer_mapping",
-        "Account Mapping": "account_mapping",
-        "Item Mapping": "item_mapping",
-        "Site Mapping": "site_mapping",
         "YTD Start Month": "ytd_start_month",
     }
     _optional_locations = {
@@ -709,10 +676,6 @@ def load_config_from_yaml(
         "qad_revenue_filename": "revenue_filename",
         "qad_backlog_filename": "backlog_filename",
         "qad_gl_filename": "gl_filename",
-        "customer_mapping": "customer_mapping",
-        "account_mapping": "account_mapping",
-        "item_mapping": "item_mapping",
-        "site_mapping": "site_mapping",
         "ytd_start_month": "ytd_start_month",
     }
     _optional_yaml_loc_map = {

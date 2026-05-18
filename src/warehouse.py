@@ -307,24 +307,6 @@ _SCD_TAIL: list[tuple[str, str]] = [
     ("source_sha256",                   "VARCHAR"),
 ]
 
-_DIM_CUSTOMER_MAPPING_COLUMNS: list[tuple[str, str]] = [
-    ("customer_code",                   "VARCHAR NOT NULL"),
-    ("customer_name",                   "VARCHAR"),
-    ("region",                          "VARCHAR"),
-    ("segment",                         "VARCHAR"),
-    ("sales_rep",                       "VARCHAR"),
-    ("active",                          "VARCHAR"),
-] + _SCD_TAIL
-
-_DIM_ITEM_MAPPING_COLUMNS: list[tuple[str, str]] = [
-    ("item_code",                       "VARCHAR NOT NULL"),
-    ("item_name",                       "VARCHAR"),
-    ("product_family",                  "VARCHAR"),
-    ("product_line",                    "VARCHAR"),
-    ("unit_of_measure",                 "VARCHAR"),
-    ("standard_cost",                   "DOUBLE"),
-] + _SCD_TAIL
-
 # Source: mappings/current/item_cost_lookup.xlsx
 # Business key = (warehouse_code, item_number).
 _DIM_ITEM_COST_COLUMNS: list[tuple[str, str]] = [
@@ -335,25 +317,6 @@ _DIM_ITEM_COST_COLUMNS: list[tuple[str, str]] = [
     ("consol_usd_burden_unit",          "DOUBLE"),
     ("tor_landing_unit",                "DOUBLE"),
     ("tor_total_unit",                  "DOUBLE"),
-] + _SCD_TAIL
-
-_DIM_ACCOUNT_MAPPING_COLUMNS: list[tuple[str, str]] = [
-    ("account_code",                    "VARCHAR NOT NULL"),
-    ("account_name",                    "VARCHAR"),
-    ("category",                        "VARCHAR"),
-    ("subcategory",                     "VARCHAR"),
-    ("reporting_line",                  "VARCHAR"),
-    ("active",                          "VARCHAR"),
-] + _SCD_TAIL
-
-# No site_mapping.xlsx exists under mappings/current/ today, but DEFAULT_SCHEMA
-# defines its column layout.  We honour that shape so a future site mapping
-# upload slots in cleanly.
-_DIM_SITE_MAPPING_COLUMNS: list[tuple[str, str]] = [
-    ("site_code",                       "VARCHAR NOT NULL"),
-    ("site_name",                       "VARCHAR"),
-    ("region",                          "VARCHAR"),
-    ("country",                         "VARCHAR"),
 ] + _SCD_TAIL
 
 # Source: mappings/current/ItemGroupMapping.xlsx — business key = (pc, pg).
@@ -480,11 +443,7 @@ def _columns_ddl(name: str, columns: list[tuple[str, str]]) -> str:
 def _all_table_ddl() -> list[tuple[str, str]]:
     return [
         ("fact_misship_ledger",     _columns_ddl("fact_misship_ledger", _FACT_MISSHIP_LEDGER_COLUMNS)),
-        ("dim_customer_mapping",    _columns_ddl("dim_customer_mapping", _DIM_CUSTOMER_MAPPING_COLUMNS)),
-        ("dim_item_mapping",        _columns_ddl("dim_item_mapping", _DIM_ITEM_MAPPING_COLUMNS)),
         ("dim_item_cost",           _columns_ddl("dim_item_cost", _DIM_ITEM_COST_COLUMNS)),
-        ("dim_account_mapping",     _columns_ddl("dim_account_mapping", _DIM_ACCOUNT_MAPPING_COLUMNS)),
-        ("dim_site_mapping",        _columns_ddl("dim_site_mapping", _DIM_SITE_MAPPING_COLUMNS)),
         ("dim_item_group_mapping",  _columns_ddl("dim_item_group_mapping", _DIM_ITEM_GROUP_MAPPING_COLUMNS)),
         ("dim_billto_exclude",      _columns_ddl("dim_billto_exclude", _DIM_BILLTO_EXCLUDE_COLUMNS)),
         ("dim_cust_type_mapping",   _columns_ddl("dim_cust_type_mapping", _DIM_CUST_TYPE_MAPPING_COLUMNS)),

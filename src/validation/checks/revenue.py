@@ -9,38 +9,6 @@ from __future__ import annotations
 from src.validation.framework import ValidationCheck
 
 
-# --- Mapping coverage ------------------------------------------------------
-
-_MISSING_CUSTOMER_MAPPING_SQL = """
-SELECT r.bill_to,
-       COUNT(*) AS occurrences,
-       SUM(r.ext_inv_val) AS ext_inv_val_total
-  FROM fact_revenue_adjusted r
-  LEFT JOIN dim_customer_mapping c
-    ON c.customer_code = r.bill_to AND c.valid_to_period IS NULL
- WHERE r.report_period = ?
-   AND c.customer_code IS NULL
-   AND r.bill_to IS NOT NULL AND r.bill_to <> ''
- GROUP BY r.bill_to
- ORDER BY ext_inv_val_total DESC NULLS LAST
-"""
-
-
-_MISSING_ITEM_MAPPING_SQL = """
-SELECT r.item_number,
-       COUNT(*) AS occurrences,
-       SUM(r.ext_inv_val) AS ext_inv_val_total
-  FROM fact_revenue_adjusted r
-  LEFT JOIN dim_item_mapping i
-    ON i.item_code = r.item_number AND i.valid_to_period IS NULL
- WHERE r.report_period = ?
-   AND i.item_code IS NULL
-   AND r.item_number IS NOT NULL AND r.item_number <> ''
- GROUP BY r.item_number
- ORDER BY ext_inv_val_total DESC NULLS LAST
-"""
-
-
 # --- Row-level integrity ---------------------------------------------------
 
 _DUPLICATE_INVOICES_SQL = """
@@ -89,22 +57,6 @@ SELECT invoice_number, item_number, domain,
 
 
 CHECKS = [
-    ValidationCheck(
-        id="missing_customer_mapping",
-        label="Missing customer mapping",
-        failing_rows_sql=_MISSING_CUSTOMER_MAPPING_SQL,
-        classify=lambda n: "PASS" if n == 0 else ("WARN" if n < 50 else "FAIL"),
-        detail_template="{n:,} bill_to values lack an open customer mapping",
-        drill_columns=["bill_to", "occurrences", "ext_inv_val_total"],
-    ),
-    ValidationCheck(
-        id="missing_item_mapping",
-        label="Missing item mapping",
-        failing_rows_sql=_MISSING_ITEM_MAPPING_SQL,
-        classify=lambda n: "PASS" if n == 0 else ("WARN" if n < 50 else "FAIL"),
-        detail_template="{n:,} item_number values lack an open item mapping",
-        drill_columns=["item_number", "occurrences", "ext_inv_val_total"],
-    ),
     ValidationCheck(
         id="duplicate_invoices",
         label="Duplicate invoice numbers",

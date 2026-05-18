@@ -31,18 +31,12 @@ from src.load import _MAPPING_REGISTRY  # type: ignore
 
 
 _TAB_LABELS: dict[str, str] = {
-    "dim_customer_mapping":   "Customer",
-    "dim_item_mapping":       "Item",
-    "dim_account_mapping":    "Account",
-    "dim_site_mapping":       "Site",
     "dim_item_group_mapping": "Item Group",
     "dim_item_cost":          "Cost",
     "dim_billto_exclude":     "BillTo Excl",
     "dim_cust_type_mapping":  "Cust Type",
 }
 
-# All dim tables (registry + the site one which has no excel file but is in
-# the warehouse schema).
 _ALL_TABLES = list(_TAB_LABELS.keys())
 
 
@@ -80,8 +74,7 @@ def _render_tab(table: str, period: str, config: dict) -> None:
     try:
         with warehouse.connect(read_only=True) as conn:
             warehouse.init_schema(conn) if False else None  # read-only; skip
-            cols = list(spec.business_keys) + list(spec.attr_cols) if spec \
-                   else ["site_code", "site_name", "region", "country"]
+            cols = list(spec.business_keys) + list(spec.attr_cols)
             df_open = _open_rows(conn, table, cols)
             df_hist = _history_rows(conn, table)
     except Exception as exc:
