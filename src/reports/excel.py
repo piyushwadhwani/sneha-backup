@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import io
 import re
+from datetime import datetime, time
 from typing import Any
 
 import polars as pl
@@ -160,6 +161,11 @@ def _coerce(v: Any) -> Any:
     """openpyxl-friendly value coercion."""
     if v is None:
         return None
+    # openpyxl rejects tz-aware datetimes -- strip tzinfo on the way out.
+    if isinstance(v, datetime) and v.tzinfo is not None:
+        return v.replace(tzinfo=None)
+    if isinstance(v, time) and v.tzinfo is not None:
+        return v.replace(tzinfo=None)
     # polars uses python primitives in iter_rows(), so most values pass through.
     return v
 
