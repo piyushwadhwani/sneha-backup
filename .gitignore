@@ -49,5 +49,6 @@ mappings/snapshots/
 .pytest_cache/
 .coverage
 **/code.zip
+code_*.zip
 temp/**
 temp/
