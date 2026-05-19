@@ -424,10 +424,20 @@ def _generate_curated_revenue_report(month: str, config: dict) -> str:
     return generate_curated_revenue(month, config, reporting_db_path)
 
 
+def _generate_customer_con_revenue_report(month: str, config: dict) -> str:
+    if __package__ in {None, ""}:
+        from src.reports.generate_customer_con_revenue import generate_customer_con_revenue
+    else:
+        from .reports.generate_customer_con_revenue import generate_customer_con_revenue
+    reporting_db_path = config.get("paths", {}).get("reporting_db", "data/reporting/reporting.db")
+    return generate_customer_con_revenue(month, config, reporting_db_path)
+
+
 _REPORT_DISPATCH = {
-    "financial":       _generate_financial_report,
-    "customer_con":    _generate_customer_con_report,
-    "curated_revenue": _generate_curated_revenue_report,
+    "financial":             _generate_financial_report,
+    "customer_con":          _generate_customer_con_report,
+    "curated_revenue":       _generate_curated_revenue_report,
+    "customer_con_revenue":  _generate_customer_con_revenue_report,
 }
 
 

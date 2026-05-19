@@ -885,7 +885,8 @@ def _cmd_rerun(month: str) -> None:
 @click.option("--no-db-refresh", is_flag=True, default=False,
               help="Skip rebuilding reporting.db for this month.")
 @click.option("--include", "includes", multiple=True,
-              type=click.Choice(["financial", "customer_con", "curated_revenue"]),
+              type=click.Choice(["financial", "customer_con", "curated_revenue",
+                                 "customer_con_revenue"]),
               help="Which report(s) to generate. Repeatable; defaults to financial only.")
 def _cmd_report(month: str, run_version: "int | None", no_db_refresh: bool,
                 includes: tuple[str, ...]) -> None:

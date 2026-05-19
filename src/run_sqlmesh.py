@@ -921,6 +921,11 @@ def run_sqlmesh_transform(month: str, config: dict) -> TransformResult:
     # ------------------------------------------------------------------
     _generate_curated_revenue_report(month, config, result)
 
+    # ------------------------------------------------------------------
+    # Step 10 — Combined Customer CON + Curated Revenue workbook
+    # ------------------------------------------------------------------
+    _generate_customer_con_revenue_report(month, config, result)
+
     return result
 
 
@@ -1022,6 +1027,59 @@ def _generate_curated_revenue_report(
         logger.warning(msg)
         result.warnings.append(msg)
         print(f"  [curated_revenue] WARNING: {msg}")
+
+
+def _generate_customer_con_revenue_report(
+    month: str,
+    config: dict,
+    result: TransformResult,
+) -> None:
+    """
+    Generate the combined Customer CON + Curated Revenue workbook if enabled.
+
+    Reads from data/reporting/reporting.db (built by run_finalize).
+    Skipped with a warning when reporting.db does not exist yet.
+
+    Config flag (default True):
+        config["reports"]["customer_con_revenue"]["enabled"]
+    """
+    reports_cfg = config.get("reports", {}) or {}
+    cmb_cfg     = reports_cfg.get("customer_con_revenue", {}) or {}
+    enabled     = cmb_cfg.get("enabled", True)
+    if not enabled:
+        logger.info("Combined Customer CON + Revenue report is disabled in config.")
+        return
+
+    reporting_db_path = config.get("paths", {}).get("reporting_db", "data/reporting/reporting.db")
+    if not Path(reporting_db_path).exists():
+        msg = (
+            "reporting.db not found — combined Customer CON + Revenue report skipped. "
+            "Finalize the current month first to build reporting.db."
+        )
+        logger.warning(msg)
+        result.warnings.append(msg)
+        return
+
+    try:
+        if __package__ in {None, ""}:
+            from src.reports.generate_customer_con_revenue import generate_customer_con_revenue
+        else:
+            from .reports.generate_customer_con_revenue import generate_customer_con_revenue
+
+        print("  [combined] Generating combined Customer CON + Curated Revenue workbook...")
+        wb_path = generate_customer_con_revenue(month, config, reporting_db_path)
+        print(f"  [combined] Saved: {wb_path}")
+        logger.info("Combined CON + Revenue report: %s", wb_path)
+    except RuntimeError as exc:
+        msg = f"Combined CON + Revenue report VALIDATION FAILED: {exc}"
+        logger.error(msg)
+        result.warnings.append(msg)
+        print(f"  [combined] ERROR: {exc}")
+    except Exception as exc:
+        msg = f"Combined CON + Revenue report error: {type(exc).__name__}: {exc}"
+        logger.warning(msg)
+        result.warnings.append(msg)
+        print(f"  [combined] WARNING: {msg}")
 
 
 # ---------------------------------------------------------------------------
